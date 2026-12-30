@@ -1,0 +1,39 @@
+# Local research checkouts and working drafts
+/references/
+/*-PRD-*.md
+
+# Native, Rust and settings UI build output
+/build/
+/out/
+/dist/
+target/
+node_modules/
+.svelte-kit/
+CMakeUserPresets.json
+CMakeCache.txt
+CMakeFiles/
+*.obj
+*.pdb
+*.ilk
+*.cso
+
+# Local tooling and diagnostics
+/.tools/
+/.cache/
+/.cargo-home/
+/.rustup-home/
+.vs/
+*.user
+*.log
+*.dmp
+Thumbs.db
+Desktop.ini
+
+# Local credentials and code signing keys
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.pem
