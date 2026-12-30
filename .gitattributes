@@ -6,3 +6,5 @@
 *.webp binary
 *.ttf binary
 *.otf binary
+# Keep the upstream blob IDs stable on Windows checkouts.
+/third-party/atrium/** -text

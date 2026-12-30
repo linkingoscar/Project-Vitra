@@ -1,6 +1,7 @@
 # Local research checkouts and working drafts
 /references/
 /*-PRD-*.md
+/*-Architecture-*.md
 
 # Native, Rust and settings UI build output
 /build/
