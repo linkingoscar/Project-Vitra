@@ -69,6 +69,10 @@ void exercise(HWND panel, DWORD syntheticPid)
     RECT moved = bounds(panel);
     RECT expected = start;
     OffsetRect(&expected, 28, 14);
+    if (!EqualRect(&expected, &moved))
+        std::fprintf(stderr, "Drag delta %ld,%ld size %ldx%ld dpi=%d, expected 28,14\n",
+                     moved.left - start.left, moved.top - start.top, moved.right - moved.left,
+                     moved.bottom - moved.top, dpi);
     require(EqualRect(&expected, &moved) != FALSE, "drag did not translate panel");
 
     send(panel, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), MAKELPARAM(moved.left + x, moved.top + y));

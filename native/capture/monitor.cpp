@@ -76,17 +76,31 @@ struct MonitorCapture::State {
     }
 };
 
+#ifdef VITRA_WGC_TEST_WINDOW
+MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HWND ownedTestWindow, int width, int height, HANDLE cancel)
+#else
 MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR monitor, int width, int height, HANDLE cancel)
+#endif
     : state(std::make_unique<State>())
 {
-    if (!monitor || width <= 0 || height <= 0 || !gpu.device || !gpu.context)
+    if (!cancel || width <= 0 || height <= 0 || !gpu.device || !gpu.context)
         throw winrt::hresult_invalid_argument();
     if (!capture::GraphicsCaptureSession::IsSupported()) throw winrt::hresult_error(E_NOTIMPL);
 
     auto& s = *state;
     const auto factory = winrt::get_activation_factory<capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+#ifdef VITRA_WGC_TEST_WINDOW
+    // CI can exercise the frame pool on its own generated test pattern only.
+    DWORD pid{};
+    if (!ownedTestWindow || !GetWindowThreadProcessId(ownedTestWindow, &pid) || pid != GetCurrentProcessId())
+        throw winrt::hresult_access_denied();
+    winrt::check_hresult(factory->CreateForWindow(ownedTestWindow, winrt::guid_of<capture::GraphicsCaptureItem>(),
+                                                 winrt::put_abi(s.item)));
+#else
+    if (!monitor) throw winrt::hresult_invalid_argument();
     winrt::check_hresult(factory->CreateForMonitor(monitor, winrt::guid_of<capture::GraphicsCaptureItem>(),
                                                   winrt::put_abi(s.item)));
+#endif
     if (!s.item) throw winrt::hresult_error(E_FAIL);
     s.closed = s.item.Closed([signal = s.signal](auto&&, auto&&) noexcept { signal->notify(true); });
     s.size = s.item.Size();

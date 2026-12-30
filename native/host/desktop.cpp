@@ -189,7 +189,7 @@ struct Panel {
 
     void request(Material material)
     {
-        if (blocked() || prompting) return;
+        if (blocked() || prompting || IsIconic(input) || !IsWindowVisible(input)) return;
         view.material = material;
         if (session) {
             if (!session->cancelled()) session->submit(view);
@@ -211,7 +211,8 @@ struct Panel {
             L"拖动移动，滚轮缩放，双击切换清透和磨砂。右键或点击暂停即可停采，Esc 退出。",
             title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION | MB_TOPMOST);
         prompting = false;
-        if (closing || blocked() || generation != epoch || answer != IDYES || coversMonitor(screen)) return;
+        if (blocked() || generation != epoch || answer != IDYES || coversMonitor(screen) ||
+            IsIconic(input) || !IsWindowVisible(input)) return;
         // No modal window remains. Both top-level windows must be excluded before constructing WGC.
         if (!SetWindowDisplayAffinity(input, WDA_EXCLUDEFROMCAPTURE) ||
             !SetWindowDisplayAffinity(visual, WDA_EXCLUDEFROMCAPTURE) ||
@@ -255,7 +256,9 @@ struct Panel {
             return;
         }
         if (session->cancelled() || blocked()) return;
-        if (!excluded(input) || !excluded(visual)) {
+        if (IsIconic(input) || !IsWindowVisible(input) || (live && !IsWindowVisible(visual))) {
+            pause(L"面板已隐藏 · 采集停止");
+        } else if (!excluded(input) || !excluded(visual)) {
             pause(L"窗口排除已失效");
         } else if (session->timedOut(GetTickCount64())) {
             pause(L"采集或呈现超时");
@@ -265,9 +268,12 @@ struct Panel {
                 pause(L"窗口合成不可用");
                 return;
             }
+            if (!SetWindowPos(visual, HWND_TOPMOST, 0, 0, 0, 0,
+                              SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
+                pause(L"窗口合成不可用");
+                return;
+            }
             live = true;
-            SetWindowPos(visual, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 
@@ -324,6 +330,12 @@ struct Panel {
         switch (msg) {
         case WM_PAINT: paint(); return 0;
         case WM_ERASEBKGND: return 1;
+        case WM_SHOWWINDOW:
+            if (!w && !blocked() && (session || prompting)) pause(L"采集已暂停");
+            break;
+        case WM_SIZE:
+            if (w == SIZE_MINIMIZED && !closing) pause(L"采集已暂停");
+            break;
         case WM_SETCURSOR:
             if (LOWORD(l) == HTCLIENT) {
                 POINT p{};
@@ -343,7 +355,8 @@ struct Panel {
             return 0;
         }
         case WM_MOUSEMOVE:
-            if (GetCapture() == input && drag != HTTRANSPARENT && drag != HTCLOSE && drag != HTMINBUTTON) {
+            if ((w & MK_LBUTTON) && GetCapture() == input && drag != HTTRANSPARENT &&
+                drag != HTCLOSE && drag != HTMINBUTTON) {
                 const POINT p = pointer(l);
                 view.geometry.drag(startRect, drag, p.x - down.x, p.y - down.y);
                 place();

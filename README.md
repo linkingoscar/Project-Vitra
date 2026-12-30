@@ -15,7 +15,7 @@ Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目�
 
 发往 `main` 的拉取请求和合并后的提交都会触发检查，也可以手动运行工作流。云端使用 Visual Studio 2022、Windows SDK、CMake、Python 和 fxc，静态链接 MSVC 运行库。[C 与 Rust 接口](abi/) 目前只验证声明和内存布局。
 
-在 **MSVC x64 / WARP → Verify synthetic frames and window behavior without desktop capture** 中查看折射、模糊、缓存重裁与交互结果。桌面版在 CI 中只运行纯色模式。另一个只链接合成帧源的测试程序验证授权、窗口合成、停采和失效回退。便携包和网格预览保存 14 天。真实 WGC 取景、防重影、显卡性能和多屏 DPI 切换需要实机验证。
+在 **MSVC x64 / WARP → Verify synthetic frames and window behavior without desktop capture** 中查看折射、模糊、缓存重裁与交互结果。桌面版在 CI 中只运行纯色模式。另一个只链接合成帧源的测试程序验证授权、窗口合成、停采和失效回退。WGC 集成测试只允许采集测试进程自己的红蓝色块窗口。便携包和网格预览保存 14 天。真实主屏取景、防重影、显卡性能和多屏 DPI 切换需要实机验证。
 
 渲染子集来自 [Atrium Desktop 的固定提交](https://github.com/wynter-yaxley/atrium-desktop/tree/faf3d9ed193ee2be855d8cd949109300a7730557)，保留[原始 MIT 许可](third-party/atrium/LICENSE)。`verify.py` 逐一核对[文件清单](third-party/atrium.json)中的 Git 对象编号。日志适配、构建规则和测试独立维护，构建无需下载完整上游项目。
 
