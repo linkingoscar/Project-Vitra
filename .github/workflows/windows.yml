@@ -30,7 +30,9 @@ jobs:
         run: python verify.py
       - name: Configure Visual Studio 2022
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
-      - name: Compile HLSL, static library and tests
+      - name: Check Rust ABI layout without linking the host
+        run: rustc --edition 2021 --target x86_64-pc-windows-msvc --crate-type lib --emit metadata --out-dir build abi/vitra_glass.rs
+      - name: Compile C and C++ ABI checks, HLSL, static library and tests
         run: cmake --build build --config Release --parallel 4
       - name: Verify offscreen pixels
         run: ctest --test-dir build -C Release --verbose --no-tests=error

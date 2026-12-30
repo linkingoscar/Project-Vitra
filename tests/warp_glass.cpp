@@ -2,11 +2,13 @@
 #include "render/glass_renderer.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -22,6 +24,7 @@ struct Pixel {
 };
 static_assert(sizeof(Pixel) == 4);
 using Image = std::vector<Pixel>;
+using HalfPixel = std::array<std::uint16_t, 4>;
 
 void require(bool passed, const char* message)
 {
@@ -47,19 +50,22 @@ public:
         winrt::check_hresult(gpu.device->CreateTexture2D(&desc, nullptr, staging.put()));
     }
 
-    Image render(const Image& source, const GlassParams& params)
+    template<class Texel>
+    Image render(const std::vector<Texel>& source, const GlassParams& params,
+                 int x = pad, int y = pad, float sdrWhiteScale = 1.0f)
     {
+        static_assert(std::is_same_v<Texel, Pixel> || std::is_same_v<Texel, HalfPixel>);
         require(source.size() == sourceWidth * sourceHeight, "invalid synthetic source size");
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = sourceWidth;
         desc.Height = sourceHeight;
         desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
-        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.Format = std::is_same_v<Texel, Pixel> ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA data{source.data(), sourceWidth * sizeof(Pixel), 0};
+        D3D11_SUBRESOURCE_DATA data{source.data(), sourceWidth * sizeof(Texel), 0};
         winrt::com_ptr<ID3D11Texture2D> texture;
         winrt::check_hresult(gpu.device->CreateTexture2D(&desc, &data, texture.put()));
-        renderer.UpdateBackdrop(texture.get(), pad, pad);
+        renderer.UpdateBackdrop(texture.get(), x, y, sdrWhiteScale);
         require(renderer.HasBackdrop() && renderer.Present(params, {}) && !renderer.LastPresentBusy()
                     && renderer.HasPresented(), "offscreen presentation failed");
 
@@ -69,8 +75,8 @@ public:
         D3D11_MAPPED_SUBRESOURCE mapped{};
         winrt::check_hresult(gpu.context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped));
         const auto* bytes = static_cast<const std::uint8_t*>(mapped.pData);
-        for (int y = 0; y < height; ++y)
-            std::memcpy(result.data() + y * width, bytes + y * mapped.RowPitch, width * sizeof(Pixel));
+        for (int row = 0; row < height; ++row)
+            std::memcpy(result.data() + row * width, bytes + row * mapped.RowPitch, width * sizeof(Pixel));
         gpu.context->Unmap(staging.get(), 0);
         for (const auto p : result)
             require(std::max({p.b, p.g, p.r}) <= p.a, "invalid premultiplied alpha");
@@ -133,6 +139,16 @@ void run()
     std::printf("Background changed: repeat=%d, one-bit edit=%d\n", repeated, edited);
     require(!repeated && edited, "background comparison failed");
 
+    // A nonzero wave selects the full PS instead of PSBasic, extending the top edge.
+    auto wave = base;
+    wave.waveX = width / 2;
+    wave.waveWidth = 32;
+    wave.waveHeight = 6;
+    const auto lifted = fixture.render(source, wave);
+    constexpr int crest = 9 * width + width / 2;
+    std::printf("Wave crest alpha: flat=%d, lifted=%d\n", solid[crest].a, lifted[crest].a);
+    require(solid[crest].a < 128 && lifted[crest].a == 255, "missing wave crest");
+
     // The step intersects the left lens rim. Isolate refraction before enabling dispersion.
     constexpr Pixel black{0, 0, 0, 255}, white{255, 255, 255, 255};
     for (int y = 0; y < sourceHeight; ++y)
@@ -168,6 +184,26 @@ void run()
     const int blurred = lumaRange(fixture.render(source, frost));
     std::printf("Checkerboard luma range: sharp=%d, blurred=%d\n", sharp, blurred);
     require(sharp > 200 && blurred < 25, "checkerboard contrast did not collapse with blur");
+
+    // The top and left 40 px extend beyond the source. Distinguish both borders
+    // from the interior and from the previous frame left in the ROI texture.
+    std::fill(source.begin(), source.end(), black);
+    for (int y = 0; y < sourceHeight; ++y)
+        source[y * sourceWidth] = color;
+    std::fill_n(source.begin(), sourceWidth, white);
+    const auto clipped = fixture.render(source, base, -40, -40);
+    require(clipped[32 * width + 32] == white && clipped[32 * width + 128] == white &&
+            clipped[48 * width + 32] == color && clipped[48 * width + 128] == black,
+            "off-monitor corner or edge failed to clamp");
+    std::puts("Edge extension: corner, row, column and interior matched");
+
+    // IEEE 754 binary16 RGBA = (2, 1, 0, 1). A white scale of 2 should yield
+    // linear (1, 0.5, 0), i.e. sRGB (255, 188, 0) after normalization.
+    const std::vector<HalfPixel> hdr(sourceWidth * sourceHeight, HalfPixel{0x4000, 0x3c00, 0, 0x3c00});
+    const auto sdr = fixture.render(hdr, base, pad, pad, 2.0f)[height / 2 * width + width / 2];
+    std::printf("FP16 to SDR center BGRA=(%d,%d,%d,%d)\n", sdr.b, sdr.g, sdr.r, sdr.a);
+    require(sdr.b == 0 && std::abs(sdr.g - 188) <= 1 && sdr.r == 255 && sdr.a == 255,
+            "incorrect FP16 normalization or channel order");
 }
 } // namespace
 
