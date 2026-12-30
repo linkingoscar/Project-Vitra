@@ -30,6 +30,8 @@ int main()
     check(g.hit({520, 191}) == HTTOP && g.hit({520, 440}) == HTBOTTOM, "vertical resize");
     check(g.hit({317, 208}) == HTTOPLEFT && g.hit({722, 208}) == HTTOPRIGHT &&
           g.hit({317, 423}) == HTBOTTOMLEFT && g.hit({722, 423}) == HTBOTTOMRIGHT, "diagonal resize");
+    check(g.hit({706, 422}) == HTBOTTOMRIGHT && g.hit({721, 407}) == HTBOTTOMRIGHT &&
+          g.hit({739, 440}) == HTTRANSPARENT, "resize grip excludes transparent corner");
 
     g.drag(start, HTCAPTION, -2000, 5000);
     check(same(g.panel, {20, 308, 460, 558}), "drag clamped to stage");

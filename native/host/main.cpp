@@ -87,7 +87,8 @@ struct Demo {
     {
         if (visible == show) return;
         visible = show;
-        ShowWindow(surface, show ? SW_SHOWNOACTIVATE : SW_HIDE);
+        SetWindowPos(surface, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE |
+                     (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
         InvalidateRect(window, nullptr, FALSE);
     }
 
@@ -185,7 +186,14 @@ struct Demo {
         // Keep GDI off the native buttons, but paint underneath the translucent child.
         for (int i = 0; i < buttonCount; ++i) {
             const auto r = buttonRect(i, width, height, geometry.scale);
-            ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
+            auto region = CreateRectRgn(0, 0, 0, 0);
+            if (region && GetWindowRgn(buttons[i], region) != ERROR) {
+                OffsetRgn(region, r.left, r.top);
+                ExtSelectClipRgn(dc, region, RGN_DIFF);
+            } else {
+                ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
+            }
+            if (region) DeleteObject(region);
         }
         HDC buffer{};
         auto paintBuffer = BeginBufferedPaint(dc, &ps.rcPaint, BPBF_COMPATIBLEBITMAP, nullptr, &buffer);

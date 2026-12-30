@@ -86,3 +86,10 @@ jobs:
           path: build/portable/
           if-no-files-found: error
           retention-days: 14
+      - name: Upload standalone EXE
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/portable/VitraGlassDemo.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 14

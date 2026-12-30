@@ -80,23 +80,53 @@ void exercise(HWND window)
     require(std::abs(moved.center.x - p.x) <= 2 && std::abs(moved.center.y - p.y) <= 2,
             "drag did not translate panel");
 
+    // The bottom-right grip should stretch the panel, not move it.
+    const UINT dpi = GetDpiForWindow(window);
+    const LONG gripX = p.x + MulDiv(220 - 30, dpi, 96);
+    const LONG gripY = p.y + MulDiv(125 - 18, dpi, 96);
+    SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(gripX, gripY));
+    SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(gripX - 30, gripY - 25));
+    SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(gripX - 30, gripY - 25));
+    const Panel smaller = measure(window);
+    require(smaller.pixels < moved.pixels && std::abs(smaller.center.x - p.x + 15) <= 2 &&
+            std::abs(smaller.center.y - p.y + 12) <= 2, "corner drag did not resize panel");
+
     require(ClientToScreen(window, &p) != FALSE, "wheel coordinate conversion failed");
     SendMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(p.x, p.y));
-    require(measure(window).pixels > moved.pixels * 1.05, "wheel did not enlarge panel");
+    require(measure(window).pixels > smaller.pixels * 1.05, "wheel did not enlarge panel");
     SendMessageW(GetDlgItem(window, 103), BM_CLICK, 0, 0);
     const Panel reset = measure(window);
     require(reset.pixels == first.pixels && reset.center.x == first.center.x &&
             reset.center.y == first.center.y, "reset did not restore panel");
-    require(PostMessageW(window, WM_CLOSE, 0, 0) != FALSE, "WM_CLOSE failed");
+}
+
+void composition(HWND window)
+{
+    // Only a successful swap-chain present unhides this child. No screen capture.
+    const auto surface = FindWindowExW(window, nullptr, L"VitraSurface", nullptr);
+    require(surface != nullptr, "missing composition window");
+    auto waitVisible = [&] {
+        for (int i = 0; i < 200 && !IsWindowVisible(surface); ++i) Sleep(25);
+        require(IsWindowVisible(surface) != FALSE, "no successful DirectComposition present");
+    };
+    waitVisible();
+    std::puts("DirectComposition clear presented");
+    SendMessageW(GetDlgItem(window, 102), BM_CLICK, 0, 0);
+    require(!IsWindowVisible(surface), "solid did not hide the composition layer");
+    SendMessageW(GetDlgItem(window, 101), BM_CLICK, 0, 0);
+    waitVisible();
+    std::puts("DirectComposition frost presented after solid");
 }
 
 } // namespace
 
 int wmain(int argc, wchar_t** argv)
 {
-    if (argc != 2) return 2;
+    if (argc != 3) return 2;
+    const bool graphics = lstrcmpW(argv[2], L"composition") == 0;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    std::wstring command = L"\"" + std::wstring(argv[1]) + L"\" --solid";
+    std::wstring command = L"\"" + std::wstring(argv[1]) + L"\"";
+    if (!graphics) command += L" --solid";
     STARTUPINFOW startup{sizeof(STARTUPINFOW)};
     startup.dwFlags = STARTF_USESHOWWINDOW;
     startup.wShowWindow = SW_SHOWNOACTIVATE;
@@ -113,7 +143,10 @@ int wmain(int argc, wchar_t** argv)
     });
     int result = 1;
     try {
-        exercise(waitForWindow(child));
+        const auto window = waitForWindow(child);
+        if (graphics) composition(window);
+        else exercise(window);
+        require(PostMessageW(window, WM_CLOSE, 0, 0) != FALSE, "WM_CLOSE failed");
         DWORD code{};
         require(WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0 &&
                 GetExitCodeProcess(child.hProcess, &code) && code == 0, "unclean demo exit");

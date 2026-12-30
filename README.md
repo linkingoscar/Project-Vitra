@@ -6,7 +6,7 @@ Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目�
 
 ## 先验证一块玻璃
 
-登录 GitHub，打开 [Windows glass 构建记录](https://github.com/linkingoscar/Project-Vitra/actions/workflows/windows.yml)，选择最近成功的 `main` 构建。在 **Artifacts** 中下载 **VitraGlassDemo-win-x64**，解压后直接运行 `VitraGlassDemo.exe`。这是未签名的 Windows 11 x64 体验版。详见[操作说明](DEMO.md)。
+登录 GitHub，打开 [Windows glass 构建记录](https://github.com/linkingoscar/Project-Vitra/actions/workflows/windows.yml)，选择最近成功的 `main` 构建。在 **Artifacts** 中直接下载 `VitraGlassDemo.exe`，或下载带有校验和及说明的 **VitraGlassDemo-win-x64** 压缩包。这是未签名的 Windows 11 x64 体验版。详见[操作说明](DEMO.md)。
 
 在曲线与网格的交点上来回移动玻璃，观察边缘折射。切到磨砂后，面板下的细线变模糊，中央标记保持清晰。玻璃层使用 DirectComposition，底层画布只在面板有效区域内响应拖动，透明圆角与阴影不拦截输入。
 

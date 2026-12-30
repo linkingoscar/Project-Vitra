@@ -51,7 +51,8 @@ struct Geometry {
 
         const LONG dx = std::min(x, w - 1 - x), dy = std::min(y, h - 1 - y);
         const bool left = x < w / 2, top = y < h / 2;
-        if (dx < px(26) && dy < px(26))
+        const LONG corner = px(!left && !top ? 35 : 26); // Include the entire resize grip.
+        if (dx < corner && dy < corner)
             return top ? (left ? HTTOPLEFT : HTTOPRIGHT) : (left ? HTBOTTOMLEFT : HTBOTTOMRIGHT);
         if (dx < px(9)) return left ? HTLEFT : HTRIGHT;
         if (dy < px(9)) return top ? HTTOP : HTBOTTOM;
