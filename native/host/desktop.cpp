@@ -178,6 +178,7 @@ struct Panel {
         ++epoch;
         retry = false;
         status = reason;
+        SetWindowTextW(input, reason);
         stopDrag();
         if (session) session->cancel();
         if (visual) ShowWindow(visual, SW_HIDE);
@@ -198,11 +199,13 @@ struct Panel {
         }
         if (!visual || !registered) {
             status = L"窗口保护不可用";
+            SetWindowTextW(input, !visual ? L"Vitra Glass · Surface unavailable" : L"Vitra Glass · WTS unavailable");
             InvalidateRect(input, nullptr, FALSE);
             return;
         }
         const auto generation = ++epoch;
         prompting = true;
+        SetWindowTextW(input, L"Vitra Glass · Consent");
         const int answer = MessageBoxW(input,
             L"允许 Vitra 采集主显示器，为悬浮玻璃实时取景吗？\n\n"
             L"采集范围是整个主屏幕，可能包含其他应用中的敏感内容。画面仅在本机显存中短暂保留，不保存、不上传。"
@@ -211,6 +214,7 @@ struct Panel {
             L"拖动移动，滚轮缩放，双击切换清透和磨砂。右键或点击暂停即可停采，Esc 退出。",
             title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION | MB_TOPMOST);
         prompting = false;
+        SetWindowTextW(input, title);
         if (blocked() || generation != epoch || answer != IDYES || coversMonitor(screen) ||
             IsIconic(input) || !IsWindowVisible(input)) return;
         // No modal window remains. Both top-level windows must be excluded before constructing WGC.
@@ -225,6 +229,7 @@ struct Panel {
             const SIZE size{width(screen), height(screen)};
             session = std::make_unique<DesktopSession>(input, visual, monitor, size, view, epoch);
             status = L"等待桌面首帧";
+            SetWindowTextW(input, L"Vitra Glass · Starting");
             InvalidateRect(input, nullptr, FALSE);
         } catch (...) {
             restoreAffinity();
@@ -274,6 +279,7 @@ struct Panel {
                 return;
             }
             live = true;
+            SetWindowTextW(input, L"Vitra Glass · Live");
         }
     }
 

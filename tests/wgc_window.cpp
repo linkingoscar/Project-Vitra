@@ -34,11 +34,7 @@ LRESULT CALLBACK paint(HWND hwnd, UINT message, WPARAM w, LPARAM l)
 
 void capture(HWND owned, HANDLE cancel)
 {
-    atrium::Gpu gpu;
-    winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
-        gpu.device.put(), nullptr, gpu.context.put()));
-    gpu.device.as<ID3D11Multithread>()->SetMultithreadProtected(TRUE);
+    auto gpu = atrium::Gpu::ForMonitor(MonitorFromWindow(owned, MONITOR_DEFAULTTONEAREST));
     const D3D11_TEXTURE2D_DESC desc{1, 1, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
                                     D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
     winrt::com_ptr<ID3D11Texture2D> pixel;
@@ -82,10 +78,10 @@ int main()
     wc.lpfnWndProc = paint;
     wc.lpszClassName = L"VitraWgcTest";
     if (!cancel || !RegisterClassW(&wc)) return 1;
-    HWND owned = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP,
+    HWND owned = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"Vitra WGC test", WS_POPUP,
         20, 20, width, height, nullptr, nullptr, wc.hInstance, nullptr);
     if (!owned) return 1;
-    ShowWindow(owned, SW_SHOWNOACTIVATE);
+    ShowWindow(owned, SW_SHOWNORMAL);
     UpdateWindow(owned);
     int result = 1;
     std::thread worker([&] {
@@ -95,6 +91,8 @@ int main()
             capture(owned, cancel.get());
             std::puts("WGC window passed");
             result = 0;
+        } catch (const winrt::hresult_error& error) {
+            std::printf("WGC window HRESULT 0x%08X: %ls\n", static_cast<unsigned>(error.code()), error.message().c_str());
         } catch (...) {
             std::printf("WGC window failed HRESULT 0x%08X\n", static_cast<unsigned>(winrt::to_hresult()));
         }

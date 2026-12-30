@@ -36,6 +36,7 @@ HWND findWindow(DWORD pid, const wchar_t* type, const wchar_t* title = nullptr)
 
 void acceptSyntheticPrompt(DWORD syntheticPid)
 {
+    std::puts("Waiting for the synthetic host to ask for consent");
     HWND dialog{}, yes{};
     waitFor([&] {
         dialog = findWindow(syntheticPid, L"#32770", L"Vitra Glass");
@@ -127,6 +128,7 @@ void run(const wchar_t* path, bool synthetic)
         if (synthetic) {
             waitFor([&] { return findWindow(child.dwProcessId, L"VitraDesktopSurface"); },
                     "missing initial synthetic presentation");
+            std::puts("Synthetic desktop surface presented");
             DWORD affinity{};
             // Windows only exposes affinity for some window styles.
             if (GetWindowDisplayAffinity(panel, &affinity))
@@ -141,6 +143,14 @@ void run(const wchar_t* path, bool synthetic)
                 GetExitCodeProcess(child.hProcess, &code) && code == 0, "unclean desktop panel exit");
         CloseHandle(child.hProcess);
     } catch (...) {
+        const auto panel = findWindow(child.dwProcessId, L"VitraDesktopPanel");
+        const auto dialog = findWindow(child.dwProcessId, L"#32770");
+        wchar_t state[96]{};
+        if (panel) GetWindowTextW(panel, state, ARRAYSIZE(state));
+        char utf8[384]{};
+        WideCharToMultiByte(CP_UTF8, 0, state, -1, utf8, sizeof(utf8), nullptr, nullptr);
+        std::fprintf(stderr, "Panel visible=%d state=%s prompt=%d yes=%d\n", panel != nullptr,
+                     utf8, dialog != nullptr, dialog && GetDlgItem(dialog, IDYES));
         TerminateProcess(child.hProcess, 1);
         CloseHandle(child.hProcess);
         throw;
