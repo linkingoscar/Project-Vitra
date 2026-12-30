@@ -1,6 +1,7 @@
 // Exercise the real demo lens without creating a window or sampling the desktop.
 #include "backdrop.h"
 #include "chrome.h"
+#include "desktop_chrome.h"
 #include "geometry.h"
 #include "lens.h"
 #include "render/gpu.h"
@@ -23,9 +24,11 @@ void require(bool ok, const char* message)
 }
 
 // Compose the premultiplied DComp surface over the same scene used for refraction.
-Image draw(Lens& lens, const Geometry& g, const Image& background)
+Image draw(Lens& lens, const Geometry& g, const Image& background,
+           ID3D11Texture2D* desktop = nullptr, Material material = Material::Clear)
 {
-    require(lens.draw(g, Material::Clear), "lens presentation failed");
+    require(desktop ? lens.drawDesktop(g, material, desktop) : lens.draw(g, material),
+            "lens presentation failed");
     auto* texture = lens.offscreen();
     require(texture != nullptr, "missing WARP target");
     const RECT bounds = surfaceBounds(g);
@@ -56,7 +59,7 @@ Image draw(Lens& lens, const Geometry& g, const Image& background)
     return result;
 }
 
-void savePreview(Image& frame)
+void savePreview(Image& frame, bool desktop = false)
 {
     BITMAPINFO info{};
     auto& header = info.bmiHeader;
@@ -74,9 +77,18 @@ void savePreview(Image& frame)
     winrt::check_bool(bitmap);
     const auto old = SelectObject(dc, bitmap);
     std::memcpy(pixels, frame.data(), header.biSizeImage);
-    paintChrome(dc, width, height, 1.0f, false);
-    for (int i = 0; i < buttonCount; ++i)
-        paintButton(dc, buttonRect(i, width, height, 1.0f), i, 0, 1.0f, false, false);
+    if (desktop) {
+        // Add the paused GDI panel to the comparison sheet, without any live window.
+        auto region = CreateRoundRectRgn(300, 432, 741, 613, 76, 76);
+        SelectClipRgn(dc, region);
+        DeleteObject(region);
+        SetViewportOrgEx(dc, 300, 432, nullptr);
+        paintDesktopSolid(dc, 440, 180, 1.f, 38, L"纯色 · 已停止采集", true);
+    } else {
+        paintChrome(dc, width, height, 1.0f, false);
+        for (int i = 0; i < buttonCount; ++i)
+            paintButton(dc, buttonRect(i, width, height, 1.0f), i, 0, 1.0f, false, false);
+    }
     GdiFlush();
     std::memcpy(frame.data(), pixels, header.biSizeImage);
     SelectObject(dc, old);
@@ -88,7 +100,7 @@ void savePreview(Image& frame)
     file.bfType = 0x4d42;
     file.bfOffBits = sizeof(file) + sizeof(header);
     file.bfSize = file.bfOffBits + header.biSizeImage;
-    std::ofstream output("preview.bmp", std::ios::binary);
+    std::ofstream output(desktop ? "desktop-preview.bmp" : "preview.bmp", std::ios::binary);
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output.write(reinterpret_cast<const char*>(&file), sizeof(file));
     output.write(reinterpret_cast<const char*>(&header), sizeof(header));
@@ -138,6 +150,17 @@ void run()
     require(g.panel.right - g.panel.left > before.right - before.left && enlarged != moved,
             "lens did not resize");
     savePreview(first);
+    // Render two independent panel states on an entirely synthetic monitor.
+    const D3D11_TEXTURE2D_DESC desc{width, height, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
+                                   D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE};
+    const D3D11_SUBRESOURCE_DATA data{background.data(), width * 4, 0};
+    winrt::com_ptr<ID3D11Texture2D> grid;
+    winrt::check_hresult(lens.gpu().device->CreateTexture2D(&desc, &data, grid.put()));
+    g.panel = {56, 137, 496, 387};
+    auto sheet = draw(lens, g, background, grid.get());
+    OffsetRect(&g.panel, 488, 0);
+    sheet = draw(lens, g, sheet, grid.get(), Material::Frost);
+    savePreview(sheet, true);
     std::puts("Demo WARP: drag, zoom and composed 1040x650 preview passed");
 }
 } // namespace

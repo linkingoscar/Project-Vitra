@@ -17,10 +17,16 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "Project Vitra"
-            VALUE "FileDescription", "Vitra Glass Demo"
             VALUE "FileVersion", "0.1.0.0 preview"
+#ifdef VITRA_GRID_DEMO
+            VALUE "FileDescription", "Vitra Glass Demo"
             VALUE "InternalName", "VitraGlassDemo"
             VALUE "OriginalFilename", "VitraGlassDemo.exe"
+#else
+            VALUE "FileDescription", "Vitra Glass"
+            VALUE "InternalName", "VitraGlass"
+            VALUE "OriginalFilename", "VitraGlass.exe"
+#endif
             VALUE "ProductName", "Project Vitra"
             VALUE "ProductVersion", "0.1.0.0 preview"
         END

@@ -1,0 +1,32 @@
+#pragma once
+
+#include "render/gpu.h"
+
+#include <functional>
+#include <memory>
+
+namespace vitra {
+
+// Single-owner MTA session. Construct only after consent and window exclusion.
+class MonitorCapture {
+public:
+#ifdef VITRA_WGC_TEST_WINDOW
+    MonitorCapture(const atrium::Gpu& gpu, HWND ownedTestWindow, int width, int height, HANDLE cancel);
+#else
+    MonitorCapture(const atrium::Gpu& gpu, HMONITOR monitor, int width, int height, HANDLE cancel);
+#endif
+    ~MonitorCapture();
+    MonitorCapture(const MonitorCapture&) = delete;
+    MonitorCapture& operator=(const MonitorCapture&) = delete;
+
+    HANDLE event() const noexcept; // Borrowed auto-reset handle for frame arrival or loss.
+    bool lost() const noexcept;
+    // False means no frame is queued. The texture is valid only inside consume.
+    bool take(const std::function<void(ID3D11Texture2D*)>& consume);
+
+private:
+    struct State;
+    std::unique_ptr<State> state;
+};
+
+} // namespace vitra

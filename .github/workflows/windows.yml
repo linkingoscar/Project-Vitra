@@ -32,46 +32,57 @@ jobs:
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
       - name: Check Rust ABI layout without linking the host
         run: rustc --edition 2021 --target x86_64-pc-windows-msvc --crate-type lib --emit metadata --out-dir build abi/vitra_glass.rs
-      - name: Compile ABI checks, HLSL, static library, demo and tests
+      - name: Compile ABI checks, HLSL, libraries, desktop panel, demo and tests
         run: cmake --build build --config Release --parallel 4
-      - name: Verify offscreen pixels and demo behavior
+      - name: Verify synthetic frames and window behavior without desktop capture
         run: ctest --test-dir build -C Release --verbose --no-tests=error
-      - name: Verify portable executable and embedded resources
+      - name: Verify and stage both portable executables with licenses and checksums
         env:
           VSLANG: '1033'
         run: |
-          $exe = 'build\Release\VitraGlassDemo.exe'
           $pf86 = [Environment]::GetFolderPath('ProgramFilesX86')
           $dumpbin = & "$pf86\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
-          $pe = & $dumpbin /nologo /headers /dependents $exe | Out-String
-          if ($LASTEXITCODE -ne 0 -or $pe -notmatch '(?m)^\s*8664\s+machine\b') { throw 'Expected an x64 executable' }
-          if ($pe -match '(?m)^\s*(VCRUNTIME|MSVCP|MSVCR\d|ucrtbase|api-ms-win-crt-)\S*\.dll') { throw "Dynamic CRT dependency: $($Matches[0])" }
           $mt = Get-Item "$pf86\Windows Kits\10\bin\*\x64\mt.exe" | Select-Object -Last 1 -ExpandProperty FullName
-          & $mt -nologo "-inputresource:$exe;#1" -out:build\embedded.manifest
-          if ($LASTEXITCODE -ne 0 -or !(Select-String -LiteralPath build/embedded.manifest -SimpleMatch 'PerMonitorV2' -Quiet)) { throw 'Missing PerMonitorV2 manifest' }
-          $binary = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($exe))
           $license = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes('third-party/atrium/LICENSE'))
-          if (!$binary.Contains($license)) { throw 'Missing embedded Atrium license' }
+          $guides = @{ VitraGlass = 'DESKTOP.md'; VitraGlassDemo = 'DEMO.md' }
+          foreach ($app in $guides.Keys) {
+            $exe = "build\Release\$app.exe"
+            Write-Host "Checking $exe"
+            $pe = & $dumpbin /nologo /headers /dependents $exe | Out-String
+            if ($LASTEXITCODE -ne 0 -or $pe -notmatch '(?m)^\s*8664\s+machine\b') { throw 'Expected an x64 executable' }
+            if ($pe -match '(?m)^\s*(VCRUNTIME|MSVCP|MSVCR\d|ucrtbase|api-ms-win-crt-)\S*\.dll') { throw "Dynamic CRT dependency: $($Matches[0])" }
+            $manifest = "build\$app.manifest"
+            & $mt -nologo "-inputresource:$exe;#1" "-out:$manifest"
+            if ($LASTEXITCODE -ne 0 -or !(Select-String -LiteralPath $manifest -SimpleMatch 'PerMonitorV2' -Quiet)) { throw 'Missing PerMonitorV2 manifest' }
+            $binary = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($exe))
+            if (!$binary.Contains($license)) { throw 'Missing embedded Atrium license' }
+
+            $folder = "build/portable/$app"
+            New-Item -ItemType Directory -Path $folder | Out-Null
+            Copy-Item -LiteralPath @($exe, $guides[$app]) -Destination $folder
+            Copy-Item -LiteralPath third-party/atrium/LICENSE -Destination "$folder/Atrium-LICENSE.txt"
+            $checksums = Get-ChildItem -LiteralPath $folder -File | Sort-Object Name | ForEach-Object {
+              $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            }
+            $checksums | Set-Content -LiteralPath "$folder/SHA256SUMS.txt" -Encoding ascii
+            $checksums
+          }
       - name: Encode synthetic preview as PNG
         run: |
           Add-Type -AssemblyName System.Drawing
-          $image = [System.Drawing.Image]::FromFile('build/preview.bmp')
-          try { $image.Save('build/preview.png', [System.Drawing.Imaging.ImageFormat]::Png) }
-          finally { $image.Dispose() }
-      - name: Stage portable demo and checksums
-        run: |
-          New-Item -ItemType Directory -Path build/portable | Out-Null
-          Copy-Item -LiteralPath build/Release/VitraGlassDemo.exe -Destination build/portable/
-          Copy-Item -LiteralPath third-party/atrium/LICENSE -Destination build/portable/Atrium-LICENSE.txt
-          if (Test-Path -LiteralPath DEMO.md -PathType Leaf) {
-            Copy-Item -LiteralPath DEMO.md -Destination build/portable/
+          foreach ($name in 'preview', 'desktop-preview') {
+            $image = [System.Drawing.Image]::FromFile("build/$name.bmp")
+            try { $image.Save("build/$name.png", [System.Drawing.Imaging.ImageFormat]::Png) }
+            finally { $image.Dispose() }
           }
-          $checksums = Get-ChildItem -LiteralPath build/portable -File | Sort-Object Name | ForEach-Object {
-            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $($_.Name)"
-          }
-          $checksums | Set-Content -LiteralPath build/portable/SHA256SUMS.txt -Encoding ascii
-          $checksums
+      - name: Upload synthetic desktop material comparison
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VitraGlass-preview
+          path: build/desktop-preview.png
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload synthetic preview
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -83,13 +94,27 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VitraGlassDemo-win-x64
-          path: build/portable/
+          path: build/portable/VitraGlassDemo/
           if-no-files-found: error
           retention-days: 14
-      - name: Upload standalone EXE
+      - name: Upload standalone demo EXE
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: build/portable/VitraGlassDemo.exe
+          path: build/portable/VitraGlassDemo/VitraGlassDemo.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload portable desktop panel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VitraGlass-win-x64
+          path: build/portable/VitraGlass/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload standalone desktop EXE
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/portable/VitraGlass/VitraGlass.exe
           archive: false
           if-no-files-found: error
           retention-days: 14

@@ -6,7 +6,7 @@ namespace vitra {
 namespace {
 
 // Keep the controls sharp by drawing them after the optical pass.
-void overlay(ID2D1DeviceContext2* dc, const Geometry& g, const RECT& bounds)
+void overlay(ID2D1DeviceContext2* dc, const Geometry& g, const RECT& bounds, bool desktop)
 {
     const float s = g.scale;
     const float x = (bounds.right - bounds.left) * 0.5f;
@@ -16,11 +16,35 @@ void overlay(ID2D1DeviceContext2* dc, const Geometry& g, const RECT& bounds)
     winrt::com_ptr<ID2D1SolidColorBrush> ink;
     winrt::check_hresult(dc->CreateSolidColorBrush(D2D1::ColorF(0xffffff, 0.58f), ink.put()));
     const auto grip = D2D1::RectF(x - 18*s, inset + 13*s, x + 18*s, inset + 16*s);
+    if (desktop) {
+        const float statusX = inset + 30*s, statusY = inset + 28*s;
+        const float pauseX = 2*x - inset - 60*s, closeX = 2*x - inset - 29*s, top = inset + 27*s;
+        ink->SetColor(D2D1::ColorF(0x0b1830, 0.65f));
+        dc->FillEllipse(D2D1::Ellipse({statusX, statusY}, 7*s, 7*s), ink.get());
+        for (float cx : {pauseX, closeX})
+            dc->FillEllipse(D2D1::Ellipse({cx, top}, 13*s, 13*s), ink.get());
+        ink->SetColor(D2D1::ColorF(0x55f5d9, 1.f));
+        dc->FillEllipse(D2D1::Ellipse({statusX, statusY}, 4*s, 4*s), ink.get());
+
+        ink->SetColor(D2D1::ColorF(0xffffff, 0.98f));
+        for (float sign : {-1.f, 1.f}) {
+            const float bar = pauseX + sign * 2.35f*s;
+            dc->DrawLine({bar, top - 5*s}, {bar, top + 5*s}, ink.get(), 2.5f*s);
+            dc->DrawLine({closeX - 4.5f*s, top - sign * 4.5f*s},
+                         {closeX + 4.5f*s, top + sign * 4.5f*s}, ink.get(), 1.75f*s);
+        }
+
+        // A fine outline keeps the grip visible even over white documents.
+        ink->SetColor(D2D1::ColorF(0x0b1830, 0.32f));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(grip, 1.5f*s, 1.5f*s), ink.get(), 1.5f*s);
+        ink->SetColor(D2D1::ColorF(0xffffff, 0.78f));
+    }
     dc->FillRoundedRectangle(D2D1::RoundedRect(grip, 1.5f*s, 1.5f*s), ink.get());
     for (float length : {6.f, 12.f}) {
         const float r = 2*x - inset - 18*s, b = 2*y - inset - 18*s;
         dc->DrawLine({r - length*s, b}, {r, b - length*s}, ink.get(), 1.5f*s);
     }
+    if (desktop) return; // Keep the working area clear for text and moving content.
 
     // Two ribbons form a folded V. A dark underprint keeps it legible on the grid.
     auto stroke = [&](float from, float to, float shift, D2D1_COLOR_F color) {
@@ -61,7 +85,17 @@ void Lens::setBackdrop(const std::vector<std::uint32_t>& pixels, int w, int h)
 
 bool Lens::draw(const Geometry& g, Material material)
 {
-    if (!background || material == Material::Solid)
+    return render(g, material, background.get(), false);
+}
+
+bool Lens::drawDesktop(const Geometry& g, Material material, ID3D11Texture2D* frame)
+{
+    return render(g, material, frame, true);
+}
+
+bool Lens::render(const Geometry& g, Material material, ID3D11Texture2D* source, bool desktop)
+{
+    if (!source || material == Material::Solid)
         throw std::logic_error("no glass source");
     const auto bounds = surfaceBounds(g);
     const int w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;
@@ -75,10 +109,10 @@ bool Lens::draw(const Geometry& g, Material material)
     if (!renderer->Ready())
         return false;
     renderer->Resize(w, h);
-    // Crop and translate together: the grid is anchored to the canvas, not the lens.
-    renderer->SetOffset({bounds.left, bounds.top});
-    renderer->Poll();
-    renderer->UpdateBackdrop(background.get(), bounds.left, bounds.top);
+    // The demo translates inside a fixed canvas. The desktop HWND already moved.
+    renderer->SetOffset(desktop ? POINT{} : POINT{bounds.left, bounds.top});
+    if (!desktop) renderer->Poll(); // Never map the desktop luminance grid on the CPU.
+    renderer->UpdateBackdrop(source, bounds.left, bounds.top);
     const bool frost = material == Material::Frost;
     atrium::GlassParams p{};
     p.inset = float(g.panel.left - bounds.left);
@@ -96,7 +130,7 @@ bool Lens::draw(const Geometry& g, Material material)
     p.shadow = 0.50f;
     p.lightX = -0.6f;
     p.lightY = -0.8f;
-    if (!renderer->HasBackdrop() || !renderer->Present(p, [&](auto* dc) { overlay(dc, g, bounds); }))
+    if (!renderer->HasBackdrop() || !renderer->Present(p, [&](auto* dc) { overlay(dc, g, bounds, desktop); }))
         throw std::runtime_error("glass presentation failed");
     return !renderer->LastPresentBusy();
 }
