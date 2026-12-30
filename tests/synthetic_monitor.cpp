@@ -1,8 +1,18 @@
 // Link-time replacement for monitor.cpp. This test host contains no WGC implementation.
 #include "monitor.h"
 #include "backdrop.h"
+#include "desktop_prompt.h"
 
 namespace vitra {
+
+// Script two grants and then a denial. No OS consent prompts are automated.
+bool confirmCapture(HWND input)
+{
+    static UINT_PTR count{};
+    ++count;
+    SetPropW(input, L"TestConsentRequests", reinterpret_cast<HANDLE>(count));
+    return count <= 2;
+}
 
 struct MonitorCapture::State {
     winrt::handle ready;

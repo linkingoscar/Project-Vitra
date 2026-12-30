@@ -12,9 +12,6 @@
 #include <atomic>
 #include <optional>
 #include <utility>
-#ifdef VITRA_WGC_TEST_WINDOW
-#include <cstdio>
-#endif
 
 namespace vitra {
 namespace {
@@ -94,7 +91,6 @@ MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR monitor, int wid
     const auto factory = winrt::get_activation_factory<capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
 #ifdef VITRA_WGC_TEST_WINDOW
     // CI can exercise the frame pool on its own generated test pattern only.
-    std::puts("WGC: create item for owned window");
     DWORD pid{};
     if (!ownedTestWindow || !GetWindowThreadProcessId(ownedTestWindow, &pid) || pid != GetCurrentProcessId())
         throw winrt::hresult_access_denied();
@@ -106,9 +102,6 @@ MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR monitor, int wid
                                                   winrt::put_abi(s.item)));
 #endif
     if (!s.item) throw winrt::hresult_error(E_FAIL);
-#ifdef VITRA_WGC_TEST_WINDOW
-    std::puts("WGC: bind closed signal and wrap DXGI device");
-#endif
     s.closed = s.item.Closed([signal = s.signal](auto&&, auto&&) noexcept { signal->notify(true); });
     s.size = s.item.Size();
     if (s.size.Width != width || s.size.Height != height) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
@@ -117,24 +110,15 @@ MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR monitor, int wid
     winrt::com_ptr<::IInspectable> projected;
     winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(gpu.device.as<IDXGIDevice>().get(), projected.put()));
     s.device = projected.as<directx::Direct3D11::IDirect3DDevice>();
-#ifdef VITRA_WGC_TEST_WINDOW
-    std::puts("WGC: initialize free-threaded frame pool");
-#endif
     s.pool = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
         s.device, directx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, s.size);
     s.arrived = s.pool.FrameArrived([signal = s.signal](auto&&, auto&&) noexcept { signal->notify(false); });
     s.session = s.pool.CreateCaptureSession(s.item);
-#ifdef VITRA_WGC_TEST_WINDOW
-    std::puts("WGC: disable cursor capture and start");
-#endif
     s.session.IsCursorCaptureEnabled(false);
     // Keep the Windows capture indicator and never switch to a different capture API.
     if (lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
     if (WaitForSingleObject(cancel, 0) != WAIT_TIMEOUT) throw winrt::hresult_canceled();
     s.session.StartCapture();
-#ifdef VITRA_WGC_TEST_WINDOW
-    std::puts("WGC: awaiting frames");
-#endif
 }
 
 MonitorCapture::~MonitorCapture() = default;

@@ -42,7 +42,7 @@ add_library(vitra_desktop STATIC native/host/desktop_session.cpp
     native/host/desktop_chrome.cpp)
 target_include_directories(vitra_desktop PRIVATE native/capture)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
-vitra_app(VitraGlass native/host/desktop.cpp)
+vitra_app(VitraGlass native/host/desktop.cpp native/host/desktop_prompt.cpp)
 target_link_libraries(VitraGlass PRIVATE vitra_desktop vitra_capture)
 
 include(CTest)

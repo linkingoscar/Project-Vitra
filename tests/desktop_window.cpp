@@ -34,16 +34,11 @@ HWND findWindow(DWORD pid, const wchar_t* type, const wchar_t* title = nullptr)
     return nullptr;
 }
 
-void acceptSyntheticPrompt(DWORD syntheticPid)
+void checkConsentRequests(HWND panel, UINT_PTR count)
 {
-    std::puts("Waiting for the synthetic host to ask for consent");
-    HWND dialog{}, yes{};
     waitFor([&] {
-        dialog = findWindow(syntheticPid, L"#32770", L"Vitra Glass");
-        return dialog && (yes = GetDlgItem(dialog, IDYES)) != nullptr;
-    }, "missing synthetic consent prompt");
-    require(PostMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDYES, BN_CLICKED),
-                         reinterpret_cast<LPARAM>(yes)) != FALSE, "synthetic consent failed");
+        return reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == count;
+    }, "wrong number of consent requests");
 }
 
 RECT bounds(HWND hwnd)
@@ -100,11 +95,14 @@ void exercise(HWND panel, DWORD syntheticPid)
     require(!findWindow(syntheticPid, surfaceClass), "pause left the old frame visible");
 
     require(PostMessageW(panel, WM_KEYDOWN, '1', 0) != FALSE, "retry key failed");
-    acceptSyntheticPrompt(syntheticPid);
+    checkConsentRequests(panel, 2);
     waitFor(aligned, "missing second synthetic session");
     waitFor([&] { return !findWindow(syntheticPid, surfaceClass); },
             "simulated capture loss left the old frame visible", 2200);
     require(IsWindowVisible(panel) != FALSE, "capture loss also hid the fallback");
+    send(panel, WM_KEYDOWN, '2', 0);
+    checkConsentRequests(panel, 3);
+    require(!findWindow(syntheticPid, surfaceClass), "consent denial still showed the glass surface");
 }
 
 void run(const wchar_t* path, bool synthetic)
@@ -121,11 +119,11 @@ void run(const wchar_t* path, bool synthetic)
                            nullptr, &startup, &child) != FALSE, "desktop panel startup failed");
     CloseHandle(child.hThread);
     try {
-        if (synthetic) acceptSyntheticPrompt(child.dwProcessId);
         HWND panel{};
         waitFor([&] { return (panel = findWindow(child.dwProcessId, L"VitraDesktopPanel")) != nullptr; },
                 "missing input panel");
         if (synthetic) {
+            checkConsentRequests(panel, 1);
             waitFor([&] { return findWindow(child.dwProcessId, L"VitraDesktopSurface"); },
                     "missing initial synthetic presentation");
             std::puts("Synthetic desktop surface presented");
@@ -144,13 +142,11 @@ void run(const wchar_t* path, bool synthetic)
         CloseHandle(child.hProcess);
     } catch (...) {
         const auto panel = findWindow(child.dwProcessId, L"VitraDesktopPanel");
-        const auto dialog = findWindow(child.dwProcessId, L"#32770");
         wchar_t state[96]{};
         if (panel) GetWindowTextW(panel, state, ARRAYSIZE(state));
         char utf8[384]{};
         WideCharToMultiByte(CP_UTF8, 0, state, -1, utf8, sizeof(utf8), nullptr, nullptr);
-        std::fprintf(stderr, "Panel visible=%d state=%s prompt=%d yes=%d\n", panel != nullptr,
-                     utf8, dialog != nullptr, dialog && GetDlgItem(dialog, IDYES));
+        std::fprintf(stderr, "Panel visible=%d state=%s\n", panel != nullptr, utf8);
         TerminateProcess(child.hProcess, 1);
         CloseHandle(child.hProcess);
         throw;
