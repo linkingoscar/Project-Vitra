@@ -1,0 +1,104 @@
+#include "lens.h"
+
+#include <stdexcept>
+
+namespace vitra {
+namespace {
+
+// Keep the controls sharp by drawing them after the optical pass.
+void overlay(ID2D1DeviceContext2* dc, const Geometry& g, const RECT& bounds)
+{
+    const float s = g.scale;
+    const float x = (bounds.right - bounds.left) * 0.5f;
+    const float y = (bounds.bottom - bounds.top) * 0.5f;
+    const float inset = float(g.panel.top - bounds.top);
+    dc->SetDpi(96, 96);
+    winrt::com_ptr<ID2D1SolidColorBrush> ink;
+    winrt::check_hresult(dc->CreateSolidColorBrush(D2D1::ColorF(0xffffff, 0.58f), ink.put()));
+    const auto grip = D2D1::RectF(x - 18*s, inset + 13*s, x + 18*s, inset + 16*s);
+    dc->FillRoundedRectangle(D2D1::RoundedRect(grip, 1.5f*s, 1.5f*s), ink.get());
+    for (float length : {6.f, 12.f}) {
+        const float r = 2*x - inset - 18*s, b = 2*y - inset - 18*s;
+        dc->DrawLine({r - length*s, b}, {r, b - length*s}, ink.get(), 1.5f*s);
+    }
+
+    // Two ribbons form a folded V. A dark underprint keeps it legible on the grid.
+    auto stroke = [&](float from, float to, float shift, D2D1_COLOR_F color) {
+        ink->SetColor(color);
+        dc->DrawLine({x + from*s, y + (shift - 20)*s},
+                     {x + to*s, y + (shift + 21)*s}, ink.get(), 13*s);
+    };
+    for (float shift : {3.f, 0.f}) {
+        stroke(-23, -3, shift, shift ? D2D1::ColorF(0x09052b, 0.24f) : D2D1::ColorF(0xb9f6ff, 0.82f));
+        stroke(23, 3, shift, shift ? D2D1::ColorF(0x09052b, 0.24f) : D2D1::ColorF(0xffffff, 0.98f));
+    }
+}
+
+} // namespace
+
+RECT surfaceBounds(const Geometry& geometry)
+{
+    RECT bounds = geometry.panel;
+    const int margin = std::lround(18 * geometry.scale);
+    InflateRect(&bounds, margin, margin);
+    return bounds;
+}
+
+Lens::Lens(HWND window, HMONITOR monitor)
+    : target(window), device(window ? atrium::Gpu::ForMonitor(monitor) : atrium::Gpu::ForWarp())
+{}
+
+void Lens::setBackdrop(const std::vector<std::uint32_t>& pixels, int w, int h)
+{
+    if (w <= 0 || h <= 0 || pixels.size() != size_t(w) * h)
+        throw std::invalid_argument("invalid grid extent");
+    const D3D11_TEXTURE2D_DESC desc{UINT(w), UINT(h), 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    {1, 0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE};
+    const D3D11_SUBRESOURCE_DATA data{pixels.data(), UINT(w) * 4, 0};
+    background = nullptr;
+    winrt::check_hresult(device.device->CreateTexture2D(&desc, &data, background.put()));
+}
+
+bool Lens::draw(const Geometry& g, Material material)
+{
+    if (!background || material == Material::Solid)
+        throw std::logic_error("no glass source");
+    const auto bounds = surfaceBounds(g);
+    const int w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;
+    using Renderer = atrium::GlassRenderer;
+    if (!renderer) {
+        if (target)
+            renderer = std::make_unique<Renderer>(device, target, w, h, true, true, true);
+        else
+            renderer = std::make_unique<Renderer>(Renderer::Offscreen{}, device, w, h, true, true);
+    }
+    if (!renderer->Ready())
+        return false;
+    renderer->Resize(w, h);
+    // Crop and translate together: the grid is anchored to the canvas, not the lens.
+    renderer->SetOffset({bounds.left, bounds.top});
+    renderer->Poll();
+    renderer->UpdateBackdrop(background.get(), bounds.left, bounds.top);
+    const bool frost = material == Material::Frost;
+    atrium::GlassParams p{};
+    p.inset = float(g.panel.left - bounds.left);
+    p.radius = float(g.radius());
+    p.edge = 21 * g.scale;
+    p.refract = frost ? 0.f : std::min(48.f, 19 * g.scale);
+    p.dispersion = frost ? 0.f : 0.17f;
+    p.blurMix = frost ? 1.f : 0.18f;
+    p.blurLod = frost ? 4.6f : 2.4f;
+    p.tintMix = frost ? 0.33f : 0.105f;
+    p.tintR = 0.68f;
+    p.tintG = 0.84f;
+    p.tintB = p.tintA = 1;
+    p.highlight = frost ? 0.4f : 0.84f;
+    p.shadow = 0.50f;
+    p.lightX = -0.6f;
+    p.lightY = -0.8f;
+    if (!renderer->HasBackdrop() || !renderer->Present(p, [&](auto* dc) { overlay(dc, g, bounds); }))
+        throw std::runtime_error("glass presentation failed");
+    return !renderer->LastPresentBusy();
+}
+
+} // namespace vitra

@@ -9,10 +9,28 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-add_compile_options(/W4 "$<$<COMPILE_LANGUAGE:CXX>:/permissive->" /utf-8 /guard:cf)
+add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/W4;/utf-8;/guard:cf>"
+    "$<$<COMPILE_LANGUAGE:CXX>:/permissive->")
 add_link_options(/GUARD:CF /CETCOMPAT)
 
 add_subdirectory(native/glass)
+
+enable_language(RC)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_library(vitra_scene STATIC native/host/backdrop.cpp native/host/chrome.cpp native/host/lens.cpp)
+target_include_directories(vitra_scene PUBLIC native/host)
+target_link_libraries(vitra_scene PUBLIC vitra_glass gdi32 user32)
+
+set(icon "${CMAKE_CURRENT_BINARY_DIR}/vitra.ico")
+add_custom_command(OUTPUT "${icon}"
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/native/host/make_icon.py" "${icon}"
+    DEPENDS native/host/make_icon.py VERBATIM)
+add_custom_target(vitra_icon DEPENDS "${icon}")
+add_executable(VitraGlassDemo WIN32 native/host/main.cpp native/host/compositor.cpp
+    native/host/demo.rc native/host/demo.manifest)
+add_dependencies(VitraGlassDemo vitra_icon)
+target_include_directories(VitraGlassDemo PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" third-party/atrium)
+target_link_libraries(VitraGlassDemo PRIVATE vitra_scene dwmapi uxtheme)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -27,4 +45,15 @@ if(BUILD_TESTING)
     target_link_libraries(vitra_warp_tests PRIVATE vitra_glass)
     add_test(NAME glass.warp COMMAND vitra_warp_tests)
     set_tests_properties(glass.warp PROPERTIES TIMEOUT 60)
+
+    foreach(test IN ITEMS geometry demo_preview demo_window)
+        add_executable(vitra_${test} tests/${test}.cpp)
+        target_link_libraries(vitra_${test} PRIVATE vitra_scene)
+    endforeach()
+    add_dependencies(vitra_demo_window VitraGlassDemo)
+    add_test(NAME demo.geometry COMMAND vitra_geometry)
+    add_test(NAME demo.preview COMMAND vitra_demo_preview)
+    add_test(NAME demo.window COMMAND vitra_demo_window "$<TARGET_FILE:VitraGlassDemo>" solid)
+    add_test(NAME demo.composition COMMAND vitra_demo_window "$<TARGET_FILE:VitraGlassDemo>" composition)
+    set_tests_properties(demo.geometry demo.preview demo.window demo.composition PROPERTIES TIMEOUT 45)
 endif()
