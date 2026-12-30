@@ -8,7 +8,7 @@
 
 namespace vitra {
 
-// All public coordinates are client pixels. The panel excludes its shadow.
+// Physical pixels relative to the canvas or the captured monitor. The panel excludes its shadow.
 struct Geometry {
     RECT area{};
     RECT panel{};
@@ -20,6 +20,13 @@ struct Geometry {
         const LONG left = std::min<LONG>(px(20), std::max(0, w));
         const LONG top = std::min<LONG>(px(74), std::max(0, h));
         area = {left, top, std::max(left, w - px(20)), std::max(top, h - px(92))};
+        layoutArea(area, scale);
+    }
+
+    void layoutArea(RECT work, float dpiScale)
+    {
+        scale = dpiScale > 0 ? dpiScale : 1.0f;
+        area = work;
         if (!widthDip)
             reset();
         else

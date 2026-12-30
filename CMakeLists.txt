@@ -26,11 +26,24 @@ add_custom_command(OUTPUT "${icon}"
     COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/native/host/make_icon.py" "${icon}"
     DEPENDS native/host/make_icon.py VERBATIM)
 add_custom_target(vitra_icon DEPENDS "${icon}")
-add_executable(VitraGlassDemo WIN32 native/host/main.cpp native/host/compositor.cpp
-    native/host/demo.rc native/host/demo.manifest)
-add_dependencies(VitraGlassDemo vitra_icon)
-target_include_directories(VitraGlassDemo PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" third-party/atrium)
-target_link_libraries(VitraGlassDemo PRIVATE vitra_scene dwmapi uxtheme)
+function(vitra_app name)
+    add_executable(${name} WIN32 ${ARGN} native/host/demo.rc native/host/demo.manifest)
+    add_dependencies(${name} vitra_icon)
+    target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" third-party/atrium native/capture)
+    target_link_libraries(${name} PRIVATE vitra_scene dwmapi uxtheme)
+endfunction()
+
+vitra_app(VitraGlassDemo native/host/main.cpp native/host/compositor.cpp)
+target_compile_definitions(VitraGlassDemo PRIVATE VITRA_GRID_DEMO)
+
+add_library(vitra_capture STATIC native/capture/monitor.cpp)
+target_link_libraries(vitra_capture PRIVATE vitra_glass windowsapp)
+add_library(vitra_desktop STATIC native/host/desktop_session.cpp
+    native/host/desktop_chrome.cpp)
+target_include_directories(vitra_desktop PRIVATE native/capture)
+target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
+vitra_app(VitraGlass native/host/desktop.cpp)
+target_link_libraries(VitraGlass PRIVATE vitra_desktop vitra_capture)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -56,4 +69,18 @@ if(BUILD_TESTING)
     add_test(NAME demo.window COMMAND vitra_demo_window "$<TARGET_FILE:VitraGlassDemo>" solid)
     add_test(NAME demo.composition COMMAND vitra_demo_window "$<TARGET_FILE:VitraGlassDemo>" composition)
     set_tests_properties(demo.geometry demo.preview demo.window demo.composition PROPERTIES TIMEOUT 45)
+
+    # The host accepting test consent is never linked to the real WGC adapter.
+    vitra_app(VitraGlassSynthetic native/host/desktop.cpp tests/synthetic_monitor.cpp)
+    target_link_libraries(VitraGlassSynthetic PRIVATE vitra_desktop)
+    add_executable(vitra_desktop_pixels tests/desktop_pixels.cpp)
+    target_include_directories(vitra_desktop_pixels PRIVATE native/capture)
+    target_link_libraries(vitra_desktop_pixels PRIVATE vitra_scene)
+    add_executable(vitra_desktop_window tests/desktop_window.cpp)
+    add_dependencies(vitra_desktop_window VitraGlass VitraGlassSynthetic)
+    target_link_libraries(vitra_desktop_window PRIVATE vitra_scene)
+    add_test(NAME desktop.pixels COMMAND vitra_desktop_pixels)
+    add_test(NAME desktop.window COMMAND vitra_desktop_window
+        "$<TARGET_FILE:VitraGlass>" "$<TARGET_FILE:VitraGlassSynthetic>")
+    set_tests_properties(desktop.pixels desktop.window PROPERTIES TIMEOUT 45)
 endif()

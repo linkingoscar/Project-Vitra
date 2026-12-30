@@ -2,19 +2,20 @@
 
 Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目标是提供一条悬浮应用栏（Dock），让用户启动应用、切换窗口、自由调节玻璃材质，同时保留熟悉的系统任务栏。
 
-**开发状态**　v0.1 已进入 B 阶段。Vitra Glass Demo 可在合成网格上拖动和缩放玻璃面板，切换清透、磨砂和纯色。当前版本不采集桌面。
+**开发状态**　v0.1 已进入 C 阶段。Vitra Glass 可作为独立的桌面悬浮面板使用。征得同意并确认自身窗口已排除后，程序通过 Windows Graphics Capture 采集主显示器，按面板位置实时折射或模糊背景。
 
 ## 先验证一块玻璃
 
-登录 GitHub，打开 [Windows glass 构建记录](https://github.com/linkingoscar/Project-Vitra/actions/workflows/windows.yml)，选择最近成功的 `main` 构建。在 **Artifacts** 中直接下载 `VitraGlassDemo.exe`，或下载带有校验和及说明的 **VitraGlassDemo-win-x64** 压缩包。这是未签名的 Windows 11 x64 体验版。详见[操作说明](DEMO.md)。
+登录 GitHub，打开 [Windows glass 构建记录](https://github.com/linkingoscar/Project-Vitra/actions/workflows/windows.yml)，选择最近成功的 `main` 构建。在 **Artifacts** 中下载对应的单文件 EXE，或带校验和及说明的同名 win-x64 压缩包。两个版本均为未签名的 Windows 11 x64 体验版。
 
-在曲线与网格的交点上来回移动玻璃，观察边缘折射。切到磨砂后，面板下的细线变模糊，中央标记保持清晰。玻璃层使用 DirectComposition，底层画布只在面板有效区域内响应拖动，透明圆角与阴影不拦截输入。
+- [桌面版 VitraGlass.exe](DESKTOP.md)　拖动面板经过文字和视频，滚轮缩放，双击切换清透和磨砂，右键停止采集。拒绝授权时仍可使用纯色面板。
+- [网格演示版 VitraGlassDemo.exe](DEMO.md)　使用程序生成的曲线与网格，保留独立演示窗口，不链接桌面采集模块。
 
 ## 云端构建与测试
 
 发往 `main` 的拉取请求和合并后的提交都会触发检查，也可以手动运行工作流。云端使用 Visual Studio 2022、Windows SDK、CMake、Python 和 fxc，静态链接 MSVC 运行库。[C 与 Rust 接口](abi/) 目前只验证声明和内存布局。
 
-在 **MSVC x64 / WARP → Verify offscreen pixels and demo behavior** 中查看折射、色散、模糊、拖动取景、缩放与窗口交互结果。WARP 离屏合成的预览图和便携包分别保存 14 天。显卡性能、实际屏幕合成效果和多屏 DPI 切换仍需实机验证。
+在 **MSVC x64 / WARP → Verify synthetic frames and window behavior without desktop capture** 中查看折射、模糊、缓存重裁与交互结果。桌面版在 CI 中只运行纯色模式。另一个只链接合成帧源的测试程序验证授权、窗口合成、停采和失效回退。便携包和网格预览保存 14 天。真实 WGC 取景、防重影、显卡性能和多屏 DPI 切换需要实机验证。
 
 渲染子集来自 [Atrium Desktop 的固定提交](https://github.com/wynter-yaxley/atrium-desktop/tree/faf3d9ed193ee2be855d8cd949109300a7730557)，保留[原始 MIT 许可](third-party/atrium/LICENSE)。`verify.py` 逐一核对[文件清单](third-party/atrium.json)中的 Git 对象编号。日志适配、构建规则和测试独立维护，构建无需下载完整上游项目。
 
@@ -35,4 +36,4 @@ Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目�
 
 ## 隐私与退出
 
-背景画面仅在本机内存中处理。进入演示模式后停止采集，只有用户手动退出该模式后才能重新启用。关闭 Vitra 后，用户可以继续使用 Windows 原生桌面。
+桌面版只在本机内存中处理画面。右键暂停或按空格键可切到纯色并销毁采集会话。再次启用需重新同意。工具不会更改任务栏、开机启动项或显卡偏好设置。
