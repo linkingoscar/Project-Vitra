@@ -360,7 +360,30 @@ bool names(Text path)
     }
 }
 
-DWORD identify(const Batch& batch, DirectoryId& id)
+// Only inspect metadata. Open the literal last component without following
+// links, recalling offline data or interpreting a name as a DOS device.
+DWORD objectId(const std::wstring& path, Kind kind, DirectoryId& id)
+{
+    const auto handle = CreateFileW((L"\\\\?\\" + path).c_str(), FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT |
+                                    FILE_FLAG_OPEN_NO_RECALL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return GetLastError();
+    BY_HANDLE_FILE_INFORMATION info{};
+    const auto error = GetFileType(handle) != FILE_TYPE_DISK ? ERROR_INVALID_NAME :
+                       GetFileInformationByHandle(handle, &info) ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(handle);
+    if (error) return error;
+    const auto attrs = info.dwFileAttributes;
+    if ((attrs & unavailable) || bool(attrs & FILE_ATTRIBUTE_DIRECTORY) != (kind == Kind::Folder) ||
+        (kind == Kind::File && (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_DEVICE))))
+        return ERROR_DIRECTORY;
+    if (!info.nFileIndexHigh && !info.nFileIndexLow) return ERROR_FILE_INVALID;
+    id = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow};
+    return ERROR_SUCCESS;
+}
+
+DWORD identify(const Batch& batch, DirectoryId& id, DirectoryId& rootId)
 {
     const auto& root = batch.root;
     const auto& dir = batch.directory;
@@ -379,35 +402,45 @@ DWORD identify(const Batch& batch, DirectoryId& id)
         if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & unavailable) ||
             (pos > root.size() && (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))))
             return ERROR_DIRECTORY;
+        if (end == root.size()) {
+            if (const auto error = objectId(root, Kind::Folder, rootId)) return error;
+        }
         if (end == Text::npos) break;
         pos = end + 1;
     }
-    const auto handle = CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
-                                    FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return GetLastError();
-    BY_HANDLE_FILE_INFORMATION info{};
-    const auto error = GetFileInformationByHandle(handle, &info) ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(handle);
-    if (error) return error;
-    if ((info.dwFileAttributes & unavailable) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-        return ERROR_DIRECTORY;
-    id = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow};
-    return ERROR_SUCCESS;
+    if (const auto error = objectId(dir, Kind::Folder, id)) return error;
+    if (dir == root) rootId = id;
+    return rootId.volume == id.volume ? ERROR_SUCCESS : ERROR_FILE_INVALID;
 }
 
 DWORD check(const Batch& batch)
 {
-    DirectoryId now;
-    const auto error = identify(batch, now);
+    DirectoryId now, root;
+    const auto error = identify(batch, now, root);
     if (error) return error;
-    return now == batch.identity ? ERROR_SUCCESS : ERROR_FILE_INVALID;
+    return now == batch.identity && root == batch.rootIdentity ? ERROR_SUCCESS : ERROR_FILE_INVALID;
 }
 } // namespace
 
 bool currentDirectory(const Batch& batch)
 {
     return batch.error == Error::None && check(batch) == ERROR_SUCCESS;
+}
+
+Error validateFile(const Batch& batch, const Entry& entry)
+{
+    if (batch.error != Error::None) return batch.error;
+    if (batch.code) return directoryError(batch.code);
+    if (!batch.request || entry.request != batch.request) return Error::Changed;
+    if (entry.kind != Kind::File || !names(entry.name) || entry.name.find(L'\\') != Text::npos ||
+        entry.path.size() > 1023 || entry.path != batch.directory + L"\\" + entry.name)
+        return Error::Invalid;
+    if (entry.code) return directoryError(entry.code);
+    if (const auto error = check(batch)) return directoryError(error);
+    DirectoryId now;
+    if (const auto error = objectId(entry.path, Kind::File, now)) return directoryError(error);
+    if (now != entry.identity || now.volume != batch.identity.volume) return Error::Changed;
+    return directoryError(check(batch));
 }
 
 Reader::Reader(VolumeCheck monitor) : volumeCheck(monitor), worker([this] { run(); }) {}
@@ -500,13 +533,14 @@ void Reader::read(const Request& request)
 {
     Batch batch{request.root, request.root, request.id};
     if (!request.relative.empty()) batch.directory += L"\\" + request.relative;
-    batch.code = identify(batch, batch.identity);
+    batch.code = identify(batch, batch.identity, batch.rootIdentity);
     if (batch.code) {
         publish(batch);
         return;
     }
     const auto directory = batch.directory;
     const auto id = batch.identity;
+    const auto rootId = batch.rootIdentity;
     const auto cancelled = [&] { return generation != request.id; };
     bool ended = false;
     size_t number{};
@@ -520,8 +554,12 @@ void Reader::read(const Request& request)
             }
             batch = Batch{request.root, directory, request.id, ++number};
             batch.identity = id;
+            batch.rootIdentity = rootId;
         }
-        batch.entries.push_back({folder ? Kind::Folder : Kind::File, std::wstring(name), std::move(path)});
+        Entry entry{folder ? Kind::Folder : Kind::File, std::wstring(name), std::move(path)};
+        entry.request = request.id;
+        if (!folder) entry.code = objectId(entry.path, Kind::File, entry.identity);
+        batch.entries.push_back(std::move(entry));
         return true;
     });
     if (cancelled() || ended) return;

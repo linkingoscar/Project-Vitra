@@ -93,6 +93,76 @@ void touch(const fs::path& file)
     require(bool(output << "fixture"), "create fixture file");
 }
 
+void selections(Reader& reader, const fs::path& tree)
+{
+    const auto root = tree / L"selected", dir = root / L"child", file = dir / L"report.txt";
+    require(fs::create_directories(dir), "selection root");
+    touch(file);
+    auto batch = waitBatch(reader, reader.open(root.native(), L"child"));
+    require(batch.error == Error::None && batch.entries.size() == 1, "selection fixture");
+    const Entry selected = batch.entries.front();
+    batch.entries.clear(); // The listing retains a header and owns the selected entry by value.
+    require(validateFile(batch, selected) == Error::None, "original file");
+    auto changed = waitBatch(reader, reader.open(root.native(), L"child"));
+    require(validateFile(changed, selected) == Error::Changed, "stale request");
+    changed = batch;
+    changed.identity.volume ^= 1;
+    require(!currentDirectory(changed) && validateFile(changed, selected) == Error::Changed, "changed volume");
+    for (const auto* name : {L"..\\report.txt", L"sub\\report.txt", L"report.txt:stream", L"report.txt."}) {
+        auto bad = selected;
+        bad.name = name;
+        bad.path = batch.directory + L"\\" + bad.name;
+        require(validateFile(batch, bad) == Error::Invalid, "non-direct child");
+    }
+    auto bad = selected;
+    bad.path = (tree / selected.name).native();
+    require(validateFile(batch, bad) == Error::Invalid, "substituted path");
+    bad = selected;
+    bad.code = ERROR_ACCESS_DENIED;
+    require(validateFile(batch, bad) == Error::Denied, "inaccessible file");
+    require(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_HIDDEN) &&
+            validateFile(batch, selected) == Error::Invalid &&
+            SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL), "now hidden");
+    const auto oldFile = tree / L"saved.txt";
+    fs::rename(file, oldFile);
+    require(validateFile(batch, selected) == Error::Missing, "missing file");
+    touch(file);
+    require(validateFile(batch, selected) == Error::Changed, "same path, new file");
+    require(fs::remove(file) && fs::create_directory(file) && validateFile(batch, selected) == Error::Invalid &&
+            fs::remove(file), "file became directory");
+    if (CreateSymbolicLinkW(file.c_str(), oldFile.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+        // The target has exactly the original file ID. Following the link would falsely pass.
+        require(validateFile(batch, selected) == Error::Invalid && fs::remove(file), "file reparse followed");
+        std::puts("Stack selection: real file symlink to original ID blocked");
+    } else {
+        require(GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "file symlink fixture");
+        std::puts("No symlink privilege, file reparse test skipped");
+    }
+    fs::rename(oldFile, file);
+    require(validateFile(batch, selected) == Error::None, "original file restored");
+    const auto retired = tree / L"retired";
+    fs::rename(root, retired);
+    require(fs::create_directory(root), "replace root");
+    fs::rename(retired / L"child", dir);
+    require(!currentDirectory(batch) && validateFile(batch, selected) == Error::Changed,
+            "old child and file under replaced root");
+    auto fresh = waitBatch(reader, reader.open(root.native(), L"child"));
+    require(fresh.entries.size() == 1 && fresh.identity == batch.identity &&
+            fresh.rootIdentity != batch.rootIdentity && validateFile(fresh, fresh.entries[0]) == Error::None,
+            "explicit replacement selection");
+    fs::rename(dir, retired / L"child");
+    if (CreateSymbolicLinkW(dir.c_str(), (retired / L"child").c_str(), SYMBOLIC_LINK_FLAG_DIRECTORY |
+                            SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+        require(validateFile(fresh, fresh.entries[0]) == Error::Invalid && fs::remove(dir),
+                "replaced parent reparse followed");
+        std::puts("Stack selection: real directory symlink after listing blocked");
+    } else {
+        require(GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "parent symlink fixture");
+        std::puts("No symlink privilege, parent replacement test skipped");
+    }
+    std::puts("Stack selection: direct child, request, volume, denied, hidden, missing, file and root replacement passed");
+}
+
 void directories()
 {
     const auto root = fs::canonical(fs::temp_directory_path()) /
@@ -109,7 +179,8 @@ void directories()
     require(fs::create_directory(dir), "child directory");
     batch = waitBatch(reader, reader.open(root.native()));
     require(batch.entries.size() == 1 && batch.entries[0].kind == Kind::Folder &&
-            batch.entries[0].path == dir.native(), "folder kind");
+            batch.entries[0].path == dir.native() && validateFile(batch, batch.entries[0]) == Error::Invalid,
+            "folder kind");
     const auto title = std::wstring(80, L'汉') + L"文件.txt";
     touch(dir / title);
     touch(dir / L"hidden.txt");
@@ -127,7 +198,8 @@ void directories()
     batch = waitBatch(reader, reader.open(root.native(), L"资料"));
     require(batch.entries.size() == 1 && batch.entries[0].kind == Kind::File &&
             batch.entries[0].name == title && batch.entries[0].path == (dir / title).native() &&
-            !batch.more && currentDirectory(batch), "hidden item, reparse point or truncated Chinese label");
+            !batch.more && currentDirectory(batch) && validateFile(batch, batch.entries[0]) == Error::None,
+            "hidden item, reparse point or truncated Chinese label");
     for (auto child : {L"..", L"资料\\..\\outside", L"C:\\Windows", L"\\server\\share", L"资料\\."})
         require(waitBatch(reader, reader.open(root.native(), child)).error == Error::Invalid, "root escape");
     require(waitBatch(reader, reader.open(L"\\\\server\\share")).error == Error::Invalid, "network input");
@@ -145,18 +217,22 @@ void directories()
     require(legacy && legacy->files.size() == 512 && legacy->truncated, "legacy comparison");
     const auto request = reader.open(root.native(), L"资料");
     size_t count{}, number{};
+    Entry first{};
     do {
         batch = waitBatch(reader, request);
         require(batch.request == request && batch.root == root.native() && batch.directory == dir.native() &&
                 batch.error == Error::None && batch.number == number++ && batch.entries.size() <= Reader::batchSize &&
                 (!batch.more || batch.entries.size() == Reader::batchSize), "batch continuity");
         for (const auto& entry : batch.entries) {
+            if (!count) first = entry;
             require(entry.kind == Kind::File && expected.erase(entry.name) == 1 &&
                     (dir / entry.name).native() == entry.path, "duplicate or wrong path");
             ++count;
         }
     } while (batch.more);
     require(count == 1000 && expected.empty() && number == 16, "entries 513 through 1000 missing");
+    require(validateFile(batch, first) == Error::None && validateFile(batch, batch.entries.back()) == Error::None,
+            "selection across batches");
     const auto old = reader.open(root.native(), L"资料");
     require(waitBatch(reader, old).more, "cancel fixture");
     reader.cancel();
@@ -168,16 +244,23 @@ void directories()
     fs::rename(dir, root / L"renamed");
     require(!currentDirectory(batch) && waitBatch(reader, reader.open(root.native(), L"资料")).error == Error::Missing,
             "renamed directory");
-    require(fs::create_directory(dir) && !currentDirectory(batch), "replaced directory accepted");
+    require(fs::create_directory(dir) && !currentDirectory(batch) && validateFile(batch, first) == Error::Changed,
+            "replaced directory accepted");
     Reader disconnected([](const Batch& b) -> DWORD {
         return b.number == 8 ? ERROR_DEVICE_NOT_CONNECTED : ERROR_SUCCESS;
     });
     const auto scan = disconnected.open(root.native(), L"renamed");
-    for (size_t i = 0; i < 8; ++i) require(waitBatch(disconnected, scan).more, "early disconnect");
+    for (size_t i = 0; i < 8; ++i) {
+        auto page = waitBatch(disconnected, scan);
+        require(page.more && !page.entries.empty(), "early disconnect");
+        first = page.entries.front();
+    }
     auto error = waitBatch(disconnected, scan);
     require(error.error == Error::Disconnected && error.entries.empty() && !error.more && error.number == 8 &&
-            !currentDirectory(error) && directoryError(ERROR_ACCESS_DENIED) == Error::Denied, "drive loss or denial");
+            !currentDirectory(error) && validateFile(error, first) == Error::Disconnected &&
+            directoryError(ERROR_ACCESS_DENIED) == Error::Denied, "drive loss or denial");
     require(waitBatch(disconnected, disconnected.open(root.native())).error == Error::None, "retry");
+    selections(reader, root);
     require(waitBatch(reader, reader.open(root.native(), L"renamed")).more, "close during scan");
     std::puts("Stack reader: 0/1/20/64/1000 entries, cancel, replacement, rename and injected disconnect passed");
 }
