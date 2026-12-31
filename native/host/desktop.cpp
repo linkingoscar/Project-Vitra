@@ -1,4 +1,5 @@
 #include "desktop_chrome.h"
+#include "desktop_apartment.h"
 #include "desktop_prompt.h"
 #include "desktop_session.h"
 #include "host.h"
@@ -136,7 +137,7 @@ struct Panel {
         return g.hit(p);
     }
 
-    void place()
+    bool place()
     {
         auto& g = view.geometry;
         const auto p = g.panel;
@@ -144,16 +145,22 @@ struct Panel {
         const bool resized = current.cx != width(p) || current.cy != height(p);
         current = {width(p), height(p)};
         constexpr UINT flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
-        SetWindowPos(input, nullptr, p.left + screen.left, p.top + screen.top, current.cx, current.cy, flags);
+        if (!SetWindowPos(input, nullptr, p.left + screen.left, p.top + screen.top, current.cx, current.cy, flags))
+            return false;
         if (resized) {
             auto region = panelRegion(g);
-            if (region && !SetWindowRgn(input, region, TRUE)) DeleteObject(region);
+            if (!region) return false;
+            if (!SetWindowRgn(input, region, TRUE)) {
+                DeleteObject(region);
+                return false;
+            }
         }
-        if (visual)
-            SetWindowPos(visual, nullptr, r.left + screen.left, r.top + screen.top, width(r), height(r), flags);
+        if (visual && !SetWindowPos(visual, nullptr, r.left + screen.left, r.top + screen.top, width(r), height(r), flags))
+            return false;
+        if (bar && IsWindowVisible(input) && !blocked() && !bar->show()) return false;
         if (session && !session->cancelled()) session->submit(view);
-        if (bar && IsWindowVisible(input) && !blocked()) bar->show();
         if (!live && resized) InvalidateRect(input, nullptr, FALSE);
+        return true;
     }
 
     bool layout()
@@ -171,8 +178,7 @@ struct Panel {
         if (view.params.size) view.geometry.radiusDip = view.params.radius;
         view.geometry.workScale = dpi;
         current = {};
-        place();
-        return true;
+        return place();
     }
 
     void restoreAffinity()
@@ -268,7 +274,7 @@ struct Panel {
         } else if (view.geometry.radiusDip != view.params.radius) {
             view.geometry.radiusDip = view.params.radius;
             current = {};
-            place();
+            if (!place()) pause(L"显示设置不可用", VG_DEVICE, E_FAIL);
         } else if (session && !session->cancelled()) {
             session->submit(view);
         }
@@ -464,9 +470,12 @@ struct Panel {
             shownStyle = *style;
             relayout = bar->setStyle(*style, cmd.op == VG_PREVIEW);
         }
-        if (!live && !session && style) {
+        if (bar && !live && !session && style) {
             // No capture privileges or glass preset changes in solid mode.
             if (relayout && !layout()) {
+                shownStyle = savedStyle;
+                bar->setStyle(savedStyle);
+                if (!layout()) pause(L"显示设置不可用", VG_DEVICE, E_FAIL);
                 host.complete(cmd.seq, VG_REJECTED, VG_DEVICE, E_FAIL);
                 return;
             }
@@ -971,11 +980,11 @@ int run(HINSTANCE instance, VgHost& host)
 } // namespace
 int runDesktop(VgHost& host)
 {
-    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    DesktopApartment apartment;
+    if (FAILED(apartment.start())) return 1;
     BufferedPaintInit();
     const int result = run(GetModuleHandleW(nullptr), host);
     BufferedPaintUnInit();
-    CoUninitialize();
-    return result;
+    return FAILED(apartment.close()) ? 1 : result;
 }
 } // namespace vitra
