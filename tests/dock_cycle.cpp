@@ -24,17 +24,29 @@ void require(bool value, const char* what)
     if (!value) throw std::runtime_error(what);
 }
 
-// One user-protected VITRA2 record. Its sole pin targets this exact test
-// program, with no arguments. It can never refer to an installed application.
-std::string profileBytes()
+// The pin always targets the fixture or its own temporary copy. No external
+// program is ever chosen and the Dock must never launch either binary.
+std::string profileBytes(bool grouped, fs::path& cleanup)
 {
     wchar_t module[1024]{};
     DWORD size = ARRAYSIZE(module);
     require(QueryFullProcessImageNameW(GetCurrentProcess(), 0, module, &size) && size, "missing fixture path");
-    const auto bytes = fs::path(module).lexically_normal().u8string();
+    auto target = fs::path(module).lexically_normal();
+    if (grouped) {
+        // CTest puts the fixture in build/Release. A launcher in build/
+        // must own the three plain windows via the real Rust policy.
+        const auto root = target.parent_path().parent_path();
+        require(fs::equivalent(root, fs::current_path()), "unexpected fixture root");
+        const auto launcher = root / (L"FixtureLauncher-" + std::to_wstring(GetCurrentProcessId()) + L".exe");
+        require(fs::copy_file(target, launcher), "could not stage a local launcher");
+        cleanup = launcher;
+        target = launcher;
+    }
+    const auto bytes = target.u8string();
     const std::string_view exe(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     std::string record;
-    for (const auto field : std::array<std::string_view, 7>{"16", "Cycle", exe, exe, "", "", "Vitra.Fixture.Cycle"}) {
+    const std::string_view model = grouped ? "" : "Vitra.Fixture.Cycle";
+    for (const auto field : std::array<std::string_view, 7>{"16", "Cycle", exe, exe, "", "", model}) {
         record.append(field);
         record.push_back('\0');
     }
@@ -50,9 +62,10 @@ std::string profileBytes()
 }
 
 struct Profile {
-    fs::path folder;
+    fs::path folder, launcher;
     ~Profile()
     {
+        if (!launcher.empty()) DeleteFileW(launcher.c_str());
         const auto settings = folder / L"Vitra";
         DeleteFileW((settings / L"dock-v1.txt").c_str());
         RemoveDirectoryW(settings.c_str());
@@ -107,7 +120,7 @@ void post(HWND window, UINT msg, WPARAM w, LPARAM l)
     require(PostMessageW(window, msg, w, l) != FALSE, "could not queue fixture message");
 }
 
-void exercise(const wchar_t* executable)
+void exercise(const wchar_t* executable, bool grouped)
 {
     require(fs::path(executable).filename() == L"VitraDockSynthetic.exe", "unexpected test executable");
     const auto directory = fs::current_path() / (L"cycle-" + std::to_wstring(GetCurrentProcessId()) +
@@ -117,7 +130,7 @@ void exercise(const wchar_t* executable)
     require(SetEnvironmentVariableW(L"LOCALAPPDATA", directory.c_str()) && fs::create_directory(directory / L"Vitra"),
             "could not prepare isolated profile");
     const auto file = directory / L"Vitra" / L"dock-v1.txt";
-    const auto profile = profileBytes();
+    const auto profile = profileBytes(grouped, cleanup.launcher);
     {
         std::ofstream out(file, std::ios::binary);
         out << profile;
@@ -129,7 +142,7 @@ void exercise(const wchar_t* executable)
     wc.lpfnWndProc = DefWindowProcW;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"VitraDockCycleFixture";
-    require(RegisterClassW(&wc) != 0, "fixture class");
+    require(RegisterClassW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS, "fixture class");
     struct Fixture {
         std::array<HWND, 3> handles{};
         ~Fixture() {
@@ -146,7 +159,8 @@ void exercise(const wchar_t* executable)
         window = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW,
             40 + i * 42, 50 + i * 36, 260, 150, nullptr, nullptr, wc.hInstance, nullptr);
         require(window != nullptr, "fixture window");
-        require(dock_fixture::setModel(window, L"Vitra.Fixture.Cycle"), "could not mark test group");
+        if (!grouped)
+            require(dock_fixture::setModel(window, L"Vitra.Fixture.Cycle"), "could not mark test group");
         // CTest may pass SW_HIDE in STARTUPINFO, overriding the first
         // ShowWindow call. Explicitly show each controlled top-level window.
         require(SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
@@ -228,7 +242,7 @@ void exercise(const wchar_t* executable)
     const auto second = click(3);
     const auto third = click(3);
     require(third != first && click(3) == first, "cycle did not visit all three windows");
-    require(dock_fixture::setModel(second, {}) && DestroyWindow(second), "could not remove next target");
+    require((grouped || dock_fixture::setModel(second, {})) && DestroyWindow(second), "could not remove next target");
     for (auto& hwnd : windows) if (hwnd == second) hwnd = nullptr;
     dock.wait([&] { return GetForegroundWindow() == first && token(2); }, "closed window retained in ring");
     require(click(2) == third && click(2) == first, "cycle did not skip closed window");
@@ -263,8 +277,10 @@ int wmain(int argc, wchar_t** argv)
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
     struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
     try {
-        exercise(argv[1]);
+        exercise(argv[1], false);
         std::puts("Dock cycle: live three-window ring, close, chooser and unchanged profile passed");
+        exercise(argv[1], true);
+        std::puts("Dock grouping: Rust launcher hints, native window cycling and chooser passed");
     } catch (const fs::filesystem_error&) {
         std::fputs("Dock cycle: could not prepare isolated profile\n", stderr);
         return 1;

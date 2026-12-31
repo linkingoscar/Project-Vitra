@@ -58,6 +58,10 @@ vitra_app(VitraGlassDemo native/host/main.cpp native/host/compositor.cpp)
 target_compile_definitions(VitraGlassDemo PRIVATE VITRA_GRID_DEMO)
 
 add_library(vitra_capture STATIC native/capture/monitor.cpp native/host/desktop_prompt.cpp)
+target_include_directories(vitra_capture PRIVATE abi)
+if(CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION VERSION_GREATER_EQUAL "10.0.26100.0")
+    set_source_files_properties(native/capture/monitor.cpp PROPERTIES COMPILE_DEFINITIONS VITRA_WGC_DAMAGE)
+endif()
 target_link_libraries(vitra_capture PRIVATE vitra_glass windowsapp)
 add_library(vitra_desktop STATIC native/host/desktop_session.cpp
     native/host/desktop_chrome.cpp)
@@ -65,8 +69,9 @@ target_include_directories(vitra_desktop PRIVATE native/capture)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
 add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp native/host/dock_visibility.cpp
     native/dock/bar.cpp native/dock/menu.cpp native/dock/catalog.cpp
-    native/dock/drop.cpp native/dock/tray.cpp native/dock/window_events.cpp)
-target_link_libraries(vitra_host PUBLIC vitra_desktop gdiplus shell32 uuid shlwapi shcore comctl32 dwmapi advapi32 ole32 propsys)
+    native/dock/drop.cpp native/dock/tray.cpp native/dock/window_events.cpp
+    native/dock/tray_organizer.cpp native/dock/tray_explorer.cpp)
+target_link_libraries(vitra_host PUBLIC vitra_desktop gdiplus shell32 uuid shlwapi shcore comctl32 dwmapi advapi32 ole32 oleaut32 propsys)
 
 # Cargo links a separate version resource per GUI app, sharing the icon and license.
 get_filename_component(sdk_bin "${VG_FXC}" DIRECTORY)
@@ -160,13 +165,18 @@ if(BUILD_TESTING)
     add_executable(vitra_desktop_window tests/desktop_window.cpp)
     target_link_libraries(vitra_desktop_window PRIVATE vitra_scene)
     add_test(NAME desktop.pixels COMMAND vitra_desktop_pixels)
+    add_executable(vitra_desktop_damage tests/desktop_damage.cpp)
+    target_include_directories(vitra_desktop_damage PRIVATE native/capture)
+    target_link_libraries(vitra_desktop_damage PRIVATE vitra_scene)
+    add_test(NAME desktop.damage COMMAND vitra_desktop_damage)
+    set_tests_properties(desktop.damage PROPERTIES TIMEOUT 45)
     add_test(NAME desktop.window COMMAND vitra_desktop_window
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraGlass.exe"
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraGlassSynthetic.exe")
     set_tests_properties(desktop.pixels desktop.window host.protocol PROPERTIES TIMEOUT 45)
     add_executable(vitra_wgc_window tests/wgc_window.cpp native/capture/monitor.cpp)
     target_compile_definitions(vitra_wgc_window PRIVATE VITRA_WGC_TEST_WINDOW)
-    target_include_directories(vitra_wgc_window PRIVATE native/capture)
+    target_include_directories(vitra_wgc_window PRIVATE native/capture abi)
     target_link_libraries(vitra_wgc_window PRIVATE vitra_glass windowsapp d3d11 user32 gdi32)
     add_test(NAME desktop.wgc_window COMMAND vitra_wgc_window)
     set_tests_properties(desktop.wgc_window PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)

@@ -2,7 +2,6 @@
 
 #include "art.h"
 #include "bar_edge.h"
-#include "motion.h"
 
 #include <algorithm>
 #include <cmath>
@@ -92,8 +91,36 @@ inline POINT menuAnchor(RECT panel, int index, const Art& art, float dpi)
     return {panel.left + (tile.left + tile.right) / 2, panel.top - std::lround(padding * dpi)};
 }
 
-// The MacDock curve drives applications. V remains on its own side of the
-// divider and does not move the app row. Stop frame wakeups once both are at rest.
+// A tap can finish before the next frame. Give it an immediate two-percent
+// inset and let the same spring finish pressing or rebound on release.
+inline void setPressed(Art& art, int index, bool reduced)
+{
+    if (index >= 0) {
+        if (reduced) art.pressDepth = {1, 0};
+        else if (art.released != index || art.pressDepth.value < .25f) art.pressDepth = {.25f, 0};
+        art.released = -1;
+        // The immediate press paint can be followed by a release and a long
+        // frame before trackPixels runs. Always replace that transient paint.
+        art.previous.count = -1;
+    } else {
+        art.released = !reduced && art.pressed == art.hovered ? art.pressed : -1;
+        if (art.released < 0) art.pressDepth = {};
+    }
+    art.pressed = index;
+}
+
+// The two Lume springs can reverse in flight. Stop at physical limits so
+// overshoot never expands a tile outside its unpressed bounds.
+inline bool stepSpring(lume::platform::windows::DockSpring& spring, float goal, float dt,
+                       float omega, float zeta, bool snap)
+{
+    if (spring.value == goal && spring.velocity == 0) return false;
+    spring.Step(goal, dt, omega, zeta, .004f, snap);
+    if (spring.value < 0 || spring.value > 1) spring = {std::clamp(spring.value, 0.f, 1.f), 0};
+    return spring.value != goal || spring.velocity != 0;
+}
+
+// The MacDock curve drives applications. V stays on its side of the divider.
 inline bool advance(Art& art, float dpi, std::optional<double> pointerX, double elapsedMs, bool reduced)
 {
     const auto count = int(art.tiles.size());
@@ -109,14 +136,16 @@ inline bool advance(Art& art, float dpi, std::optional<double> pointerX, double 
     }
     const double ms = std::isfinite(elapsedMs) ? std::clamp(elapsedMs, 0., 100.) : 0;
     const bool moving = art.row.advance(grid, art.tiles.size(), focus, ms / 1000., reduced, dragging);
-    const float goal = !dragging && hot == count ? 1.f : 0.f;
-    if (reduced || dragging) art.menuZoom = goal;
-    else if (art.menuZoom != goal) {
-        art.menuZoom = atrium::motion::Approach(art.menuZoom, goal, ms, 1000.f / 48.f);
-        if (std::abs(art.menuZoom - goal) < .01f) art.menuZoom = goal;
-    }
+    using namespace lume::platform::windows;
+    const float dt = float(ms / 1000.);
+    const bool menu = stepSpring(art.menuZoom, !dragging && hot == count ? 1.f : 0.f, dt,
+                                 MagnifyOmega, MagnifyZeta, reduced || dragging);
+    const bool down = art.pressed >= 0;
+    const bool pressing = stepSpring(art.pressDepth, down ? 1.f : 0.f, dt,
+                                    SlideOmega * (down ? 2.5f : 1.5f), SlideZeta, reduced || dragging);
+    if (!down && !pressing) art.released = -1;
     art.trackPixels(dpi);
-    return moving || art.menuZoom != goal;
+    return moving || menu || pressing;
 }
 
 } // namespace vitra::dock::layout

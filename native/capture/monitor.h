@@ -1,6 +1,7 @@
 #pragma once
 
 #include "render/gpu.h"
+#include "vitra_damage.h"
 
 #include <functional>
 #include <memory>
@@ -22,7 +23,9 @@ public:
     HANDLE event() const noexcept; // Borrowed auto-reset handle for frame arrival or loss.
     bool lost() const noexcept;
     // False means no frame is queued. The texture is valid only inside consume.
-    bool take(const std::function<void(ID3D11Texture2D*)>& consume);
+    // The consumer returns whether a GPU copy needs submission before release.
+    using Consumer = std::function<bool(ID3D11Texture2D*, const VgDamage&)>;
+    bool take(const Consumer& consume);
 
 private:
     struct State;

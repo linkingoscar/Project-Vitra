@@ -69,7 +69,7 @@ void placement(float dpi)
             previous = tile.right;
         }
     }
-    check(art.hovered == p.count && art.menuZoom == 1, "V not selected");
+    check(art.hovered == p.count && art.menuZoom.value == 1, "V not selected");
     for (const auto& tile : art.row.tiles())
         check(tile.size == layout::iconSize, "menu moved application row");
 }
@@ -116,14 +116,15 @@ void animation()
     layout::advance(art, 1, 140, 16, true);
     check(std::abs(art.row.tiles()[1].size - art.row.tiles()[2].size) < .00001,
           "wave jumped at the midpoint");
-    art.pressed = 1;
+    layout::setPressed(art, 1, true);
     check(!layout::advance(art, 1, 140, 16, true) && art.row.tiles()[1].size > layout::iconSize &&
           art.row.tiles()[2].size > layout::iconSize, "a click collapsed the wave before dragging");
     art.hovered = 2;
     check(!layout::advance(art, 1, 140, 0, false), "drag kept timer running");
     for (const auto& tile : art.row.tiles())
         check(tile.size == layout::iconSize, "drag carried stale zoom");
-    art.pressed = -1;
+    layout::setPressed(art, -1, false);
+    check(art.released == -1 && art.pressDepth.value == 0, "drop rebounded on the wrong tile");
     for (const double hz : {30., 60., 120., 144., 240.}) {
         art.resetMotion();
         art.hovered = 0;
@@ -144,6 +145,76 @@ void animation()
             check(tile.size == layout::iconSize, "row did not return to idle");
     }
 }
+
+void springs(double hz)
+{
+    constexpr float dpi = 1.5f;
+    constexpr int count = 3, width = 417, height = 120;
+    Art art;
+    art.tiles.resize(count);
+    const auto bounds = [&](int index) { return tileRect(index, width, height, dpi, art); };
+    const auto side = [&](int index) {
+        const auto r = bounds(index);
+        return r.right - r.left;
+    };
+    const auto settle = [&](int index) {
+        for (int i = 0; i < hz; ++i) {
+            const bool moving = layout::advance(art, dpi, {}, 1000 / hz, false);
+            const auto r = bounds(index);
+            check(art.pressDepth.value >= 0 && art.pressDepth.value <= 1 &&
+                  art.menuZoom.value >= 0 && art.menuZoom.value <= 1, "spring escaped its bounds");
+            check(layout::hit({r.left, r.top}, art, dpi) == index &&
+                  layout::hit({r.right - 1, r.bottom - 1}, art, dpi) == index,
+                  "spring lost hit target");
+            if (!moving) {
+                check(!layout::advance(art, dpi, {}, 1000 / hz, false) && !art.motionChanged,
+                      "spring repainted at rest");
+                return;
+            }
+        }
+        check(false, "spring did not settle");
+    };
+    for (const int index : {1, count}) {
+        art.hovered = index;
+        settle(index);
+        const auto full = side(index);
+        check(full == (index == count ? 66 : 90), "incorrect zoomed diameter");
+        layout::setPressed(art, index, false);
+        const auto tap = side(index);
+        check(tap < full, "short tap gave no immediate feedback");
+        layout::setPressed(art, -1, false);
+        check(side(index) == tap && art.released == index, "tap did not rebound from its own size");
+        settle(index);
+        check(side(index) == full && art.released < 0, "tap left residual pressure");
+        layout::setPressed(art, index, false);
+        check(layout::advance(art, dpi, {}, 16, false) && side(index) < tap, "press did not progress");
+        settle(index);
+        check(side(index) == std::lround(full * .91) && art.pressDepth.velocity == 0, "held size");
+        layout::setPressed(art, -1, false);
+        check(layout::advance(art, dpi, {}, 16, false) && side(index) < full, "instant rebound");
+        settle(index);
+        check(side(index) == full, "rebound changed full size");
+        layout::setPressed(art, index, false);
+        layout::setPressed(art, -1, false);
+        layout::advance(art, dpi, {}, 500, false);
+        check(art.motionChanged, "a delayed frame lost the release paint");
+        settle(index);
+    }
+    art.hovered = -1;
+    check(layout::advance(art, dpi, {}, 16, false) && art.menuZoom.velocity < 0, "V did not shrink");
+    const float falling = art.menuZoom.value;
+    art.hovered = count;
+    check(layout::advance(art, dpi, {}, 1, false) && art.menuZoom.value < falling,
+          "reversing V discarded velocity");
+    layout::setPressed(art, count, false);
+    check(!layout::advance(art, dpi, {}, 0, true) && art.menuZoom.value == 1 &&
+          art.pressDepth.value == 1 && art.menuZoom.velocity == 0 && art.pressDepth.velocity == 0,
+          "reduced motion left a spring running");
+    layout::setPressed(art, -1, true);
+    check(side(count) == 66 && art.released < 0, "reduced release deferred");
+    art.resetMotion();
+    check(art.menuZoom.value == 0 && art.pressDepth.value == 0, "page retained animation state");
+}
 } // namespace
 
 int main()
@@ -151,5 +222,6 @@ int main()
     for (float dpi : {1.f, 1.25f, 1.5f, 2.f}) placement(dpi);
     paging();
     animation();
-    std::puts("Dock work area, pagination, tile hits, menu anchors and motion passed");
+    for (const double hz : {30., 60., 120., 144., 240.}) springs(hz);
+    std::puts("Dock work area, pagination, tile hits, menu anchors, wave and press springs passed");
 }

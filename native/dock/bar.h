@@ -6,6 +6,7 @@
 #include "icons.h"
 #include "menu.h"
 #include "tray.h"
+#include "tray_organizer.h"
 #include "geometry.h"
 #include "host.h"
 
@@ -41,6 +42,7 @@ private:
     std::optional<PendingCycle> pending;
     Menu menu;
     Tray tray;
+    TrayOrganizer organizer;
     PinDrop drop;
     Catalog catalog;
     VgDockScene scene{};
@@ -51,7 +53,7 @@ private:
     std::thread indexer;
     std::atomic<bool> stopping{}, indexed{};
     std::vector<AppEntry> entries;
-    bool listing{}, dialog{};
+    bool listing{}, dialog{}, deferredLayout{};
     Art art;
     int start{}, slots{1}, requestedPage{-1};
     float dpi{1.f};

@@ -20,6 +20,11 @@ void checkLateCallbacks()
         auto closed = SessionSignal::callback(old, true);
         frame(nullptr, nullptr);
         winrt::check_bool(WaitForSingleObject(old->event(), 0) == WAIT_OBJECT_0 && !old->lost());
+        winrt::check_bool(old->takeArrivals() == 1);
+        frame(nullptr, nullptr);
+        frame(nullptr, nullptr);
+        winrt::check_bool(WaitForSingleObject(old->event(), 0) == WAIT_OBJECT_0 &&
+                          old->takeArrivals() == 2 && !old->takeArrivals());
         old->retire();
         old.reset();
         auto current = std::make_shared<SessionSignal>();
@@ -72,11 +77,25 @@ void capture(HWND owned, HANDLE cancel)
     const HANDLE signals[]{cancel, source.event()};
     const ULONGLONG until = GetTickCount64() + 12000;
     bool blue = false;
+    unsigned reports{}, frames{};
     while (GetTickCount64() < until) {
         DWORD signaled = WaitForMultipleObjects(2, signals, FALSE, 250);
         if (signaled == WAIT_TIMEOUT) continue;
         if (signaled != WAIT_OBJECT_0 + 1) throw winrt::hresult_error(E_ABORT);
-        if (!source.take([&](ID3D11Texture2D* frame) { cache.copy(gpu, frame); })) continue;
+        bool coversCenter = false;
+        if (!source.take([&](ID3D11Texture2D* frame, const VgDamage& damage) {
+            ++frames;
+            if (damage.count) ++reports;
+            // No metadata means a full copy, including on older Windows.
+            coversCenter = !damage.count;
+            for (uint32_t i = 0; i < damage.count; ++i) {
+                const auto& r = damage.areas[i];
+                coversCenter |= r.x <= width / 2 && r.y <= height / 2 &&
+                                int64_t(r.x) + r.width > width / 2 && int64_t(r.y) + r.height > height / 2;
+            }
+            cache.copy(gpu, frame);
+            return true;
+        })) continue;
 
         // Read one pixel from the owned snapshot after the WGC frame has closed.
         constexpr D3D11_BOX center{width / 2, height / 2, 0, width / 2 + 1, height / 2 + 1, 1};
@@ -87,7 +106,11 @@ void capture(HWND owned, HANDLE cancel)
         const bool expected = p[blue ? 0 : 2] > 220 && p[blue ? 2 : 0] < 35 && p[1] < 35;
         gpu.context->Unmap(pixel.get(), 0);
         if (!expected) continue;
-        if (blue) return;
+        if (blue) {
+            std::printf("WGC damage reports=%u frames=%u center covered=%d\n", reports, frames, int(coversCenter));
+            winrt::check_bool(coversCenter);
+            return;
+        }
         blue = true;
         winrt::check_bool(PostMessageW(owned, WM_APP, 0, 0));
     }

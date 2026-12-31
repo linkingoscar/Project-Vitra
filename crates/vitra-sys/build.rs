@@ -84,7 +84,7 @@ fn main() {
     for lib in [
         "wtsapi32", "uxtheme", "dwmapi", "gdi32", "user32", "ole32", "windowsapp", "d3d11", "dxgi",
         "dxguid", "dcomp", "d2d1", "dwrite", "gdiplus", "shell32", "uuid", "shlwapi",
-        "comctl32", "advapi32", "propsys", "shcore",
+        "comctl32", "advapi32", "propsys", "shcore", "oleaut32",
     ] {
         println!("cargo::rustc-link-lib={lib}");
     }

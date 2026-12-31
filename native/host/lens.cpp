@@ -88,9 +88,10 @@ bool Lens::draw(const Geometry& g, Material material)
     return render(g, material, background.get(), false, {});
 }
 
-bool Lens::drawDesktop(const Geometry& g, Material material, ID3D11Texture2D* frame, const VgCmd& params)
+bool Lens::drawDesktop(const Geometry& g, Material material, ID3D11Texture2D* frame,
+                       const VgCmd& params, POINT origin)
 {
-    return render(g, material, frame, true, params);
+    return render(g, material, frame, true, params, origin);
 }
 
 atrium::GlassParams mapMaterial(const Geometry& g, Material material, const VgCmd& params)
@@ -149,7 +150,7 @@ atrium::GlassParams mapMaterial(const Geometry& g, Material material, const VgCm
 }
 
 bool Lens::render(const Geometry& g, Material material, ID3D11Texture2D* source,
-                  bool desktop, const VgCmd& params)
+                  bool desktop, const VgCmd& params, POINT origin)
 {
     if (!source || material == Material::Solid)
         throw std::logic_error("no glass source");
@@ -169,7 +170,7 @@ bool Lens::render(const Geometry& g, Material material, ID3D11Texture2D* source,
     // The demo translates inside a fixed canvas. The desktop HWND already moved.
     renderer->SetOffset(desktop ? POINT{} : POINT{bounds.left, bounds.top});
     if (!desktop) renderer->Poll(); // Never map the desktop luminance grid on the CPU.
-    renderer->UpdateBackdrop(source, bounds.left, bounds.top);
+    renderer->UpdateBackdrop(source, bounds.left - origin.x, bounds.top - origin.y);
     if (!renderer->HasBackdrop() || !renderer->Present(p, [&](auto* dc) {
             if (!g.dock) overlay(dc, g, bounds, desktop);
         }))

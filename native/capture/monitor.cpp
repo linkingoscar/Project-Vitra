@@ -5,6 +5,10 @@
 #include "session_signal.h"
 
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#ifdef VITRA_WGC_DAMAGE
+#include <winrt/Windows.Foundation.Metadata.h>
+#endif
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <windows.graphics.capture.interop.h>
@@ -22,9 +26,9 @@ struct FrameLease {
     capture::Direct3D11CaptureFrame frame;
     ID3D11DeviceContext* context;
 
-    void release()
+    void release(bool submitted = true)
     {
-        context->Flush(); // Submit all copies while WGC still owns the checked-out surface.
+        if (submitted) context->Flush(); // Submit copies before returning the borrowed surface.
         std::exchange(frame, nullptr).Close();
     }
     ~FrameLease()
@@ -32,6 +36,61 @@ struct FrameLease {
         if (frame) {
             try { release(); } catch (...) {} // Preserve the original consumer error.
         }
+    }
+};
+
+// Keep the frame complete: a missing/ambiguous report must always be safe to
+// ignore. Older Windows builds and SDKs simply use the complete strip.
+struct Reports {
+    bool enabled{};
+
+    void enable(const capture::GraphicsCaptureSession& session)
+    {
+#ifdef VITRA_WGC_DAMAGE
+        try {
+            using winrt::Windows::Foundation::Metadata::ApiInformation;
+            constexpr auto frame = L"Windows.Graphics.Capture.Direct3D11CaptureFrame";
+            if (!ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession", L"DirtyRegionMode") ||
+                !ApiInformation::IsPropertyPresent(frame, L"DirtyRegionMode") ||
+                !ApiInformation::IsPropertyPresent(frame, L"DirtyRegions")) return;
+            session.DirtyRegionMode(capture::GraphicsCaptureDirtyRegionMode::ReportOnly);
+            enabled = true;
+        } catch (const winrt::hresult_error&) {}
+#else
+        (void)session;
+#endif
+    }
+
+    VgDamage read(const capture::Direct3D11CaptureFrame& frame, unsigned arrivals)
+    {
+#ifdef VITRA_WGC_DAMAGE
+        if (!enabled || arrivals != 1) return {};
+        try {
+            if (frame.DirtyRegionMode() != capture::GraphicsCaptureDirtyRegionMode::ReportOnly)
+                throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
+        } catch (const winrt::hresult_no_interface&) {
+            enabled = false;
+            return {};
+        }
+        try {
+            const auto regions = frame.DirtyRegions();
+            if (!regions) return {};
+            VgDamage result{};
+            result.count = regions.Size();
+            if (result.count > VG_DAMAGE_LIMIT) return {};
+            for (uint32_t i = 0; i < result.count; ++i) {
+                const auto r = regions.GetAt(i);
+                result.areas[i] = {r.X, r.Y, r.Width, r.Height};
+            }
+            return result;
+        } catch (const winrt::hresult_error&) {
+            enabled = false;
+        }
+#else
+        (void)frame;
+        (void)arrivals;
+#endif
+        return {};
     }
 };
 } // namespace
@@ -43,6 +102,7 @@ struct MonitorCapture::State {
     capture::GraphicsCaptureItem item{nullptr};
     capture::Direct3D11CaptureFramePool pool{nullptr};
     capture::GraphicsCaptureSession session{nullptr};
+    Reports reports;
     std::optional<winrt::event_token> arrived, closed;
     winrt::Windows::Graphics::SizeInt32 size{};
 
@@ -96,6 +156,7 @@ MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR monitor, int wid
     s.arrived = s.pool.FrameArrived(SessionSignal::callback(s.signal, false));
     s.session = s.pool.CreateCaptureSession(s.item);
     s.session.IsCursorCaptureEnabled(false);
+    s.reports.enable(s.session);
     // Keep the Windows capture indicator and never switch to a different capture API.
     if (lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
     if (WaitForSingleObject(cancel, 0) != WAIT_TIMEOUT) throw winrt::hresult_canceled();
@@ -107,13 +168,15 @@ MonitorCapture::~MonitorCapture() = default;
 HANDLE MonitorCapture::event() const noexcept { return state->signal->event(); }
 bool MonitorCapture::lost() const noexcept { return state->signal->lost(); }
 
-bool MonitorCapture::take(const std::function<void(ID3D11Texture2D*)>& consume)
+bool MonitorCapture::take(const Consumer& consume)
 {
     auto& s = *state;
     try {
         if (lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
+        const auto arrivals = s.signal->takeArrivals();
         FrameLease lease{s.pool.TryGetNextFrame(), s.context.get()};
         if (!lease.frame) return false;
+        bool copied{};
         {
             const auto size = lease.frame.ContentSize();
             if (size.Width != s.size.Width || size.Height != s.size.Height)
@@ -128,9 +191,9 @@ bool MonitorCapture::take(const std::function<void(ID3D11Texture2D*)>& consume)
                 desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1 ||
                 desc.MipLevels != 1 || desc.ArraySize != 1)
                 throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
-            consume(source.get());
+            copied = consume(source.get(), s.reports.read(lease.frame, arrivals));
         }
-        lease.release();
+        lease.release(copied);
         if (lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
         return true;
     } catch (...) {

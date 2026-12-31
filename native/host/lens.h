@@ -21,13 +21,13 @@ public:
     bool draw(const Geometry& geometry, Material material);
     // Desktop geometry is in monitor-relative pixels. The HWND tracks surfaceBounds.
     bool drawDesktop(const Geometry& geometry, Material material, ID3D11Texture2D* frame,
-                     const VgCmd& params = {});
+                     const VgCmd& params = {}, POINT origin = {});
     const atrium::Gpu& gpu() const { return device; }
     ID3D11Texture2D* offscreen() const { return renderer->OffscreenTarget(); }
 
 private:
     bool render(const Geometry& geometry, Material material, ID3D11Texture2D* source,
-                bool desktop, const VgCmd& params);
+                bool desktop, const VgCmd& params, POINT origin = {});
     HWND target;
     atrium::Gpu device;
     winrt::com_ptr<ID3D11Texture2D> background;

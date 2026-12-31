@@ -97,13 +97,13 @@ MonitorCapture::~MonitorCapture() = default;
 HANDLE MonitorCapture::event() const noexcept { return state->ready.get(); }
 bool MonitorCapture::lost() const noexcept { return state->closed; }
 
-bool MonitorCapture::take(const std::function<void(ID3D11Texture2D*)>& consume)
+bool MonitorCapture::take(const Consumer& consume)
 {
     if (state->delivered) {
         state->closed = true;
         throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
     }
-    consume(state->texture.get());
+    consume(state->texture.get(), {});
     state->texture = nullptr;
     state->delivered = true;
     if (state->lose) {

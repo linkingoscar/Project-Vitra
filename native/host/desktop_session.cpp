@@ -1,8 +1,26 @@
 #include "desktop_session.h"
 #include "last_frame.h"
+#include "capture_area.h"
 #include "monitor.h"
 
 #include <utility>
+
+namespace {
+std::atomic<VgDamagePolicy> damagePolicy{};
+}
+
+extern "C" void __cdecl vg_register_damage(VgDamagePolicy policy)
+{
+    damagePolicy.store(policy);
+}
+
+extern "C" VgCopyPlan __cdecl vg_plan_damage(VgArea frame, VgArea storage, VgArea view, VgDamage changed)
+{
+    // Pure arithmetic on up to 16 rectangles. No controller round trip.
+    const auto policy = damagePolicy.load();
+    if (!policy || !changed.count || changed.count > VG_DAMAGE_LIMIT) return {};
+    return policy(frame, storage, view, changed);
+}
 
 namespace vitra {
 
@@ -64,6 +82,10 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
     if (cancelled()) return;
     MonitorCapture source(lens.gpu(), monitor, extent.cx, extent.cy, stop->get());
     LastFrame cache;
+    DesktopView latest{};
+    CaptureArea region{};
+    bool initialized = false;
+    ULONGLONG lastComplete{};
     const HANDLE events[]{stop->get(), source.event(), motion.get()};
     ULONGLONG busySince{};
     while (!cancelled()) {
@@ -76,21 +98,40 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
         if (source.lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
         if (reason == WAIT_TIMEOUT && !busySince) continue;
 
+        // Frame arrival has wait priority over motion. Consume both so an
+        // uninterrupted stream of out-of-view frames cannot starve commands.
+        const bool submitted = reason == WAIT_OBJECT_0 + 2 || WaitForSingleObject(motion.get(), 0) == WAIT_OBJECT_0;
+        if (!initialized || submitted) {
+            {
+                std::lock_guard lock(mutex);
+                latest = view;
+            }
+            region = captureArea(latest.geometry, extent);
+            initialized = true;
+        }
+        bool redraw = submitted || busySince || !presented.load();
         if (reason == WAIT_OBJECT_0 + 1 && !cancelled()) {
-            const bool taken = source.take([&](ID3D11Texture2D* frame) {
-                if (!cancelled()) cache.copy(lens.gpu(), frame);
+            source.take([&](ID3D11Texture2D* frame, const VgDamage& damage) {
+                if (cancelled()) return false;
+                const auto now = GetTickCount64();
+                // Bound any missed-damage drift without polling a static screen.
+                VgCopyPlan plan{};
+                if (cache.get() && now - lastComplete < 1000) {
+                    plan = vg_plan_damage({0, 0, extent.cx, extent.cy}, asArea(region.storage),
+                                          asArea(region.view), damage);
+                }
+                const auto update = cache.copy(lens.gpu(), frame, region.storage, plan);
+                if (!plan.valid) lastComplete = now;
+                redraw |= update.redraw;
+                return update.pixels != 0;
             });
-            if (!taken && !busySince) continue;
         }
-        if (!cache.get() || cancelled()) continue;
-        DesktopView latest;
-        {
-            std::lock_guard lock(mutex);
-            latest = view;
-        }
+        if (!redraw || !cache.get() || cancelled()) continue;
+        // Never synthesize a monitor edge from an uncovered cache boundary.
+        if (!cache.covers(region.view)) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
         if (source.lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
         if (cancelled()) return;
-        if (!lens.drawDesktop(latest.geometry, latest.material, cache.get(), latest.params)) {
+        if (!lens.drawDesktop(latest.geometry, latest.material, cache.get(), latest.params, cache.origin())) {
             const auto now = GetTickCount64();
             if (!busySince) busySince = now;
             if (now - busySince >= 1000) throw winrt::hresult_error(DXGI_ERROR_WAIT_TIMEOUT);
