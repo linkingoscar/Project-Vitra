@@ -35,8 +35,9 @@ references. No additional upstream runtime or UI assets are distributed.
 ## E13 integration tests
 
 The independent test targets compile Atrium's launchpad_model.h,
-folder_stack_layout.h, genie_mesh.h and tray_target.h, and MacDock's calculator.rs,
-unchanged at the MIT revisions below. The Genie reversal case adapts
+launchpad_category_rules.h, folder_stack_layout.h, genie_mesh.h and tray_target.h,
+and MacDock's calculator.rs unchanged at the MIT revisions below.
+The Genie reversal case adapts
 Atrium's native/tests/genie_mesh.cpp. The source paths and IDs are
 recorded in third-party/modules.json. Tests compare against the reference
 mesh without adding another animation engine to the shipping Dock.

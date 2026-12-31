@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include "atrium/folder_stack_layout.h"
+#include "atrium/launchpad_category_rules.h"
 #include "atrium/launchpad_model.h"
 #include "atrium/genie_mesh.h"
 
@@ -36,6 +37,23 @@ void launcher()
             list.front().id == L"a" && list.front().appIds.empty(), "one item folder");
     list.push_back({moved});
     require(list.size() == 3 && list[1].id == L"b" && list[2].id == L"c", "lost launch target");
+}
+
+void categoryTables()
+{
+    using namespace atrium::launchpad_rules;
+    const auto contains = [](std::span<const CategoryRuleList> tables,
+                             std::wstring_view preset, std::wstring_view rule) {
+        for (const auto& table : tables)
+            if (table.preset == preset)
+                for (const auto value : table.rules)
+                    if (value == rule) return true;
+        return false;
+    };
+    require(contains(kStemTables, L"dev", L"pwsh") &&
+            contains(kAumidTables, L"system", L"microsoft.windowscalculator") &&
+            contains(kPwaRuleTables, L"office", L"docs.google") &&
+            contains(kFolderHintTables, L"dev", L"开发工具"), "missing launchpad category rules");
 }
 
 void stacks()
@@ -92,9 +110,10 @@ int main()
 {
     try {
         launcher();
+        categoryTables();
         stacks();
         reversal();
-        std::puts("E13 upstream: launchpad, four-edge stack placement and Genie reversal passed");
+        std::puts("E13 upstream: launchpad, category tables, four-edge stack placement and Genie reversal passed");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "E13 upstream: %s\n", e.what());

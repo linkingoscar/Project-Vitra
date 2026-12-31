@@ -30,6 +30,11 @@
         "blob": "dd07ac40006f33722bd9c6e3b82b53c7bea120a9"
       },
       {
+        "source": "native/core/shell/launchpad_category_rules.h",
+        "copy": "native/modules/atrium/launchpad_category_rules.h",
+        "blob": "2da81d28e934e5418cae3d8d29fca03ae7bb6fd7"
+      },
+      {
         "source": "native/core/ui/folder_stack_layout.h",
         "copy": "native/modules/atrium/folder_stack_layout.h",
         "blob": "775b99de22a41155165b563af242108fdb9dd891"

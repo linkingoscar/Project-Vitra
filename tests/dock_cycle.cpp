@@ -158,10 +158,10 @@ void exercise(const wchar_t* executable, bool grouped)
         }
     } group;
     auto& windows = group.handles;
-    const auto createWindow = [&](int i) {
+    const auto createWindow = [&](int i, const wchar_t* caption = nullptr) {
         auto& window = windows[i];
         const wchar_t title[]{L'V', wchar_t(L'A' + i % 3), 0};
-        window = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW,
+        window = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, caption ? caption : title, WS_OVERLAPPEDWINDOW,
             40 + i % 8 * 42, 50 + i % 6 * 36, 260, 150, nullptr, nullptr, wc.hInstance, nullptr);
         require(window != nullptr, "fixture window");
         if (!grouped)
@@ -417,7 +417,86 @@ void exercise(const wchar_t* executable, bool grouped)
             for (int i = 0; i < 4; ++i) key(VK_RIGHT);
             key(VK_RETURN);
             dock.wait([&] { return !popup() && GetForegroundWindow() == windows[5]; }, "fifth window unreachable");
-            append(6, 31);
+
+            // A replacement takes the same title and screen coordinates but
+            // always gets a new token. Wait for both catalog publications.
+            const auto replaceFocused = [&](int index, int total) {
+                wchar_t caption[32]{};
+                require(GetWindowTextW(windows[index], caption, ARRAYSIZE(caption)) > 0, "fixture title");
+                const auto old = popup();
+                require(old && DestroyWindow(windows[index]), "retire focused fixture");
+                windows[index] = nullptr;
+                dock.wait([&] {
+                    return observed() == total - 1 && popup() != old && position(L"请重新选择");
+                }, "closed target remained selectable");
+                const auto afterClose = popup();
+                createWindow(index, caption);
+                dock.wait([&] {
+                    return observed() == total && popup() != afterClose && position(L"请重新选择");
+                }, "replacement lost the reselect guard");
+                const auto refreshed = popup();
+                key(VK_RETURN);
+                // A real selection dismisses the picker and blocks further
+                // navigation. The same picker must acknowledge our next keys.
+                key(VK_HOME);
+                key(VK_END);
+                const auto last = std::to_wstring(total) + L"/" + std::to_wstring(total);
+                dock.wait([&] { return popup() == refreshed && position(last.c_str()); },
+                          "stale Enter consumed the picker");
+                require(GetForegroundWindow() != windows[index], "stale focus selected replacement");
+            };
+
+            // Establish token order independently of EnumWindows Z order.
+            // Keep window 5 in front as a witness to any unintended switch.
+            append(6, 6);
+            append(7, 7);
+            append(8, 12);
+            require(AllowSetForegroundWindow(dock.info.dwProcessId), "grant second-page switch");
+            key(VK_HOME);
+            require(open(), "missing twelve-window preview");
+            const auto sixth = [&] {
+                key(VK_HOME);
+                key(VK_NEXT);
+                key(VK_RIGHT);
+                dock.wait([&] { return position(L"6/12"); }, "second-page target unreachable");
+            };
+            sixth();
+            const auto beforeRename = popup();
+            wchar_t duplicate[32]{};
+            require(GetWindowTextW(windows[6], duplicate, ARRAYSIZE(duplicate)) > 0 &&
+                    SetWindowTextW(windows[7], duplicate), "duplicate neighboring title");
+            dock.wait([&] { return popup() != beforeRename && position(L"6/12"); },
+                      "sibling rename moved second-page focus");
+            replaceFocused(6, 12);
+            require(GetForegroundWindow() == windows[5], "stale Enter switched to another card");
+
+            // Window 7 moved into the vacated sixth slot. A fresh selection
+            // must resolve its enabled modal, never the disabled owner or
+            // the new same-title window at the original screen position.
+            sixth();
+            const auto owner = windows[7];
+            const auto modal = CreateWindowExW(0, wc.lpszClassName, L"Vitra cycle dialog",
+                WS_POPUP | WS_CAPTION, 60, 60, 200, 96, owner, nullptr, wc.hInstance, nullptr);
+            require(modal != nullptr, "create owned dialog");
+            EnableWindow(owner, FALSE);
+            ShowWindow(modal, SW_SHOWNOACTIVATE);
+            dock.wait([&] {
+                DWORD cloaked{};
+                return GetWindow(owner, GW_ENABLEDPOPUP) == modal && IsWindowVisible(modal) &&
+                       (FAILED(DwmGetWindowAttribute(modal, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || !cloaked);
+            }, "owned dialog not ready for explicit selection");
+            require(GetForegroundWindow() == windows[5], "dialog took focus before explicit selection");
+            require(AllowSetForegroundWindow(dock.info.dwProcessId), "grant modal switch");
+            key(VK_RETURN);
+            dock.wait([&] { return !popup() && GetForegroundWindow() == modal; },
+                      "second-page selection missed the enabled modal");
+            EnableWindow(owner, TRUE);
+            SetForegroundWindow(windows[5]);
+            dock.wait([&] { return GetForegroundWindow() == windows[5]; }, "return from modal selection");
+            require(DestroyWindow(modal), "close owned dialog");
+            std::puts("Dock preview: 12 windows, second-page focus, same-title substitution and modal switch passed");
+
+            append(13, 31);
             append(32, 32);
             require(AllowSetForegroundWindow(dock.info.dwProcessId), "grant preview switch");
             key(VK_HOME);
@@ -433,16 +512,7 @@ void exercise(const wchar_t* executable, bool grouped)
             const auto priorTitle = popup();
             require(SetWindowTextW(windows[32], L"Renamed"), "rename fixture");
             dock.wait([&] { return position(L"32/32") && popup() != priorTitle; }, "rename lost keyboard focus");
-            const auto old = popup();
-            require(DestroyWindow(windows[32]), "retire last fixture");
-            windows[32] = nullptr;
-            dock.wait([&] { return observed() == 31 && popup() != old && position(L"请重新选择"); },
-                      "preview not refreshed");
-            append(32, 32);
-            key(VK_RETURN);
-            const auto before = GetTickCount64();
-            dock.wait([&] { return GetTickCount64() - before >= 300; }, "selection expiry");
-            require(popup() && GetForegroundWindow() != windows[32], "stale focus selected replacement");
+            replaceFocused(32, 32);
             key(VK_ESCAPE);
             dock.wait([&] { return !popup(); }, "stale picker remained");
             std::puts("Dock preview: 5th, 32nd, Escape, title changes and same-position replacement passed");
