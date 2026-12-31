@@ -1,0 +1,71 @@
+name: E0 isolated module checks
+
+on:
+  push:
+    branches: [research/e0-reuse]
+    paths: ['tests/e0/**', '.github/workflows/e0-reuse.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  probes:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Fetch individual files into the runner temp directory and verify Git blobs
+        id: fetch
+        run: ./tests/e0/fetch.ps1
+      - name: Compile and run each C++ case separately without an upstream build system
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $source = Join-Path $env:GITHUB_WORKSPACE 'tests/e0/probe.cpp'
+          Set-Location "$env:RUNNER_TEMP/e0"
+          $failures = @()
+          foreach ($case in 'MOTION','EDGE','IMAGE','CACHE','SCROLL','CROP','TOUCH','POLICY','SPRING','SHAPE','SNAP') {
+            $inc = if ($case -in 'SPRING','SHAPE','SNAP') {'lume/native-rebuild'} else {'atrium/native/core'}
+            & cl.exe /nologo /std:c++20 /EHsc /permissive- /MT /O2 /utf-8 /W4 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 "/DPROBE_$case" "/I$inc" "$source" "/Fo$case.obj" "/Fe$case.exe" user32.lib
+            if ($LASTEXITCODE) { $failures += "$case compile"; continue }
+            & ".\$case.exe"
+            if ($LASTEXITCODE) { $failures += "$case behavior line $LASTEXITCODE"; continue }
+            Write-Host "PASS $case"
+          }
+          if ($failures.Count) { throw ($failures -join ', ') }
+      - name: Compile the isolated rectangle type and check crates.io candidates
+        if: "!cancelled() && steps.fetch.outcome == 'success'"
+        run: |
+          Set-Location "$env:RUNNER_TEMP/e0/seelen"
+          Copy-Item "$env:GITHUB_WORKSPACE/tests/e0/rect_test.rs" .
+          @'
+          [package]
+          name = "e0_probe"
+          version = "0.0.0"
+          edition = "2024"
+          publish = false
+
+          [lib]
+          path = "rect_test.rs"
+
+          [dependencies]
+          keyframe = "=1.1.1"
+          '@ | Set-Content -LiteralPath Cargo.toml -Encoding utf8NoBOM
+          cargo generate-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Select-String -Path Cargo.lock -SimpleMatch '60708bf7981518d09095d6f5673ce5cf6a64f1e0d9708b554f670e6d9d2bd9a9' -Quiet)) { throw 'Unexpected keyframe package' }
+          cargo test --locked --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($crate in 'keyframe@1.1.1','serde@1.0.229','serde_json@1.0.154','serde_path_to_error@0.1.20','schemars@1.2.1','arc-swap@1.9.5','crossbeam-channel@0.5.17','windows@0.62.2') {
+            $info = cargo info --registry crates-io $crate
+            if ($LASTEXITCODE) { Write-Host "Unconfirmed $crate"; continue }
+            $license = $info | Select-String '^license:'
+            Write-Host "REGISTRY $crate $license"
+          }
+          exit 0
