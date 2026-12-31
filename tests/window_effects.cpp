@@ -132,7 +132,7 @@ void announced(HWND input, const wchar_t* title, const wchar_t* position, const 
     require(popup && GetWindowTextW(popup, name, ARRAYSIZE(name)) && !wcsstr(name, title) &&
             wcsstr(name, position) && wcsstr(name, status), "incorrect or private top-level text");
     Microsoft::WRL::ComPtr<IAccessible> client;
-    require(SUCCEEDED(AccessibleObjectFromWindow(popup, OBJID_CLIENT, IID_PPV_ARGS(client.GetAddressOf()))) &&
+    require(SUCCEEDED(AccessibleObjectFromWindow(popup, DWORD(OBJID_CLIENT), IID_PPV_ARGS(client.GetAddressOf()))) &&
             client, "missing accessibility client");
     VARIANT self{};
     self.vt = VT_I4;
@@ -265,6 +265,13 @@ void pages(HWND input, const WNDCLASSW& wc, RECT tile)
     require(!effects.consumeSelection(msg.wParam, msg.lParam), "denied activation accepted");
     EnableWindow(owner, TRUE);
     require(!effects.consumeSelection(msg.wParam, msg.lParam), "denied action replayed");
+    open();
+    enter(0);
+    ShowWindow(input, SW_HIDE);
+    require(!effects.consumeSelection(msg.wParam, msg.lParam), "hidden panel authorized selection");
+    ShowWindow(input, SW_SHOWNOACTIVATE);
+    require(!effects.active() && !effects.consumeSelection(msg.wParam, msg.lParam),
+            "reopening panel replayed denied selection");
     std::puts("W3: page-two removal, same-slot replacement, explicit reselection, disabled/modal owners and MSAA passed");
 
     const auto prior = open();

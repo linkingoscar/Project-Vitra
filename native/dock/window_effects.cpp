@@ -329,9 +329,9 @@ struct WindowEffects::State {
                    cursor.reselect ? L" · 窗口已变化，请重新选择" : L"");
         SetWindowTextW(popup, name);
         if (accessibility) {
-            const auto label = cards[hot].title + L" · " + name;
-            if (FAILED(accessibility->SetHwndPropStr(popup, OBJID_CLIENT, CHILDID_SELF, PROPID_ACC_NAME,
-                                                     label.c_str())))
+            const auto accessibleName = cards[hot].title + L" · " + name;
+            if (FAILED(accessibility->SetHwndPropStr(popup, DWORD(OBJID_CLIENT), CHILDID_SELF,
+                                                     PROPID_ACC_NAME, accessibleName.c_str())))
                 clearAnnouncement();
         }
         NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, popup, OBJID_CLIENT, CHILDID_SELF);
@@ -340,7 +340,7 @@ struct WindowEffects::State {
     void clearAnnouncement() const
     {
         if (accessibility)
-            accessibility->ClearHwndProps(popup, OBJID_CLIENT, CHILDID_SELF, &PROPID_ACC_NAME, 1);
+            accessibility->ClearHwndProps(popup, DWORD(OBJID_CLIENT), CHILDID_SELF, &PROPID_ACC_NAME, 1);
     }
 
     void bindPage()
@@ -737,10 +737,13 @@ bool WindowEffects::consumeSelection(WPARAM token)
 
 bool WindowEffects::consumeSelection(WPARAM token, LPARAM session)
 {
-    if (!previewing() || !state->visible() || !excluded(state->popup)) return false;
+    if (!previewing()) return false;
     const auto& source = state->cards[state->hot].source;
     if (source.token != token || !state->selection.consume(token, session, AnimationSeconds())) return false;
-    const bool valid = currentWindow(state->input, source) && receiver(source) == state->cards[state->hot].recipient;
+    // Consume the matching request even on denial. Restoring visibility
+    // or permission must not arm that request again.
+    const bool valid = state->visible() && excluded(state->popup) && currentWindow(state->input, source) &&
+                       receiver(source) == state->cards[state->hot].recipient;
     close();
     return valid;
 }
