@@ -57,6 +57,7 @@ public:
     bool reducedMotion() const { return reduced; }
     void visibilityFrames(bool active) { fading = active; }
     void windowsChanged() { nextScan = 0; }
+    void windowDestroyed(HWND window) noexcept { catalog.retire(window); }
     void eventsActive(bool active) { scanInterval = active ? 5000 : 1000; }
     std::optional<LRESULT> handle(UINT msg, WPARAM w, LPARAM l, bool interactive);
 

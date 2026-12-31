@@ -455,6 +455,18 @@ void run()
     require(std::count_if(both.begin(), both.end(), [&](const Window& w) {
         return w.title == first && w.app == left->app && w.token != left->token;
     }) == 1, "same-title processes did not retain distinct tokens");
+    // Simulate reuse before a refresh, including the same PID, class and title.
+    require(catalog.resolve(a).has_value(), "live fixture lost before invalidation");
+    catalog.retire(a);
+    const auto sources = catalog.iconSources(left->app);
+    require(!catalog.resolve(left->token) && !catalog.activate(left->token) &&
+            std::none_of(sources.begin(), sources.end(), [&](const auto& s) {
+                return s.token == left->token;
+            }), "destroyed target remained actionable until refresh");
+    catalog.scan();
+    const auto reused = catalog.resolve(a);
+    require(reused && reused->token != left->token && !catalog.resolve(left->token) &&
+            catalog.resolve(replacement->token), "recycled HWND inherited an old action");
     pinning(catalog, *replacement);
     std::puts("Dock catalog: explicit and hosted IDs, icon sources, modal focus, restore and stale tokens passed");
 }

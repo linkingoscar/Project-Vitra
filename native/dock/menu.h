@@ -3,7 +3,9 @@
 
 #include <windows.h>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vitra::dock {
@@ -29,10 +31,17 @@ public:
     void show(std::vector<Row> items, int x, int y, RECT work, float dpi,
               std::optional<lume_dock::Edge> dockEdge = {});
     void close(bool returnFocus = false);
-    Row chosen{};
+    // Like Launcher::take, a choice exists only during synchronous dispatch.
+    std::optional<Row> take(WPARAM ticket)
+    {
+        if (!ticket || ticket != opening) return {};
+        return std::exchange(choice, std::nullopt);
+    }
 
 private:
     HWND owner{};
+    WPARAM opening{};
+    std::optional<Row> choice;
     std::vector<Row> rows;
     menu_layout::List list;
     int pad{}, pressed{-1}, pointerY{-1};

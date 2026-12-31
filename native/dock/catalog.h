@@ -38,6 +38,7 @@ public:
     Catalog();
     ~Catalog();
     std::vector<Window> scan(HWND priorForeground = nullptr);
+    void retire(HWND window) noexcept;
     bool activate(std::uint64_t token);
     std::optional<IconSource> resolve(std::uint64_t token) const;
     std::optional<IconSource> resolve(HWND window) const;

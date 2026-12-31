@@ -27,6 +27,7 @@ void observeDockFrame(HWND input, bool dragging)
     static HANDLE current{};
     static std::array<UINT_PTR, 64 * 1024> intervals{};
     static UINT_PTR n{}, drags{}, hovers{}, firstDrag{};
+    static UINT_PTR refresh{}, late{};
     static LONGLONG first{}, previous{};
     static bool done{};
     if (round != current) {
@@ -34,6 +35,8 @@ void observeDockFrame(HWND input, bool dragging)
         done = false;
         first = now.QuadPart;
         n = drags = hovers = firstDrag = 0;
+        refresh = reinterpret_cast<UINT_PTR>(GetPropW(input, L"TestPerfHz"));
+        late = 0;
     }
     if (done) return;
     const auto micros = [&](LONGLONG start) {
@@ -44,7 +47,11 @@ void observeDockFrame(HWND input, bool dragging)
         SetPropW(input, L"TestPerfOverflow", current);
         return;
     }
-    if (drags || hovers) intervals[n++] = micros(previous);
+    if (drags || hovers) {
+        intervals[n++] = micros(previous);
+        // Compare QPC ticks before truncating to microseconds for percentiles.
+        if (refresh && double(now.QuadPart - previous) * refresh > frequency.QuadPart) ++late;
+    }
     previous = now.QuadPart;
     if (dragging && !drags) firstDrag = n;
     if (dragging) ++drags;
@@ -66,7 +73,8 @@ void observeDockFrame(HWND input, bool dragging)
     const auto publish = [&](const wchar_t* key, UINT_PTR value) {
         return value && SetPropW(input, key, reinterpret_cast<HANDLE>(value));
     };
-    if (publish(L"TestPerfHover", hovers) && publish(L"TestPerfDrag", drags) &&
+    if ((!refresh || publish(L"TestPerfLatePlusOne", late + 1)) &&
+        publish(L"TestPerfHover", hovers) && publish(L"TestPerfDrag", drags) &&
         publish(L"TestPerfTime", micros(first)) && publish(L"TestPerfP95", *p95)) {
         SetPropW(input, L"TestPerfReady", current);
     }

@@ -2,8 +2,10 @@
 #include "menu.h"
 #include "vitra_tray.h"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
+#include <span>
 
 namespace vitra::dock {
 
@@ -20,6 +22,16 @@ struct TrayButton {
     std::wstring label;
     uint64_t preference{};
     bool operator==(const TrayButton&) const = default;
+
+    // A label or a persisted sort key is never an invocation identity.
+    bool matchesInvocation(const TrayButton& request) const
+    {
+        return key.area && key.pid && key.started && !key.runtime.empty() && *this == request;
+    }
+    bool uniqueIn(std::span<const TrayButton> seen) const
+    {
+        return std::none_of(seen.begin(), seen.end(), [&](const auto& b) { return b.key == key; });
+    }
 };
 
 // A null target is a read. A non-null target is the user's explicit command

@@ -876,7 +876,6 @@ void Bar::perform(Row row)
     case Action::Presentation: PostMessageW(input, WM_KEYDOWN, VK_F4, 0); break;
     case Action::RetryGlass: PostMessageW(input, WM_KEYDOWN, VK_F5, 0); break;
     case Action::Tray: {
-        menu.chosen = {};
         auto rows = organizer.select(input, row.value);
         if (!rows.empty()) popup(std::move(rows), count());
         break;
@@ -1302,8 +1301,11 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             launchSelection(std::move(*selected));
         return 0;
     case Menu::selected:
-        listing = false;
-        if (!dialog && !stopping) perform(menu.chosen);
+        if (auto row = menu.take(w); row && !dialog && !stopping &&
+            !launcherPanel.visible() && !settingsCenter.visible()) {
+            listing = false;
+            perform(std::move(*row));
+        }
         return 0;
     }
     return {};
