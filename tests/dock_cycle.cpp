@@ -195,7 +195,9 @@ void exercise(const wchar_t* executable)
     RECT bounds{};
     require(GetClientRect(panel, &bounds) && bounds.bottom > 0, "invalid Dock geometry");
     const auto point = MAKELPARAM(MulDiv(47, bounds.bottom, 80), bounds.bottom / 2);
+    unsigned clicks{};
     const auto click = [&](unsigned count) {
+        ++clicks;
         const auto before = GetForegroundWindow();
         const auto old = token(count);
         require(old && before && std::find(windows.begin(), windows.end(), before) != windows.end(),
@@ -205,12 +207,21 @@ void exercise(const wchar_t* executable)
         post(panel, WM_LBUTTONDOWN, MK_LBUTTON, point);
         post(panel, WM_LBUTTONUP, 0, point);
         HWND next{};
-        dock.wait([&] {
-            next = GetForegroundWindow();
-            const auto pending = token(count);
-            return next && next != before && std::find(windows.begin(), windows.end(), next) != windows.end() &&
-                   pending && pending != old;
-        }, "activation did not advance both foreground and cycle token");
+        try {
+            dock.wait([&] {
+                next = GetForegroundWindow();
+                return next && next != before && std::find(windows.begin(), windows.end(), next) != windows.end();
+            }, "foreground did not advance");
+            dock.wait([&] { return token(count) && token(count) != old; }, "cycle token did not advance");
+        } catch (...) {
+            DWORD_PTR result{};
+            const bool pumping = SendMessageTimeoutW(panel, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1000, &result) != 0;
+            const auto info = reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestInventory"));
+            std::fprintf(stderr, "cycle click=%u foregroundChanged=%d panelActive=%d pumping=%d menu=%d observed=%zu tokenChanged=%d scans=%zu\n",
+                clicks, next != before, next == panel, pumping, !!dock.visible(L"VitraDockMenu"),
+                observed(), token(count) != old, info >> 24);
+            throw;
+        }
         require(!dock.visible(L"VitraDockMenu"), "primary click opened the menu");
         return next;
     };

@@ -16,6 +16,7 @@ namespace vitra::dock {
 namespace {
 constexpr UINT_PTR motionTimer = 42;
 constexpr UINT resumeCycle = WM_APP + 42;
+constexpr UINT afterActivation = WM_APP + 43;
 constexpr UINT raiseIcons = WM_APP + 35;
 constexpr UINT indexReady = WM_APP + 37;
 constexpr const wchar_t* apps[] = {
@@ -556,6 +557,7 @@ void Bar::perform(Row row)
     switch (row.action) {
     case Action::Window:
         if (!catalog.activate(row.value)) notice(L"无法切换，窗口可能已关闭");
+        else PostMessageW(input, afterActivation, 0, 0);
         nextScan = 0;
         break;
     case Action::New:
@@ -630,6 +632,7 @@ void Bar::choose(int index, bool context, bool retry)
         if (scene.revision == last.revision && eligible && item.app == app &&
             rows.size() == item.count && catalog.activate(item.cycle_token)) {
             nextScan = 0;
+            PostMessageW(input, afterActivation, 0, 0);
             return;
         }
         // Stale, ambiguous or denied activation keeps the explicit chooser.
@@ -671,6 +674,14 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     if (msg == WM_SETTINGCHANGE) motionPreference();
     if ((!interactive || !IsWindowVisible(input)) && msg != WM_DESTROY) return {};
     switch (msg) {
+    case afterActivation:
+        // Refresh after returning to the pump. A cross-thread activation
+        // may only have been queued when SetForegroundWindow returned.
+        if (!dialog && art.pressed < 0 && !IsWindowVisible(menu.window)) {
+            scan();
+            nextScan = std::min(nextScan, GetTickCount64() + 200);
+        }
+        return 0;
     case resumeCycle: {
         if (!pending) return 0;
         const auto request = *pending;
@@ -732,9 +743,10 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     case WM_LBUTTONDOWN:
         pending.reset();
         if (GetForegroundWindow() != input) priorForeground = GetForegroundWindow();
-        SetFocus(input);
-        SetCapture(input);
         art.pressed = hit(l);
+        if (art.pressed < 0 || art.pressed >= count() || art.tiles[art.pressed].count < 2)
+            SetFocus(input);
+        SetCapture(input);
         target(art.pressed, -1, GET_X_LPARAM(l));
         draw();
         return 0;

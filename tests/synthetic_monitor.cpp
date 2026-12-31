@@ -40,7 +40,8 @@ void observeInventory(HWND input, const VgDockInventory& snapshot, const wchar_t
         if (item.app == 16) flags += 256;
         if (!_wcsicmp(reinterpret_cast<const wchar_t*>(item.label), L"vitra_dock_cycle")) flags += 65536;
     }
-    SetPropW(input, L"TestInventory", reinterpret_cast<HANDLE>(flags));
+    const auto scans = (reinterpret_cast<UINT_PTR>(GetPropW(input, L"TestInventory")) >> 24) + 1;
+    SetPropW(input, L"TestInventory", reinterpret_cast<HANDLE>(flags | (scans << 24)));
 }
 
 bool dockPointer(HWND input, POINT& point)
