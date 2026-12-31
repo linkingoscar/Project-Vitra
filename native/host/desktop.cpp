@@ -3,6 +3,7 @@
 #include "desktop_session.h"
 #include "host.h"
 #include "bar.h"
+#include "window_events.h"
 
 #include <windowsx.h>
 #include <wtsapi32.h>
@@ -15,29 +16,11 @@ constexpr auto panelClass = L"VitraDesktopPanel";
 constexpr auto visualClass = L"VitraDesktopSurface";
 constexpr auto title = L"Vitra Glass";
 constexpr UINT_PTR checkState = 1;
+constexpr UINT_PTR refreshWindows = 2;
 
 POINT mouse(LPARAM param) { return {GET_X_LPARAM(param), GET_Y_LPARAM(param)}; }
 LONG width(RECT r) { return r.right - r.left; }
 LONG height(RECT r) { return r.bottom - r.top; }
-
-bool coversMonitor(RECT monitor)
-{
-    auto foreground = GetForegroundWindow();
-    DWORD pid{};
-    GetWindowThreadProcessId(foreground, &pid);
-    if (!foreground || pid == GetCurrentProcessId() || foreground == GetShellWindow() ||
-        foreground == GetDesktopWindow() || !IsWindowVisible(foreground) || IsIconic(foreground))
-        return false;
-    wchar_t name[64]{};
-    GetClassNameW(foreground, name, ARRAYSIZE(name));
-    if (lstrcmpW(name, L"Progman") == 0 || lstrcmpW(name, L"WorkerW") == 0 ||
-        lstrcmpW(name, L"Shell_TrayWnd") == 0) return false;
-    RECT client{};
-    if (!GetClientRect(foreground, &client)) return false;
-    MapWindowPoints(foreground, nullptr, reinterpret_cast<POINT*>(&client), 2);
-    return client.left <= monitor.left && client.right >= monitor.right &&
-           client.top <= monitor.top && client.bottom >= monitor.bottom;
-}
 
 bool excluded(HWND window)
 {
@@ -102,6 +85,8 @@ struct Panel {
     SIZE current{};
     DesktopView view{};
     std::unique_ptr<dock::Bar> bar;
+    dock::WindowEvents events;
+    bool refreshPending{};
     std::unique_ptr<DesktopSession> session;
     std::optional<VgCmd> restarting;
     UINT_PTR epoch{1};
@@ -267,7 +252,7 @@ struct Panel {
         prompting = false;
         // A nested message loop may have processed revocation or shutdown.
         if (generation != epoch || closing || host.closing()) return;
-        if (!consent || blocked() || coversMonitor(screen) || IsIconic(input) || !IsWindowVisible(input)) {
+        if (!consent || blocked() || dock::primaryFullscreen(input, monitor) || IsIconic(input) || !IsWindowVisible(input)) {
             pause(L"纯色 · 采集已关闭", VG_DENIED);
             return;
         }
@@ -381,7 +366,7 @@ struct Panel {
             const auto error = session->error();
             if (restarting && SUCCEEDED(error) && !manual && !blocked() && !host.closing() &&
                 restarting->epoch == epoch && IsWindowVisible(input) && !IsIconic(input) &&
-                !coversMonitor(screen) && excluded(input) && excluded(visual)) {
+                !dock::primaryFullscreen(input, monitor) && excluded(input) && excluded(visual)) {
                 session.reset();
                 const auto cmd = *restarting;
                 restarting.reset();
@@ -506,10 +491,35 @@ struct Panel {
         }
     }
 
+    void listen()
+    {
+        if (!bar) return;
+        if (locked || asleep || closing) {
+            events.stop();
+            KillTimer(input, refreshWindows);
+            refreshPending = false;
+        } else if (!events.active()) {
+            events.start(input);
+        }
+        bar->eventsActive(events.active());
+        bar->windowsChanged();
+    }
+
+    void refresh()
+    {
+        // Hook callbacks never touch the inventory or the capture session.
+        // Recheck actual foreground state on the UI thread even on a missed event.
+        if (!closing && !prompting && !locked && !asleep)
+            restrict(full, dock::primaryFullscreen(input, monitor));
+        reconcile();
+        if (bar && !blocked() && !prompting && IsWindowVisible(input) && !IsIconic(input) &&
+            bar->sync(true)) layout();
+    }
+
     LRESULT handle(UINT msg, WPARAM w, LPARAM l)
     {
-        if (bar && (!blocked() || msg == WM_DESTROY)) {
-            if (auto result = bar->handle(msg, w, l)) return *result;
+        if (bar) {
+            if (auto result = bar->handle(msg, w, l, !blocked() && !prompting)) return *result;
         }
         switch (msg) {
         case WM_PAINT: paint(); return 0;
@@ -588,14 +598,25 @@ struct Panel {
         case DesktopSession::changed:
             if (w == epoch || (session && session->done())) reconcile();
             return 0;
+        case dock::WindowEvents::changed:
+            if (bar && events.consume(w)) {
+                bar->windowsChanged();
+                // Never postpone the first notification on a continuous event
+                // stream. The normal state timer also covers timer allocation failure.
+                if (!refreshPending)
+                    refreshPending = SetTimer(input, refreshWindows, 60, nullptr) != 0;
+            }
+            return 0;
         case WM_TIMER:
+            if (w == refreshWindows && refreshPending) {
+                KillTimer(input, refreshWindows);
+                refreshPending = false;
+                if (!closing) refresh();
+            }
             if (w == checkState) {
                 dispatch();
                 if (closing && !session) return 0;
-                if (!closing && !prompting) restrict(full, coversMonitor(screen));
-                reconcile();
-                if (bar && !blocked() && !prompting && IsWindowVisible(input) && !IsIconic(input) &&
-                    bar->sync(true)) layout();
+                refresh();
             }
             return 0;
         case WM_WTSSESSION_CHANGE:
@@ -603,10 +624,12 @@ struct Panel {
                 restrict(locked, true);
             if (w == WTS_SESSION_UNLOCK || w == WTS_CONSOLE_CONNECT || w == WTS_REMOTE_CONNECT)
                 restrict(locked, false);
+            listen();
             return 0;
         case WM_POWERBROADCAST:
             if (w == PBT_APMSUSPEND) restrict(asleep, true);
             if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) restrict(asleep, false);
+            listen();
             return TRUE;
         case WM_SETTINGCHANGE:
             if (w != SPI_SETWORKAREA) break;
@@ -621,10 +644,13 @@ struct Panel {
         case WM_CLOSE:
             if (closing) return 0;
             closing = true;
+            listen();
             pause(L"正在退出");
             if (!session) DestroyWindow(input);
             return 0;
         case WM_DESTROY:
+            events.stop();
+            KillTimer(input, refreshWindows);
             host.attach(nullptr);
             KillTimer(input, checkState);
             if (registered) WTSUnRegisterSessionNotification(input);
@@ -687,6 +713,7 @@ int run(HINSTANCE instance, VgHost& host)
     if (host.dock) {
         panel.bar = std::make_unique<dock::Bar>(host, panel.input);
         if (!panel.bar->create()) return 1;
+        panel.listen();
     }
     if (!panel.layout() || !SetTimer(panel.input, checkState, 200, nullptr)) return 1;
     if (!panel.registered || !panel.visual) panel.status = L"窗口保护不可用";

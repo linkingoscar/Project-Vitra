@@ -2,8 +2,10 @@
 #include "art.h"
 #include "app_index.h"
 #include "catalog.h"
+#include "drop.h"
 #include "icons.h"
 #include "menu.h"
+#include "tray.h"
 #include "geometry.h"
 #include "host.h"
 
@@ -24,12 +26,16 @@ public:
     bool protect(DWORD affinity);
     bool excluded() const;
     bool sync(bool poll);
-    std::optional<LRESULT> handle(UINT msg, WPARAM w, LPARAM l);
+    void windowsChanged() { nextScan = 0; }
+    void eventsActive(bool active) { scanInterval = active ? 5000 : 1000; }
+    std::optional<LRESULT> handle(UINT msg, WPARAM w, LPARAM l, bool interactive);
 
 private:
     VgHost& host;
     HWND input{}, overlay{};
     Menu menu;
+    Tray tray;
+    PinDrop drop;
     Catalog catalog;
     VgDockScene scene{};
     VgDockInventory last{sizeof(VgDockInventory), VG_DOCK_VERSION};
@@ -50,12 +56,11 @@ private:
     void* pixels{};
     SIZE size{};
     ULONGLONG frame{}, until{}, nextScan{};
-    UINT taskbarCreated{};
-    bool tray{}, animating{}, reduced{};
+    UINT scanInterval{1000};
+    bool animating{}, reduced{};
     int count() const { return int(art.tiles.size()); }
     int hit(LPARAM l) const;
     bool pinned(uint64_t app) const;
-    void notify(DWORD action);
     void scan();
     void bindPins();
     void appList();
@@ -65,9 +70,9 @@ private:
     void edit(uint32_t code);
     void page(int direction);
     void choose(int index, bool context);
-    void popup(std::vector<Row> rows, int index);
+    void popup(std::vector<Row> rows, int index, std::optional<POINT> at = {});
     void perform(Row row);
-    void settings();
+    void settings(std::optional<POINT> at = {});
     void animate();
     void target(int hover, int focus);
     bool draw();

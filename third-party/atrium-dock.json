@@ -9,6 +9,11 @@
   "blobs": {
     "LICENSE": "17daab204faeafb45e6898bdaea343b18b82d1c3",
     "native/core/bar_edge.h": "86bcccf852aa4080b263c29b1c9020ff40c98b14",
+    "native/core/design_tokens.h": "3c9e54f2dadc2fd4ac6d9ffb73666b3a4e80fc36",
+    "native/core/ui/list_scroll.h": "81c9bed53f26abf508862bf967fd990071d43cd5",
+    "native/core/shell/displays.h": "187e8b4f5a22cecfc9e5d11c52a5b46e3272ba62",
+    "native/core/shell/drop_target.h": "6bee8d6bd9282b3d017b8d60f41bedd47c28027b",
+    "native/core/shell/tray_protocol.h": "a921b5ddaf0bbad171cdc00e2b4d570566ef21d8",
     "native/core/icon_image.h": "a1941bbd2b6a825d83be1c96da0fd970abc8d2fc",
     "native/core/shell/app_icon_cache.h": "48f5501bbdc72df4fa509b4a556cce7d4bcbef0e"
   },
@@ -19,6 +24,42 @@
     }
   },
   "adaptations": {
+    "native/core/shell/drop_target.cpp": {
+      "blob": "24e196659831d604f9ea217a7138d59a379fb3c7",
+      "target": "native/dock/drop.cpp",
+      "functions": ["WindowDropTarget", "AllowedDropEffect", "HasFileDropData", "ExtractPathsFromDataObject", "DropTarget"],
+      "scope": "OLE registration, COPY/LINK effects and a bounded single-file UTF-16 CF_HDROP parser. No virtual shell objects."
+    },
+    "native/core/shell/task_model.cpp": {
+      "blob": "821ca29d74669a67ee2d6b17f9378da6945dc40e",
+      "target": "native/dock/window_events.cpp",
+      "functions": ["TaskModel::Impl::Impl", "WinEventProc", "OnEvent", "TaskModel::Impl::~Impl"],
+      "scope": "Out-of-context event installation, filtering, coalesced invalidation and cleanup."
+    },
+    "native/core/shell/displays.cpp": {
+      "blob": "92c91669d7bebc7b8ee22f5602cb434c4068fa01",
+      "target": "native/dock/window_events.cpp",
+      "functions": ["ShouldSkipCoverWindow", "FillsMonitor"],
+      "scope": "Check primary foreground coverage and exclude shell, minimized and cloaked windows."
+    },
+    "native/core/app_runtime.cpp": {
+      "blob": "701f65309bd7e36809120994659892195b1a0d5a",
+      "target": "native/dock/tray.cpp",
+      "functions": ["AddTrayIcon", "RemoveTrayIcon"],
+      "scope": "Register and remove Vitra's own notification-area icon."
+    },
+    "native/core/app_handlers.cpp": {
+      "blob": "698e0532deee4b9cc1a61a8a86ee957bd7bd42c3",
+      "target": "native/dock/tray.cpp",
+      "functions": ["HandleTrayCallback", "HandleTaskbarCreated"],
+      "scope": "Legacy and version 4 input, Explorer restart recovery."
+    },
+    "native/core/shell/game_pause.h": {
+      "blob": "7092a9c8f704ff012f1b198c4f39fd8e058d574c",
+      "target": "native/dock/tray.cpp",
+      "functions": ["TryRegisterTrayIcon"],
+      "scope": "Retry a missing notification icon after Explorer becomes available."
+    },
     "native/core/shell/app_catalog.cpp": {
       "blob": "7f4d6a25b1f52d6ed7047fef1752a82c7c5204b0",
       "target": "native/dock/app_index.cpp",

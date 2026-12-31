@@ -1,4 +1,5 @@
 #pragma once
+#include "menu_layout.h"
 
 #include <windows.h>
 #include <cstdint>
@@ -22,17 +23,23 @@ public:
     HWND window{};
     int anchor{};
     bool create(HWND owner);
-    void show(std::vector<Row> list, int x, int bottom, RECT work, float dpi);
+    void show(std::vector<Row> items, int x, int bottom, RECT work, float dpi);
     void close(bool returnFocus = false);
     Row chosen{};
 
 private:
     HWND owner{};
     std::vector<Row> rows;
-    int current{}, offset{}, shown{}, line{}, pad{};
+    menu_layout::List list;
+    int pad{}, pressed{-1}, pointerY{-1};
+    bool highContrast{}, reduced{};
+    std::wstring prefix;
+    ULONGLONG typed{};
     HFONT font{};
     void paint();
-    void move(int delta);
+    void select(int index);
+    void type(wchar_t key);
+    void animate(bool moving);
     static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);
 };
 

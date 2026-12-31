@@ -11,7 +11,7 @@ import sys
 # new commit and its Git tree, including the source IDs of partial adaptations.
 MANIFESTS = {
     "atrium": "124236ccdcd639d610985616f210d06f255e08996fc441ac1b0400ac06fe599e",
-    "atrium-dock": "43bdb03834bbe4834ff111482c3df6912669834d3abb55bec6b92d5354a240f0",
+    "atrium-dock": "c19b3e623f178cfdfbd0ab196c41614b55e6aeb24b119a7d85e91168ac3e1ea4",
 }
 
 

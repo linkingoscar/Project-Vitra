@@ -2,7 +2,7 @@
 #include "identity.h"
 #include "layout.h"
 
-#include <shellapi.h>
+#include <shellscalingapi.h>
 #include "desktop_prompt.h"
 #include <windowsx.h>
 #include <cstring>
@@ -14,7 +14,6 @@ using std::min;
 namespace vitra::dock {
 namespace {
 constexpr UINT_PTR motion = 42;
-constexpr UINT trayMessage = WM_APP + 33;
 constexpr UINT raiseIcons = WM_APP + 35;
 constexpr UINT indexReady = WM_APP + 37;
 constexpr const wchar_t* apps[] = {
@@ -38,25 +37,14 @@ Bar::~Bar()
 {
     stopping = true;
     if (indexer.joinable()) indexer.join();
-    if (tray) notify(NIM_DELETE);
+    drop.stop();
+    tray.stop();
     if (menu.window) DestroyWindow(menu.window);
     if (IsWindow(overlay)) DestroyWindow(overlay);
     if (original) SelectObject(dc, original);
     if (bitmap) DeleteObject(bitmap);
     if (dc) DeleteDC(dc);
     if (gdiplus) Gdiplus::GdiplusShutdown(gdiplus);
-}
-
-void Bar::notify(DWORD action)
-{
-    NOTIFYICONDATAW data{sizeof(data)};
-    data.hWnd = input;
-    data.uID = 1;
-    data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
-    data.uCallbackMessage = trayMessage;
-    data.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101));
-    wcscpy_s(data.szTip, L"Vitra Dock · 左键聚焦，右键打开菜单");
-    tray = Shell_NotifyIconW(action, &data) && action != NIM_DELETE;
 }
 
 bool Bar::create()
@@ -78,8 +66,8 @@ bool Bar::create()
     dc = CreateCompatibleDC(nullptr);
     if (!overlay || !dc || !menu.create(input)) return false;
     icons.start(input);
-    taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-    notify(NIM_ADD);
+    tray.start(input);
+    drop.start(input, overlay);
     return true;
 }
 
@@ -136,7 +124,7 @@ bool Bar::refreshIcons()
 
 void Bar::scan()
 {
-    nextScan = GetTickCount64() + 1000;
+    nextScan = GetTickCount64() + scanInterval;
     auto windows = catalog.scan();
     // A group can keep its ID and count when its representative HWND changes.
     if (refreshIcons()) draw();
@@ -284,6 +272,8 @@ bool Bar::show()
 
 void Bar::hide()
 {
+    drop.cancel();
+    windowsChanged();
     icons.update({}, 1, GetTickCount64());
     for (auto& tile : art.tiles) tile.icon = {};
     KillTimer(input, motion);
@@ -303,6 +293,7 @@ void Bar::notice(const wchar_t* text)
 
 void Bar::status(bool live, bool frost, const wchar_t* message)
 {
+    tray.status(live, frost);
     art.live = live;
     art.frost = frost;
     if (message) notice(message);
@@ -371,20 +362,24 @@ void Bar::page(int direction)
     PostMessageW(input, relayout, 0, 0);
 }
 
-void Bar::popup(std::vector<Row> rows, int index)
+void Bar::popup(std::vector<Row> rows, int index, std::optional<POINT> at)
 {
     listing = false;
     RECT rect{};
     GetWindowRect(input, &rect);
     MONITORINFO info{sizeof(info)};
-    if (!GetMonitorInfoW(MonitorFromWindow(input, MONITOR_DEFAULTTOPRIMARY), &info)) return;
-    const auto anchor = layout::menuAnchor(rect, index, count(), dpi);
+    const auto anchor = at.value_or(layout::menuAnchor(rect, index, count(), dpi));
+    const auto monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(monitor, &info)) return;
+    UINT dx{}, dy{};
+    const float scale = at && SUCCEEDED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx
+        ? dx / 96.f : dpi;
     menu.anchor = index;
     target(-1, -1);
-    menu.show(std::move(rows), anchor.x, anchor.y, info.rcWork, dpi);
+    menu.show(std::move(rows), anchor.x, anchor.y, info.rcWork, scale);
 }
 
-void Bar::settings()
+void Bar::settings(std::optional<POINT> at)
 {
     std::vector<Row> rows;
     if (start > 0) rows.push_back({L"上一页", Action::Previous});
@@ -396,7 +391,7 @@ void Bar::settings()
     rows.push_back({L"纯色 · 停止采集     3", Action::Pause});
     rows.push_back({L"聚焦 Dock", Action::Focus});
     rows.push_back({L"退出 Vitra Dock", Action::Quit});
-    popup(std::move(rows), count());
+    popup(std::move(rows), count(), at);
 }
 
 void Bar::appList()
@@ -555,9 +550,27 @@ void Bar::choose(int index, bool context)
     else popup(std::move(rows), index);
 }
 
-std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l)
+std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactive)
 {
-    if (msg && msg == taskbarCreated) { notify(NIM_ADD); return 0; }
+    // Explorer can restart even during a session lock. Maintain registration
+    // while suppressing all user actions until the panel is available again.
+    if (auto event = tray.handle(msg, w, l)) {
+        if (interactive && !dialog && !stopping) {
+            if (event->action == Tray::Action::Menu) settings(event->point);
+            else if (event->action == Tray::Action::Focus) perform({L"", Action::Focus});
+        }
+        return 0;
+    }
+    if (msg == PinDrop::ready) {
+        const auto path = drop.take();
+        if (path && interactive && !dialog && !stopping && IsWindowVisible(input) && !IsIconic(input)) {
+            menu.close();
+            if (path->empty()) notice(L"请拖入一个本地程序或快捷方式");
+            else addPin(*path);
+        }
+        return 0;
+    }
+    if (!interactive && msg != WM_DESTROY) return {};
     switch (msg) {
     case WM_ACTIVATE:
         // The standalone overlay has no owner. Activation of the input HWND
@@ -571,7 +584,8 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l)
     case WM_DESTROY:
         stopping = true;
         icons.stop();
-        if (tray) notify(NIM_DELETE);
+        drop.stop();
+        tray.stop();
         break;
     case IconCache::ready:
         if (IsWindowVisible(input) && !IsIconic(input) && refreshIcons()) draw();
@@ -640,10 +654,6 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l)
     case Menu::selected:
         listing = false;
         if (!dialog && !stopping) perform(menu.chosen);
-        return 0;
-    case trayMessage:
-        if (l == WM_RBUTTONUP) settings();
-        if (l == WM_LBUTTONUP) perform({L"", Action::Focus});
         return 0;
     }
     return {};

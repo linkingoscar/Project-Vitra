@@ -45,8 +45,9 @@ add_library(vitra_desktop STATIC native/host/desktop_session.cpp
 target_include_directories(vitra_desktop PRIVATE native/capture)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
 add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp
-    native/dock/bar.cpp native/dock/menu.cpp native/dock/catalog.cpp)
-target_link_libraries(vitra_host PUBLIC vitra_desktop gdiplus shell32 uuid shlwapi comctl32 dwmapi advapi32 ole32 propsys)
+    native/dock/bar.cpp native/dock/menu.cpp native/dock/catalog.cpp
+    native/dock/drop.cpp native/dock/tray.cpp native/dock/window_events.cpp)
+target_link_libraries(vitra_host PUBLIC vitra_desktop gdiplus shell32 uuid shlwapi shcore comctl32 dwmapi advapi32 ole32 propsys)
 
 # Cargo links a separate version resource per GUI app, sharing the icon and license.
 get_filename_component(sdk_bin "${VG_FXC}" DIRECTORY)
@@ -98,6 +99,12 @@ if(BUILD_TESTING)
     add_test(NAME dock.icons COMMAND vitra_dock_icons)
     add_test(NAME dock.launch COMMAND vitra_dock_launch)
     add_test(NAME dock.index COMMAND vitra_dock_index)
+    foreach(feature IN ITEMS menu drop tray events)
+        add_executable(vitra_dock_${feature} tests/dock_${feature}.cpp)
+        target_link_libraries(vitra_dock_${feature} PRIVATE vitra_host)
+        add_test(NAME dock.${feature} COMMAND vitra_dock_${feature})
+        set_tests_properties(dock.${feature} PROPERTIES RUN_SERIAL TRUE TIMEOUT 45)
+    endforeach()
     set_tests_properties(dock.launch dock.index PROPERTIES RUN_SERIAL TRUE TIMEOUT 45)
     set_tests_properties(dock.layout dock.icons PROPERTIES TIMEOUT 30)
     add_test(NAME dock.catalog COMMAND vitra_dock_catalog)
