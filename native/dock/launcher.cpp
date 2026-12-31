@@ -288,6 +288,11 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
     scale = std::min({dpi, (work.right - work.left) / 440.f, (work.bottom - work.top) / 322.f});
     if (scale < .7f) return false;
     page = next;
+    openGroup.reset();
+    moving.reset();
+    member.reset();
+    lifted.reset();
+    organized = filtered = renaming = false;
     width = std::min(px(page == Page::Search ? 614 : 762), int(work.right - work.left) - px(20));
     height = std::min(px(556), int(work.bottom - work.top) - px(20));
     grid = page == Page::Search ? launcher::Grid{1, std::clamp((height - px(top + bottom)) / px(55), 1, 7)} :
@@ -511,11 +516,15 @@ void Launcher::rebuild()
             });
             if (entry != catalog.end()) items.push_back(*entry);
         }
-    } else items = catalog;
+    } else {
+        organized = page == Page::Grid && !loading && organization && organization->refresh(catalog);
+        filtered = false;
+        items = organized ? organization->entries({}) : catalog;
+    }
     filter();
 }
 
-void Launcher::filter()
+void Launcher::filterItems()
 {
     if (!composing) {
         wchar_t query[129]{};
@@ -551,7 +560,7 @@ void Launcher::display(int index)
             continue;
         }
         const auto& item = items[results[first + i]];
-        if (page != Page::Folders) {
+        if (page != Page::Folders && !groupTile(results[first + i])) {
             const auto system = builtinId(item.source);
             IconSource source{system ? system : uint64_t(16 + i), serial + results[first + i], nullptr, 0,
                               system ? std::wstring{} : item.source};
@@ -581,7 +590,11 @@ void Launcher::display(int index)
         ShowWindow(child, text ? SW_SHOW : SW_HIDE);
         InvalidateRect(child, nullptr, FALSE);
     };
-    if (page == Page::Recent) {
+    if (arranging()) {
+        button(primaryId, renaming ? L"确认名称" : moving ? L"放在此处" : openGroup ? L"移出" : L"移动");
+        button(secondaryId, renaming ? L"取消" : moving ? (member || groupTile(*moving) ? L"取消" : L"合组") :
+               openGroup ? L"返回上层" : organization->canUndo() ? L"撤销" : nullptr);
+    } else if (page == Page::Recent) {
         button(primaryId, library.tracking ? L"停止并清空" : L"开启记录");
         button(secondaryId, library.recent.empty() ? nullptr : L"清空记录");
     } else if (page == Page::Folders) {
@@ -626,7 +639,13 @@ void Launcher::paint(HDC dc) const
     std::wstring info = message;
     if (reselect) info = L"原应用已失效，请用方向键重新选择";
     if (info.empty()) {
-        if (page == Page::Folders) {
+        if (arranging()) {
+            if (renaming) info = L"输入组名，Enter 确认，Esc 取消";
+            else if (moving) info = L"方向键或翻页选位置，Enter 放置，Esc 取消";
+            else if (openGroup) info = organization->tiles()[*openGroup].name + L" · Esc 返回上层";
+            else if (!results.empty() && groupTile(results[current])) info = L"Enter 打开组 · F2 改名 · Ctrl+U 解组";
+            else info = L"拖动排序 · Ctrl 拖动合组 · Ctrl+Z 撤销";
+        } else if (page == Page::Folders) {
             if (trail.empty()) info = results.empty() ? L"仅保存在本机" : items[results[current]].source;
 #if defined(VITRA_L_STACKS)
             else if (stackPanel.pending) info = L"正在核对所选项目…";
@@ -651,7 +670,7 @@ void Launcher::paint(HDC dc) const
     const auto index = n ? current / grid.capacity() + 1 : 0;
     text(std::to_wstring(index) + L" / " + std::to_wstring(n),
          {px(16), height - px(48), width - px(159), height - px(14)}, c.secondary, DT_RIGHT);
-    if (page == Page::Grid || page == Page::Search)
+    if (!arranging() && (page == Page::Grid || page == Page::Search))
         text(L"PgUp / PgDn 翻页  ·  Esc 关闭", {px(24), height - px(48), width - px(255), height - px(14)}, c.secondary);
     RestoreDC(dc, saved);
 }
@@ -733,6 +752,10 @@ void Launcher::draw(const DRAWITEMSTRUCT& item) const
         if (stackPanel.view.snapshot) image.app = stackPanel.view.folder(record) ? 1 : 3;
 #endif
         if (page != Page::Folders) image.icon = icons.find(image.app ? image.app : uint64_t(16 + offset));
+        if (groupTile(record)) {
+            image.app = 1;
+            image.icon = {};
+        }
         paintGlyph(dc, {x, y, x + iconSize, y + iconSize}, image);
         if (list) { r.left = x + iconSize + px(15); flags = DT_LEFT; }
         else { r.top = y + iconSize + px(3); r.bottom = r.top + px(23); }
@@ -751,6 +774,19 @@ void Launcher::choose(int index)
     if (composing || index < 0 || index >= int(results.size())) return;
     const auto record = results[index];
     const auto item = items[record];
+    if (arranging()) {
+        if (renaming) return;
+        if (moving) {
+            current = index;
+            editGrid(primaryId);
+            return;
+        }
+        if (groupTile(record)) {
+            openGroup = record;
+            showTiles(0);
+            return;
+        }
+    }
     if (page != Page::Folders) {
         close(true);
         choice = item;
@@ -843,7 +879,7 @@ void Launcher::readStack()
 
 void Launcher::pageBy(int delta)
 {
-    if (results.empty()) return;
+    if (results.empty() || renaming) return;
     const int pageIndex = current / grid.capacity();
     const int next = std::clamp(pageIndex + delta, 0, grid.pages(int(results.size())) - 1);
     if (next == pageIndex) return;
@@ -853,6 +889,115 @@ void Launcher::pageBy(int delta)
     if (focused) SetFocus(GetDlgItem(window, firstTile));
 }
 
+bool Launcher::setLayout(std::optional<launcher::Layout> value)
+{
+    if (visible()) return false;
+    organization = std::move(value);
+    return true;
+}
+
+bool Launcher::groupTile(size_t index) const
+{
+    return arranging() && !openGroup && index < organization->tiles().size() && organization->tiles()[index].folder;
+}
+
+void Launcher::showTiles(size_t focus)
+{
+    message.clear();
+    serial += items.size() + 1;
+    items = organization->entries(openGroup);
+    results.resize(items.size());
+    std::iota(results.begin(), results.end(), size_t{});
+    display(int(focus));
+    SetFocus(search);
+}
+
+void Launcher::filter()
+{
+    if (renaming) return;
+    if (organized && !composing && filtered != (GetWindowTextLengthW(search) != 0)) {
+        filtered = GetWindowTextLengthW(search) != 0;
+        lifted.reset();
+        moving.reset();
+        member.reset();
+        openGroup.reset();
+        message.clear();
+        serial += items.size() + 1;
+        items = filtered ? catalog : organization->entries({});
+    }
+    filterItems();
+}
+
+void Launcher::editGrid(int action)
+{
+    if (!arranging() || results.empty() || composing) return;
+    lifted.reset();
+    auto& model = *organization;
+    const auto at = results[current];
+    size_t focus = at;
+    bool ok = true;
+    if (renaming) {
+        if (action != primaryId && action != secondaryId) return;
+        if (action == primaryId) {
+            wchar_t title[129]{};
+            GetWindowTextW(search, title, ARRAYSIZE(title));
+            if (model.tiles()[at].name != title && !model.rename(at, title)) {
+                message = L"名称需为 1–64 个字符，或配置已变化，请重试";
+                InvalidateRect(window, nullptr, FALSE);
+                return;
+            }
+        }
+        SetWindowTextW(search, L"");
+        renaming = false;
+    } else if (moving) {
+        if (action == VK_ESCAPE || (action == secondaryId && (member || groupTile(*moving)))) {
+            focus = *moving;
+            if (member) {
+                openGroup = moving;
+                focus = *member;
+            }
+        } else if (action == secondaryId || action == 'G') {
+            if (member || groupTile(*moving)) return;
+            ok = model.merge(*moving, at, model.newGroupId(), L"新分组");
+            if (*moving < at) --focus;
+        } else if (action == primaryId || action == 'M') {
+            ok = member ? model.extract(*moving, *member, at) :
+                 *moving == at || model.move(*moving, at);
+        } else return;
+        moving.reset();
+        member.reset();
+    } else if (action == primaryId || action == 'M') {
+        if (openGroup) {
+            member = at;
+            moving = openGroup;
+            focus = *openGroup;
+            openGroup.reset();
+        } else moving = at;
+    } else if (openGroup && (action == secondaryId || action == VK_ESCAPE)) {
+        focus = *openGroup;
+        openGroup.reset();
+    } else if (action == 'Z' || action == secondaryId) {
+        if (!model.canUndo()) return;
+        ok = model.undo();
+        if (ok) openGroup.reset();
+    } else if (action == 'U' && groupTile(at)) {
+        ok = model.dissolve(at);
+    } else if (action == VK_F2 && groupTile(at)) {
+        message.clear();
+        renaming = true;
+        SetWindowTextW(search, model.tiles()[at].name.c_str());
+        SendMessageW(search, EM_SETSEL, 0, -1);
+        display(current);
+        SetFocus(search);
+        return;
+    } else return;
+    showTiles(focus);
+    if (!ok) {
+        message = L"未能更改布局，原布局已保留，请重试";
+        InvalidateRect(window, nullptr, FALSE);
+    }
+}
+
 void Launcher::command(int id)
 {
     if (id >= firstTile && id < firstTile + grid.capacity()) {
@@ -860,6 +1005,7 @@ void Launcher::command(int id)
     } else if (id == closeId) close(true);
     else if (id == prevId || id == nextId) pageBy(id == nextId ? 1 : -1);
     else if (id == primaryId || id == secondaryId) {
+        if (arranging()) return editGrid(id);
         auto next = library;
         if (page == Page::Recent) {
             if (id == primaryId) next.tracking = !next.tracking;
@@ -907,6 +1053,21 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
     if (composing || modal) return false;
     const int id = GetDlgCtrlID(child);
     const bool repeat = (l & (1LL << 30)) != 0;
+    if (arranging() && !results.empty()) {
+        if (renaming && (w == VK_RETURN || w == VK_ESCAPE)) {
+            if (!repeat) editGrid(w == VK_RETURN && id != secondaryId ? primaryId : secondaryId);
+            return true;
+        }
+        if (renaming && w != VK_F4 && w != VK_F6 && w != VK_TAB) return false;
+        if (w == VK_ESCAPE && (moving || openGroup)) {
+            if (!repeat) editGrid(VK_ESCAPE);
+            return true;
+        }
+        if (w == VK_F2 || (GetKeyState(VK_CONTROL) < 0 && (w == 'M' || w == 'G' || w == 'Z' || w == 'U'))) {
+            if (!repeat) editGrid(int(w));
+            return true;
+        }
+    }
     if (w == VK_ESCAPE) { close(true); return true; }
     if (w == VK_F4 || w == VK_F6) {
         if (!repeat) {
@@ -955,6 +1116,40 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
     return true;
 }
 
+bool Launcher::gridMouse(HWND child, UINT msg, WPARAM w, LPARAM l)
+{
+    if (msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED) lifted.reset();
+    if (!arranging() || openGroup || moving || composing || renaming || refreshing ||
+        GetDlgCtrlID(child) < firstTile) return false;
+    POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+    MapWindowPoints(child, window, &point, 1);
+    if (msg == WM_LBUTTONDOWN) {
+        lifted = size_t(current / grid.capacity() * grid.capacity() + GetDlgCtrlID(child) - firstTile);
+        dragging = false;
+        dragStart = point;
+    } else if (lifted && GetCapture() == child) {
+        if (msg == WM_MOUSEMOVE && (w & MK_LBUTTON) &&
+            (std::abs(point.x - dragStart.x) >= GetSystemMetrics(SM_CXDRAG) ||
+             std::abs(point.y - dragStart.y) >= GetSystemMetrics(SM_CYDRAG))) dragging = true;
+        if (msg == WM_LBUTTONUP && dragging) {
+            const auto from = *lifted;
+            lifted.reset();
+            SendMessageW(child, WM_CANCELMODE, 0, 0);
+            const auto hit = ChildWindowFromPointEx(window, point, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+            const int slot = hit ? GetDlgCtrlID(hit) - firstTile : -1;
+            const int target = current / grid.capacity() * grid.capacity() + slot;
+            if (slot >= 0 && slot < grid.capacity() && target < int(results.size()) &&
+                from < results.size() && from != size_t(target) && (!(w & MK_CONTROL) || !groupTile(from))) {
+                moving = from;
+                current = target;
+                editGrid(w & MK_CONTROL ? secondaryId : primaryId);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 LRESULT CALLBACK Launcher::childProc(HWND child, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data)
 {
     auto& panel = *reinterpret_cast<Launcher*>(data);
@@ -970,7 +1165,10 @@ LRESULT CALLBACK Launcher::childProc(HWND child, UINT msg, WPARAM w, LPARAM l, U
     if (msg == WM_KEYDOWN && panel.visible() && panel.key(child, w, l)) return 0;
     if (msg == WM_CHAR && !panel.composing && (w == VK_RETURN || w == VK_ESCAPE || w == VK_TAB)) return 0;
     if (msg == WM_MOUSEWHEEL) return SendMessageW(panel.window, msg, w, l);
+    if ((msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_MOUSEMOVE ||
+         msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED) && panel.gridMouse(child, msg, w, l)) return 0;
     if (msg == WM_SETFOCUS && GetDlgCtrlID(child) >= firstTile && panel.visible() && !panel.refreshing) {
+        if (panel.renaming) return DefSubclassProc(child, msg, w, l);
         const auto index = panel.current / panel.grid.capacity() * panel.grid.capacity() + GetDlgCtrlID(child) - firstTile;
         if (index != panel.current && index < int(panel.results.size())) {
             const int previous = panel.current;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app_index.h"
+#include "launcher/layout.h"
 #include "icon_pack.h"
 
 #if __has_include("shell_tools/directory.h") && __has_include("shell_tools/stack_layout.h")
@@ -67,6 +68,9 @@ public:
     using Page = launcher::Page;
     ~Launcher();
     bool create(HWND parent, std::filesystem::path profile);
+    // Install a validated layout (including the revision-aware writer)
+    // before opening a grid. Omission preserves the original launcher.
+    bool setLayout(std::optional<launcher::Layout> value);
     HWND handle() const { return window; }
     bool visible() const { return window && IsWindowVisible(window); }
     bool show(Page page, float scale, std::vector<AppEntry> entries, bool loading);
@@ -86,6 +90,18 @@ private:
     IconPack pictures;
     IconCache icons{loadDecoratedIcon};
     launcher::Library library;
+    std::optional<launcher::Layout> organization;
+    std::optional<size_t> openGroup, moving, member;
+    std::optional<size_t> lifted;
+    POINT dragStart{};
+    bool dragging{};
+    bool gridMouse(HWND child, UINT msg, WPARAM w, LPARAM l);
+    bool organized{}, filtered{}, renaming{};
+    bool arranging() const { return organized && !filtered; }
+    bool groupTile(size_t index) const;
+    void showTiles(size_t focus);
+    void editGrid(int action);
+    void filterItems();
     std::filesystem::path directory;
     std::optional<AppEntry> choice;
     Page page{};
