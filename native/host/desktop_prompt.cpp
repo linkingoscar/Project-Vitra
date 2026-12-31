@@ -1,4 +1,6 @@
 #include "desktop_prompt.h"
+#include <commctrl.h>
+#include <cstring>
 #include "vitra_glass.h"
 #include <shobjidl.h>
 #include <wrl/client.h>
@@ -15,6 +17,7 @@ extern "C" uint32_t __cdecl vg_confirm_recovery(uint32_t dock)
 
 bool vitra::scriptedDockMotion(HWND) { return false; }
 bool vitra::scriptedFullscreen(HWND) { return false; }
+bool vitra::scriptedMaximized(HWND) { return false; }
 void vitra::observeDockFrame(HWND, bool) {}
 void vitra::observeDock(HWND, uint64_t, uint32_t, bool, uint64_t) {}
 void vitra::observeMaterial(HWND, float) {}
@@ -59,22 +62,60 @@ bool vitra::confirmPin(HWND input, const std::wstring& review)
                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST) == IDYES;
 }
 
-bool vitra::confirmCapture(HWND input)
+vitra::CaptureGrant vitra::confirmCapture(HWND input)
 {
     wchar_t name[64]{};
     GetClassNameW(input, name, ARRAYSIZE(name));
-    if (lstrcmpW(name, L"VitraDockPanel") == 0)
-        return MessageBoxW(input,
-            L"允许 Vitra Dock 采集主显示器，为玻璃应用栏实时取景吗？\n\n"
-            L"范围包括整个主屏幕，可能包含其他应用中的敏感内容。画面只在本机内存中短暂保留，不保存、不上传。"
-            L"Windows 可能显示采集边框。\n\n"
-            L"选“否”仍可在纯色 Dock 启动和切换应用。选“是”后可从右侧 V 菜单选择“纯色 · 停止采集”。",
-            L"Vitra Dock", MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION | MB_TOPMOST) == IDYES;
+    if (lstrcmpW(name, L"VitraDockPanel") == 0) {
+        MONITORINFOEXW display{};
+        display.cbSize = sizeof(display);
+        if (!GetMonitorInfoW(MonitorFromWindow(input, MONITOR_DEFAULTTONULL), &display))
+            return CaptureGrant::Denied;
+        const std::wstring instruction = std::wstring(L"允许实时玻璃采集这块屏幕吗？  ") + display.szDevice;
+        const TASKDIALOG_BUTTON choices[]{
+            {IDNO, L"保持纯色\n不采集，仍可启动和切换应用"},
+            {IDYES, L"仅允许一次\n隐藏或中断后需重新授权"},
+            {101, L"本次运行允许唤回时恢复\n自动隐藏或避让最大化窗口时停采，唤回后恢复"},
+            {102, L"本次运行允许唤回、退出全屏和设备恢复后继续\n包括上面的唤回策略，显卡异常时还会尝试重建一次"}};
+        TASKDIALOGCONFIG dialog{sizeof(dialog)};
+        dialog.hwndParent = input;
+        dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_COMMAND_LINKS | TDF_POSITION_RELATIVE_TO_WINDOW;
+        dialog.pszWindowTitle = L"琉境 Dock · 桌面采集";
+        dialog.pszMainInstruction = instruction.c_str();
+        dialog.pszContent = L"采集范围为整个显示器，可能包含敏感内容。画面仅在本机内存中短暂保留，不保存、不上传。Windows 可能显示采集边框。\n\n"
+            L"按 3 停止采集并撤销授权。锁屏、休眠、切换显示器、演示模式或退出后需重新授权。";
+        dialog.cButtons = ARRAYSIZE(choices);
+        dialog.pButtons = choices;
+        dialog.nDefaultButton = IDNO;
+        int result{};
+        // Native library consumers (including the Rust ABI harness) can run
+        // without the application's v6 activation context. Never require
+        // TaskDialog's ordinal just to load the host or to keep it solid.
+        const auto module = LoadLibraryExW(L"comctl32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module) return CaptureGrant::Denied;
+        const auto address = GetProcAddress(module, "TaskDialogIndirect");
+        decltype(&TaskDialogIndirect) show{};
+        static_assert(sizeof(show) == sizeof(address));
+        std::memcpy(&show, &address, sizeof(show));
+        const HRESULT hr = show ? show(&dialog, &result, nullptr, nullptr) : E_NOTIMPL;
+        FreeLibrary(module);
+        if (FAILED(hr)) {
+            if (!IsWindow(input) || hr != E_NOTIMPL) return CaptureGrant::Denied;
+            const auto once = instruction + L"\n\n" + dialog.pszContent + L"\n\n仅允许一次采集吗？";
+            return MessageBoxW(input, once.c_str(), dialog.pszWindowTitle,
+                               MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION | MB_TOPMOST) == IDYES ?
+                CaptureGrant::Once : CaptureGrant::Denied;
+        }
+        if (result == 102) return CaptureGrant::Session;
+        if (result == 101) return CaptureGrant::Reveal;
+        return result == IDYES ? CaptureGrant::Once : CaptureGrant::Denied;
+    }
     return MessageBoxW(input,
         L"允许 Vitra 采集主显示器，为悬浮玻璃实时取景吗？\n\n"
         L"采集范围是整个主屏幕，可能包含其他应用中的敏感内容。画面仅在本机显存中短暂保留，不保存、不上传。"
         L"Windows 可能显示采集边框。\n\n"
         L"选“是”开始本次采集，选“否”保留纯色面板。\n"
         L"拖动移动，滚轮缩放，双击切换清透和磨砂。右键或点击暂停即可停采，Esc 退出。",
-        L"Vitra Glass", MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION | MB_TOPMOST) == IDYES;
+        L"Vitra Glass", MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION | MB_TOPMOST) == IDYES
+        ? CaptureGrant::Once : CaptureGrant::Denied;
 }

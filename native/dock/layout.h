@@ -2,6 +2,7 @@
 
 #include "art.h"
 #include "bar_edge.h"
+#include "lume_dock.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,23 @@ constexpr float padding = 16, menuWidth = 60;
 constexpr float ends = 2 * padding + menuWidth, sideInset = 12;
 constexpr float pitch = DockMetrics{}.pitch(), iconSize = DockMetrics{}.icon, maxIconSize = DockMetrics{}.peak();
 constexpr float menuInset = 40, dividerInset = menuInset + menuWidth / 2;
+
+constexpr atrium::BarEdge barEdge(unsigned edge)
+{
+    return edge <= 3 ? static_cast<atrium::BarEdge>(edge) : atrium::BarEdge::Bottom;
+}
+
+constexpr bool vertical(unsigned edge) { return atrium::Vertical(barEdge(edge)); }
+
+constexpr lume_dock::Edge popupEdge(unsigned edge)
+{
+    switch (barEdge(edge)) {
+    case atrium::BarEdge::Top: return lume_dock::Edge::Top;
+    case atrium::BarEdge::Left: return lume_dock::Edge::Left;
+    case atrium::BarEdge::Right: return lume_dock::Edge::Right;
+    default: return lume_dock::Edge::Bottom;
+    }
+}
 
 struct Placement {
     RECT panel{};
@@ -35,12 +53,19 @@ inline LONG overlayHeight(float dpi, const DockMetrics& m = {})
     return std::max(1L, std::lround(m.overlay() * dpi));
 }
 
+inline RECT overlayRect(RECT panel, float dpi, const DockMetrics& m)
+{
+    const atrium::EdgeFrame frame(barEdge(m.edge), panel);
+    const LONG outer = LONG(frame.Across());
+    return frame.ToArea(RECT{0, outer - overlayHeight(dpi, m), LONG(frame.Along()), outer});
+}
+
 // MacDock e625164 src/dock/layout.rs (MIT), Copyright (c) 2026 Jayson
 // Christopher Lim. Adapt the size, zoom and edge inset to Vitra's paged row.
 inline Placement place(RECT work, float scale, int total, int start, const DockMetrics& m = {})
 {
     if (total <= 0 || work.right <= work.left || work.bottom <= work.top) return {};
-    const atrium::EdgeFrame frame(atrium::BarEdge::Bottom, work);
+    const atrium::EdgeFrame frame(barEdge(m.edge), work);
     if (frame.Along() <= 0 || frame.Across() <= 0) return {};
     Placement result;
     // Even on a narrow desktop, leave room for one application and the menu.
@@ -63,9 +88,11 @@ inline Placement place(RECT work, float scale, int total, int start, const DockM
     p.margin = std::lround(m.bottomGap * result.dpi);
     result.panel = atrium::PlaceBarWindow(p);
     if (m.alignment) {
-        const LONG inset = std::min(std::lround(sideInset * result.dpi), (work.right - work.left - p.winW) / 2);
-        const LONG x = m.alignment == 1 ? work.left + inset : work.right - inset - p.winW;
-        OffsetRect(&result.panel, x - result.panel.left, 0);
+        const LONG spare = LONG(frame.Along()) - p.winW;
+        const LONG inset = std::min(std::lround(sideInset * result.dpi), spare / 2);
+        auto logical = frame.FromArea(result.panel);
+        OffsetRect(&logical, (m.alignment == 1 ? inset : spare - inset) - logical.left, 0);
+        result.panel = frame.ToArea(logical);
     }
     return result;
 }
@@ -80,8 +107,14 @@ inline int hit(POINT client, const Art& art, float dpi)
 {
     const int count = int(art.tiles.size());
     if (!std::isfinite(dpi) || dpi <= 0) return -1;
-    const float x = client.x / dpi, y = client.y / dpi;
     const auto& m = art.metrics;
+    const LONG length = std::lround((ends + m.pitch() * count) * dpi);
+    const LONG depth = std::lround(m.body() * dpi);
+    const bool side = vertical(m.edge);
+    const atrium::EdgeFrame frame(barEdge(m.edge), RECT{0, 0, side ? depth : length, side ? length : depth});
+    // Transform a pixel cell so reflected edges preserve half-open hit bounds.
+    const auto cell = frame.FromArea(RECT{client.x, client.y, client.x + 1, client.y + 1});
+    const float x = cell.left / dpi, y = cell.top / dpi;
     if (x < 10 || x > ends + m.pitch() * count - 10 || y < 0 || y >= m.body() - 2) return -1;
     if (art.row.tiles().size() == art.tiles.size()) {
         if (const int i = art.row.hit(x, y); i >= 0) return i;
@@ -93,8 +126,10 @@ inline int hit(POINT client, const Art& art, float dpi)
 
 inline POINT menuAnchor(RECT panel, int index, const Art& art, float dpi)
 {
+    const atrium::EdgeFrame frame(barEdge(art.metrics.edge), panel);
     const auto tile = tileRect(index, panel.right - panel.left, panel.bottom - panel.top, dpi, art);
-    return {panel.left + (tile.left + tile.right) / 2, panel.top - std::lround(padding * dpi)};
+    const LONG along = vertical(art.metrics.edge) ? (tile.top + tile.bottom) / 2 : (tile.left + tile.right) / 2;
+    return frame.ToArea(POINT{along, -std::lround(padding * dpi)});
 }
 
 // A tap can finish before the next frame. Give it an immediate two-percent

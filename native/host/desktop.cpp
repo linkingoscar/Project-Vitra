@@ -7,11 +7,16 @@
 #include "theme.h"
 #include "lume_dock.h"
 #include "bar.h"
+#include "layout.h"
+#include "profile_directory.h"
+#include "displays.h"
 #include "window_events.h"
 
 #include <windowsx.h>
 #include <wtsapi32.h>
 #include <uxtheme.h>
+
+extern "C" uint64_t __cdecl vg_display_key(void) { return vitra::dock::displayKey(); }
 
 namespace vitra {
 namespace {
@@ -96,6 +101,8 @@ struct Panel {
     uint32_t finishing{};
     std::unique_ptr<dock::Bar> bar;
     dock::WindowEvents events;
+    dock::Displays displays;
+    ULONGLONG rescanAt{};
     WPARAM refreshPending{};
     ULONGLONG nextCheck{};
     std::unique_ptr<DesktopSession> session;
@@ -106,6 +113,15 @@ struct Panel {
     bool registered{}, closing{}, prompting{}, locked{}, disconnected{}, asleep{}, full{}, live{};
     bool manual{}, hidden{}, demo{}, tucked{}, revealing{};
     bool captureFault{};
+    // A grant is scoped to this panel, process and monitor. It is never a
+    // capture handle. Each resume goes through the ordinary controller and
+    // arms a new cancellation event after the old worker has finished.
+    enum class Stop { Revoke, Retract, Fullscreen, Device };
+    CaptureGrant grant{CaptureGrant::Denied};
+    HMONITOR grantedDisplay{};
+    bool pendingResume{}, deviceRetried{};
+    UINT_PTR resumeEpoch{};
+    uint64_t movingToEdge{};
     ULONGLONG keepVisibleUntil{GetTickCount64() + 2000};
     const wchar_t* status = L"纯色 · 采集已关闭";
 
@@ -188,7 +204,7 @@ struct Panel {
     bool layout()
     {
         stopDrag();
-        monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        monitor = bar ? displays.screen() : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO info{sizeof(info)};
         if (!monitor || !GetMonitorInfoW(monitor, &info)) return false;
         screen = info.rcMonitor;
@@ -230,8 +246,19 @@ struct Panel {
             host.complete(std::exchange(quiescing, 0), VG_QUIESCED);
     }
 
-    void pause(const wchar_t* reason, uint32_t code = VG_REVOKED, HRESULT hr = S_OK)
+    void pause(const wchar_t* reason, uint32_t code = VG_REVOKED, HRESULT hr = S_OK,
+               Stop stop = Stop::Revoke)
     {
+        const bool authorized = grant == CaptureGrant::Session ||
+            (grant == CaptureGrant::Reveal && stop == Stop::Retract);
+        pendingResume = authorized && stop != Stop::Revoke && bar && !demo && !suspended() &&
+            !hidden && !closing && grantedDisplay == monitor &&
+            ((live && session && !manual) || pendingResume || resumeEpoch == epoch);
+        if (!pendingResume) {
+            grant = CaptureGrant::Denied;
+            grantedDisplay = nullptr;
+        }
+        resumeEpoch = movingToEdge = 0;
         ++epoch;
         manual = true;
         restarting.reset();
@@ -287,6 +314,20 @@ struct Panel {
         if (!blocked() && !prompting && !demo && !editor.visible() && !finishing &&
             !IsIconic(input) && IsWindowVisible(input))
             host.intent(material == Material::Clear ? VG_WANT_CLEAR : VG_WANT_FROST);
+    }
+
+    void resumeIfReady()
+    {
+        if (!pendingResume || session || blocked() || demo || prompting || host.closing() ||
+            !registered || !visual || !IsWindowVisible(input) || IsIconic(input) ||
+            editor.visible() || finishing || dock::primaryFullscreen(input, monitor)) return;
+        pendingResume = false;
+        if (grantedDisplay != monitor) {
+            grant = CaptureGrant::Denied;
+            return;
+        }
+        resumeEpoch = epoch;
+        request(view.material);
     }
 
     void presentation(bool enabled)
@@ -370,23 +411,32 @@ struct Panel {
 
     void begin(const VgCmd& cmd)
     {
+        const bool resume = std::exchange(resumeEpoch, 0) == epoch && cmd.epoch == epoch &&
+            (grant == CaptureGrant::Session || grant == CaptureGrant::Reveal) &&
+            grantedDisplay == monitor && cmd.preset == view.params.preset;
+        const auto authorizedDisplay = monitor;
         const auto generation = ++epoch;
         awaiting = cmd.seq;
         prompting = true;
-        const bool consent = confirmCapture(input);
+        const auto consent = resume ? grant : confirmCapture(input);
         prompting = false;
         // A nested message loop may have processed revocation or shutdown.
         if (generation != epoch || closing || host.closing()) return;
-        if (!consent || blocked() || dock::primaryFullscreen(input, monitor) || IsIconic(input) || !IsWindowVisible(input)) {
+        if (consent == CaptureGrant::Denied || blocked() || demo || scriptedFullscreen(input) ||
+            dock::primaryFullscreen(input, monitor) || IsIconic(input) || !IsWindowVisible(input)) {
             pause(L"纯色 · 采集已关闭", VG_DENIED);
             return;
         }
         // Re-read monitor bounds, DPI and work area before a user-requested
         // recovery. Never reuse the previous frame, GPU or source.
-        if (!layout()) {
-            pause(L"无法定位主显示器 · 按 F5 重试", VG_DEVICE, E_FAIL);
+        if (!layout() || monitor != authorizedDisplay || MonitorFromWindow(input, MONITOR_DEFAULTTONULL) != monitor) {
+            pause(L"显示器已变化 · 按 F5 重试", VG_DEVICE, E_FAIL);
             return;
         }
+        if (generation != epoch || closing || host.closing()) return;
+        grant = consent;
+        grantedDisplay = monitor;
+        if (!resume) deviceRetried = false;
         openSource(cmd);
     }
 
@@ -464,7 +514,7 @@ struct Panel {
             if (*result && bar) observeSavedVisibility(input, savedStyle.visibility);
             if (action == VG_EDIT_VISIBILITY && bar) {
                 bar->notice(!*result ? L"保存失败，已恢复原设置" :
-                    savedStyle.visibility ? L"移到工作区底边唤回 · 收起即停采" : L"保持显示");
+                    savedStyle.visibility ? L"移到停靠边唤回 · 收起即停采" : L"保持显示");
             }
             if (action == VG_EDIT_APPLY) editor.finish(*result);
             if (action == VG_EDIT_UNDO) {
@@ -534,6 +584,13 @@ struct Panel {
         if (session && cmd.op != VG_PREVIEW) awaiting = cmd.seq;
         bool relayout = false;
         if (bar && style) {
+            if (live && session && shownStyle.edge != style->edge) {
+                movingToEdge = cmd.seq;
+                ShowWindow(visual, SW_HIDE);
+                SetLayeredWindowAttributes(input, 0, 255, LWA_ALPHA);
+            } else if (movingToEdge) {
+                movingToEdge = cmd.seq;
+            }
             shownStyle = *style;
             const bool recolor = updateTheme();
             relayout = bar->setStyle(*style, cmd.op == VG_PREVIEW) || recolor;
@@ -570,9 +627,14 @@ struct Panel {
                 return;
             }
             if (FAILED(error) && !closing) {
+                const bool rebuild = !deviceRetried && grant == CaptureGrant::Session &&
+                    (error == DXGI_ERROR_DEVICE_REMOVED || error == DXGI_ERROR_DEVICE_RESET ||
+                     error == DXGI_ERROR_DEVICE_HUNG);
+                if (rebuild) deviceRetried = true;
                 pause(error == DXGI_ERROR_ACCESS_LOST ? L"桌面采集已中断" :
                       error == E_ACCESSDENIED ? L"系统拒绝采集" :
-                      error == E_NOTIMPL ? L"系统不支持采集" : L"采集或图形设备不可用 · 按 F5 重试", VG_DEVICE, error);
+                      error == E_NOTIMPL ? L"系统不支持采集" : L"采集或图形设备不可用 · 按 F5 重试",
+                      VG_DEVICE, error, rebuild ? Stop::Device : Stop::Revoke);
             } else if (live || awaiting) {
                 pause(L"采集已暂停");
             }
@@ -585,17 +647,19 @@ struct Panel {
             InvalidateRect(input, nullptr, FALSE);
             publish(FAILED(error) ? VG_DEVICE : 0, error);
             settle();
+            resumeIfReady();
             return;
         }
         if (session->cancelled() || blocked()) return;
-        if (IsIconic(input) || !IsWindowVisible(input) || (live && !IsWindowVisible(visual))) {
+        if (IsIconic(input) || !IsWindowVisible(input) || (live && !movingToEdge && !IsWindowVisible(visual))) {
             pause(L"面板已隐藏 · 采集停止");
         } else if (!excluded(input) || !excluded(visual) || (bar && !bar->excluded()) ||
                    (editor.visible() && !editor.excluded())) {
             pause(L"窗口排除已失效", VG_EXCLUSION, E_ACCESSDENIED);
         } else if (session->timedOut(GetTickCount64())) {
             pause(L"采集或呈现超时", VG_DEVICE, DXGI_ERROR_WAIT_TIMEOUT);
-        } else if (!live && session->ready()) {
+        } else if ((!live && session->ready()) || (movingToEdge && movingToEdge == session->presentedSeq())) {
+            movingToEdge = 0;
             // Alpha 1 keeps hit testing active. The visual above it is fully click-through.
             if (!SetLayeredWindowAttributes(input, 0, 1, LWA_ALPHA)) {
                 pause(L"窗口合成不可用", VG_DEVICE, E_FAIL);
@@ -641,7 +705,7 @@ struct Panel {
         if (value) {
             if (bar) host.activity(VG_DOCK_BLOCKED);
             tucked = false;
-            pause(L"已暂停 · 需要重新授权");
+            pause(L"采集已暂停", VG_REVOKED, S_OK, &condition == &full ? Stop::Fullscreen : Stop::Revoke);
         }
         else {
             ++epoch;
@@ -649,12 +713,15 @@ struct Panel {
             // session was locked, disconnected or asleep. Never flash over it.
             if (&condition != &full && !suspended() && !closing)
                 full = dock::primaryFullscreen(input, monitor);
+            if (&condition != &full && !suspended() && displays.enabled())
+                rescanAt = GetTickCount64() + 750;
             if (!blocked()) {
                 keepVisibleUntil = GetTickCount64() + 2000;
-                layout();
+                if (!layout()) { pause(L"显示设置不可用"); return; }
                 ShowWindow(input, SW_SHOWNOACTIVATE);
             }
             publish();
+            resumeIfReady();
         }
     }
 
@@ -719,7 +786,7 @@ struct Panel {
     {
         if (!bar || !tucked || restricted() || prompting || host.closing() ||
             dock::primaryFullscreen(input, monitor)) return false;
-        // While hidden we have no capture grant. Only show the solid layers.
+        // Never reuse a hidden frame, including during rapid edge oscillation.
         bar->sync(true);
         if (!layout()) return false;
         ++epoch;
@@ -729,9 +796,11 @@ struct Panel {
         revealing = true;
         ShowWindow(input, SW_SHOWNOACTIVATE);
         revealing = false;
-        bar->status(false, false, demo ? L"演示模式 · 按 F4 退出" : L"纯色 · 从 V 菜单重新开启玻璃");
+        bar->status(false, false, demo ? L"演示模式 · 按 F4 退出" :
+                    pendingResume ? L"正在恢复玻璃" : L"纯色 · 从 V 菜单重新开启玻璃");
         bar->show();
         publish();
+        resumeIfReady();
         return IsWindowVisible(input) != FALSE;
     }
 
@@ -750,15 +819,33 @@ struct Panel {
             return;
         }
         const auto foreground = GetForegroundWindow();
-        const bool maximized = mode == VG_DOCK_AVOID && foreground && foreground != input &&
+        const bool maximized = mode == VG_DOCK_AVOID && (scriptedMaximized(input) ||
+            (foreground && foreground != input &&
             IsWindowVisible(foreground) && !IsIconic(foreground) && IsZoomed(foreground) &&
-            MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) == monitor;
+            MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) == monitor));
         const auto& g = view.geometry;
         RECT zone = g.panel;
         const LONG halo = std::lround(12 * g.scale);
         InflateRect(&zone, halo, halo);
-        zone.bottom = g.area.bottom;
-        if (tucked) zone.top = zone.bottom - std::max(1L, std::lround(20 * g.scale));
+        const auto side = dock::layout::popupEdge(g.dockEdge);
+        const auto strip = std::max(1L, std::lround(20 * g.scale));
+        switch (side) {
+        case lume_dock::Edge::Left:
+            zone.left = g.area.left;
+            if (tucked) zone.right = zone.left + strip;
+            break;
+        case lume_dock::Edge::Right:
+            zone.right = g.area.right;
+            if (tucked) zone.left = zone.right - strip;
+            break;
+        case lume_dock::Edge::Top:
+            zone.top = g.area.top;
+            if (tucked) zone.bottom = zone.top + strip;
+            break;
+        default:
+            zone.bottom = g.area.bottom;
+            if (tucked) zone.top = zone.bottom - strip;
+        }
         POINT p{};
         const bool known = dockPointer(input, p);
         const auto local = relative(p);
@@ -766,8 +853,9 @@ struct Panel {
         // Lume's work-area edge also reveals a left/right-aligned Dock
         // outside its footprint. Never consume the taskbar's own pixels.
         const bool edge = tucked && known &&
-            lume_dock::DockSummonEdge::AtEdge(local, display, lume_dock::Edge::Bottom);
-        const bool nearby = demo || !known || edge || PtInRect(&zone, local) ||
+            lume_dock::DockSummonEdge::AtEdge(local, display, side);
+        const bool nearby = demo || (!live && session && !session->cancelled()) ||
+            !known || edge || PtInRect(&zone, local) ||
             GetTickCount64() < keepVisibleUntil || bar->interacting() || editor.visible() || finishing;
         const bool retract = host.activity((nearby ? VG_DOCK_NEAR : 0) |
                                             (maximized ? VG_DOCK_MAXIMIZED : 0));
@@ -775,12 +863,26 @@ struct Panel {
             if (nearby || (mode == VG_DOCK_AVOID && !maximized)) revealDock();
         } else if (retract && !nearby) {
             tucked = true;
-            pause(L"自动隐藏 · 采集已停止");
+            pause(L"自动隐藏 · 采集已停止", VG_REVOKED, S_OK, Stop::Retract);
         }
     }
 
     void refresh()
     {
+        if (bar && !closing) {
+            if (rescanAt && GetTickCount64() >= rescanAt) {
+                rescanAt = 0;
+                displays.refresh(!demo && !suspended());
+                if (monitor != displays.screen()) {
+                    pause(L"显示器已变化 · 请重新授权");
+                    if (displays.connected()) layout();
+                }
+            }
+            if (!displays.connected()) {
+                SendMessageW(input, WM_CLOSE, 0, 0);
+                return;
+            }
+        }
         // Hook callbacks never touch the inventory or the capture session.
         // Recheck actual foreground state on the UI thread even on a missed event.
         if (refreshPending) {
@@ -805,9 +907,42 @@ struct Panel {
 
     LRESULT handle(UINT msg, WPARAM w, LPARAM l)
     {
+        if (msg == dock::Displays::stopForPresentation && bar && !closing) {
+            if (!demo) presentation(true);
+            if (!dock::displayKey()) displays.present();
+            return 0;
+        }
+        if (msg == dock::Bar::configureDisplays && bar && !closing && !dock::displayKey() &&
+            !demo && !blocked() && !prompting && !editor.visible()) {
+            const bool enable = !displays.enabled();
+            if (MessageBoxW(input, enable ?
+                L"为每块显示器开启独立 Dock？每屏独立保存布局和固定项。其他屏幕以纯色启动，需分别授权玻璃。"
+                L"此设置会保留。按 F4 可让所有屏幕进入演示模式。" :
+                L"关闭其他显示器的 Dock 并回到主屏？各屏设置将保留。",
+                L"多屏独立 Dock", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES &&
+                !demo && !blocked() && !closing) {
+                if (!displays.configure()) bar->notice(L"多屏设置未保存");
+                else {
+                    if (displays.screen() != monitor) {
+                        pause(L"已切换显示器 · 请重新授权");
+                        layout();
+                    }
+                    bar->notice(enable ? L"多屏独立 Dock 已开启" : L"仅在主屏显示");
+                }
+            }
+            return 0;
+        }
+        if (msg == WM_KEYDOWN && w == '3' && !closing) {
+            pause(L"纯色 · 已停止采集");
+            return 0;
+        }
         if (msg == WM_KEYDOWN && (w == VK_F4 || w == VK_F5)) {
             if (closing || (l & (1LL << 30))) return 0;
-            if (w == VK_F4) presentation(!demo);
+            if (w == VK_F4) {
+                presentation(!demo);
+                if (bar && demo) displays.present();
+                if (bar && !demo) rescanAt = GetTickCount64() + 500;
+            }
             else if (!live && !session && !demo) request(view.material);
             else if (bar && demo) bar->notice(L"请先按 F4 退出演示模式");
             return 0;
@@ -947,6 +1082,14 @@ struct Panel {
         case WM_DISPLAYCHANGE:
             if (monitor && !closing) {
                 pause(L"显示设置已变更");
+                if (bar && msg == WM_DISPLAYCHANGE) {
+                    displays.refresh(false);
+                    rescanAt = GetTickCount64() + 750;
+                    if (!displays.connected()) {
+                        PostMessageW(input, WM_CLOSE, 0, 0);
+                        return 0;
+                    }
+                }
                 layout();
             }
             return 0;
@@ -1021,9 +1164,15 @@ int run(HINSTANCE instance, VgHost& host)
     }
     panel.registered = WTSRegisterSessionNotification(panel.input, NOTIFY_FOR_THIS_SESSION) != FALSE;
     if (host.dock) {
+        if (!panel.displays.start(panel.input)) return 1;
+        MONITORINFO info{sizeof(info)};
+        if (!GetMonitorInfoW(panel.displays.screen(), &info)) return 1;
+        SetWindowPos(panel.input, nullptr, info.rcMonitor.left, info.rcMonitor.top, 1, 1,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
         panel.bar = std::make_unique<dock::Bar>(host, panel.input, panel.editor);
         if (!panel.bar->create()) return 1;
         panel.listen();
+        if (panel.displays.enabled()) panel.rescanAt = GetTickCount64() + 750;
     }
     if (!panel.layout() || !SetTimer(panel.input, checkState, statePeriod, nullptr)) return 1;
     if (!panel.registered || !panel.visual) panel.status = L"窗口保护不可用";

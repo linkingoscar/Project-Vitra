@@ -24,6 +24,42 @@
     }
   },
   "adaptations": {
+    "native/core/ui/launchpad_model.h": {
+      "blob": "dd07ac40006f33722bd9c6e3b82b53c7bea120a9",
+      "target": "native/dock/launcher.cpp",
+      "functions": ["ComputeLaunchpadGrid", "PageCount","SelectionOnPage"],
+      "scope": "Paged keyboard navigation for local applications."
+    },
+    "native/core/ui/spotlight_results.cpp": {
+      "blob": "e8c827406971c8dace0da6c7f411a6ff91c66bb1",
+      "target": "native/dock/launcher.cpp",
+      "functions": ["StartsWith", "TopHit"],
+      "scope": "Prefix-first query ranking over the existing application index."
+    },
+    "native/core/shell/folder_stacks.cpp": {
+      "blob": "6886e3368822027e65180ca7e0d4eed73abdf5ba",
+      "target": "native/dock/launcher.cpp",
+      "functions": ["NormalizeFolderPath", "FolderStackModel::SetFolders"],
+      "scope": "Local folder naming and deduplication."
+    },
+    "native/core/shell/icon_pack.cpp": {
+      "blob": "6b999b34b62e82c665fbc2ca8f4cc16645c9073c",
+      "target": "native/dock/icon_pack.cpp",
+      "functions": ["ScanLoose", "FoldIconPackName"],
+      "scope": "Local PNG overrides and name normalization."
+    },
+    "native/core/render/genie_mesh.h": {
+      "blob": "6b6b88890f0b6e29e580a4366c5a4de60affe1fa",
+      "target": "native/dock/window_effects.cpp",
+      "functions": ["ComputeGenieRows"],
+      "scope": "Two-stage deformation and monotonic rows for DWM strips."
+    },
+    "native/core/ui/window_preview.cpp": {
+      "blob": "b7d1c1f989fa9e6c8d9db37e935ac52b8bae6701",
+      "target": "native/dock/window_effects.cpp",
+      "functions": ["WindowPreview::SetWindows", "WindowPreview::UpdateThumbs", "WindowPreview::DropThumbs"],
+      "scope": "DWM registration, placement and teardown without readback."
+    },
     "native/core/shell/drop_target.cpp": {
       "blob": "24e196659831d604f9ea217a7138d59a379fb3c7",
       "target": "native/dock/drop.cpp",
@@ -39,8 +75,9 @@
     "native/core/shell/displays.cpp": {
       "blob": "92c91669d7bebc7b8ee22f5602cb434c4068fa01",
       "target": "native/dock/window_events.cpp",
-      "functions": ["ShouldSkipCoverWindow", "FillsMonitor"],
-      "scope": "Check primary foreground coverage and exclude shell, minimized and cloaked windows."
+      "additional_targets": ["native/dock/displays.cpp"],
+      "functions": ["ShouldSkipCoverWindow", "FillsMonitor", "ConnectedDisplays", "ResolveDisplay"],
+      "scope": "Monitor selection, interface identity and foreground coverage."
     },
     "native/core/app_runtime.cpp": {
       "blob": "701f65309bd7e36809120994659892195b1a0d5a",

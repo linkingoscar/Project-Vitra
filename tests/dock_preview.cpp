@@ -6,7 +6,10 @@
 #include "theme.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <fstream>
 #include <objidl.h>
@@ -70,7 +73,57 @@ void glass(Lens& lens, ID3D11Texture2D* grid, const layout::Placement& p, Image&
     D3D11_MAPPED_SUBRESOURCE map{};
     winrt::check_hresult(gpu.context->Map(stage.get(), 0, D3D11_MAP_READ, 0, &map));
     over(out, r.left, r.top, desc.Width, desc.Height, map.pData, map.RowPitch);
+    Image direct(size_t(desc.Width) * desc.Height);
+    for (UINT y = 0; y < desc.Height; ++y)
+        std::memcpy(direct.data() + size_t(y) * desc.Width, static_cast<BYTE*>(map.pData) + y * map.RowPitch,
+                    desc.Width * 4);
     gpu.context->Unmap(stage.get(), 0);
+    // A/B against the old cached path with exactly the same GPU and input.
+    using Renderer = atrium::GlassRenderer;
+    Renderer old(Renderer::Offscreen{}, gpu, desc.Width, desc.Height, true, true);
+    old.UpdateBackdrop(grid, r.left, r.top);
+    int overlays{};
+    require(old.Present(mapMaterial(g, Material::Clear, clear), [&](auto*) { ++overlays; }) &&
+            overlays == 1, "legacy overlay comparison");
+    gpu.context->CopyResource(stage.get(), old.OffscreenTarget());
+    winrt::check_hresult(gpu.context->Map(stage.get(), 0, D3D11_MAP_READ, 0, &map));
+    bool equal = true;
+    for (UINT y = 0; y < desc.Height; ++y)
+        equal &= !std::memcmp(direct.data() + size_t(y) * desc.Width,
+                              static_cast<BYTE*>(map.pData) + y * map.RowPitch, desc.Width * 4);
+    gpu.context->Unmap(stage.get(), 0);
+    require(equal, "direct Dock surface differs from cached overlay");
+    std::printf("Dock WARP A/B: identical BGRA, bypassed overlay copy of %llu bytes per presentation\n",
+                static_cast<unsigned long long>(direct.size() * 4));
+    // Compare paired, warmed-up offscreen presents. Alternate order to
+    // reduce startup bias, synchronizing both paths with the same readback.
+    // Timing is diagnostic only. A shared WARP runner is not a GPU benchmark.
+    Renderer plain(Renderer::Offscreen{}, gpu, desc.Width, desc.Height, false, true);
+    const auto params = mapMaterial(g, Material::Clear, clear);
+    using Clock = std::chrono::steady_clock;
+    using Paint = std::function<void(ID2D1DeviceContext2*)>;
+    const Paint noop = [](auto*) {};
+    const auto sample = [&](Renderer& renderer, const Paint& paint) {
+        auto begin = Clock::now();
+        renderer.UpdateBackdrop(grid, r.left, r.top);
+        require(renderer.Present(params, paint), "WARP sample failed");
+        gpu.context->CopyResource(stage.get(), renderer.OffscreenTarget());
+        winrt::check_hresult(gpu.context->Map(stage.get(), 0, D3D11_MAP_READ, 0, &map));
+        gpu.context->Unmap(stage.get(), 0);
+        return std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+    };
+    std::array<double, 15> cached{}, uncached{};
+    for (int i = -3; i < int(cached.size()); ++i) {
+        double a{}, b{};
+        if (i % 2) a = sample(old, noop);
+        b = sample(plain, {});
+        if (!(i % 2)) a = sample(old, noop);
+        if (i >= 0) { cached[i] = a; uncached[i] = b; }
+    }
+    std::sort(cached.begin(), cached.end());
+    std::sort(uncached.begin(), uncached.end());
+    std::printf("Dock WARP A/B: 15 pairs incl. readback, median cached %.3f ms, direct %.3f ms\n",
+                cached[7], uncached[7]);
 }
 
 void icons(const Art& art, const layout::Placement& p, Image& out)

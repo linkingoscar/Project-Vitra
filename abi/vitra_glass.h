@@ -2,10 +2,11 @@
 
 #include <stdint.h>
 
-#define VG_ABI_VERSION 0x00020000u
+#define VG_ABI_VERSION 0x00030000u
 
 /* Commands, SYNC flags, presets, events, states, blockers, reasons, return codes. */
-/* ALLOW | RESUME requests interactive consent. It never bypasses the native prompt. */
+/* ALLOW | RESUME asks the host to check consent. Only the host may consume
+   an unexpired, monitor-bound session grant for the exact resume event. */
 #define VG_SYNC 1u
 #define VG_PREVIEW 2u
 #define VG_APPLY 3u
@@ -45,13 +46,16 @@
 typedef struct VgDockStyle {
     uint32_t alignment, icon_dip, spacing, margin, intensity, visibility;
     uint32_t theme; /* 0 light, 1 dark, 2 follow system */
+    uint32_t edge; /* 0 bottom, 1 top, 2 left, 3 right */
+    uint32_t window_behavior; /* 0 cycle, 1 list, 2 hover previews */
 } VgDockStyle;
-#define VG_DOCK_STYLE_DEFAULT {0u, 44u, 18u, 12u, 100u, 0u, 0u}
+#define VG_DOCK_STYLE_DEFAULT {0u, 44u, 18u, 12u, 100u, 0u, 0u, 0u, 0u}
 
 /* 1..8 builtins, 16..55 explicit local bindings, >=256 session-only windows.
    Pin records are copied separately, never embedded in frame snapshots. */
 #define VG_DOCK_VERSION 0x00030000u
 #define VG_DOCK_ROLLBACK 1u
+#define VG_DOCK_UNDO 0x400u
 typedef struct VgDockPin {
     uint64_t app;
     uint16_t label[64], source[1024], target[1024], args[2048], workdir[1024], model[132];
@@ -148,12 +152,17 @@ extern "C" {
 #endif
 
 uint32_t __cdecl vg_confirm_recovery(uint32_t dock);
+uint64_t __cdecl vg_display_key(void);
 int32_t __cdecl vg_create(uint32_t abi, VgHost **out);
 int32_t __cdecl vg_create_dock(uint32_t abi, const VgDockScene *initial, VgHost **out);
 int32_t __cdecl vg_create_dock_with_pins(uint32_t abi, const VgDockScene *initial,
                                         const VgDockPin *pins, uint32_t count, VgHost **out);
 int32_t __cdecl vg_dock_pin(VgHost *h, uint64_t app, VgDockPin *out);
 int32_t __cdecl vg_dock_forget_pin(VgHost *h, uint64_t app);
+/* Only an approved, subsequently removed binding can be restored. On a
+   committed pin change replace the undo slot (0 clears it). */
+int32_t __cdecl vg_dock_archive_pin(VgHost *h, uint64_t app);
+int32_t __cdecl vg_dock_restore_pin(VgHost *h, uint64_t app, VgDockPin *out);
 int32_t __cdecl vg_dock_read(VgHost *h, VgDockInventory *out);
 int32_t __cdecl vg_dock_set(VgHost *h, const VgDockScene *scene);
 int32_t __cdecl vg_submit(VgHost *h, const VgCmd *cmd);

@@ -4,6 +4,7 @@
 #include "monitor.h"
 #include "material_apartment.h"
 
+#include <optional>
 #include <utility>
 
 namespace {
@@ -75,22 +76,26 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
     if (cancelled()) return;
     Lens lens(surface, monitor);
     if (cancelled()) return;
-    MonitorCapture source(lens.gpu(), monitor, extent.cx, extent.cy, stop->get());
+    std::optional<MonitorCapture> source;
+    const auto openSource = [&] { source.emplace(lens.gpu(), monitor, extent.cx, extent.cy, stop->get()); };
+    openSource();
     LastFrame cache;
     DesktopView latest{};
     CaptureArea region{};
     bool initialized = false;
     ULONGLONG lastComplete{};
-    const HANDLE events[]{stop->get(), source.event(), motion.get()};
-    ULONGLONG busySince{};
+    ULONGLONG busySince{}, waitingSince{};
     while (!cancelled()) {
         heartbeat = GetTickCount64();
         // A heartbeat checks device removal without redrawing static content.
+        const HANDLE events[]{stop->get(), source->event(), motion.get()};
         const DWORD reason = WaitForMultipleObjects(3, events, FALSE, busySince ? 4 : 500);
         if (reason == WAIT_OBJECT_0 || cancelled()) return;
         winrt::check_bool(reason != WAIT_FAILED);
         winrt::check_hresult(lens.gpu().device->GetDeviceRemovedReason());
-        if (source.lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
+        if (source->lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
+        if (waitingSince && GetTickCount64() - waitingSince >= 1500)
+            throw winrt::hresult_error(DXGI_ERROR_WAIT_TIMEOUT);
         if (reason == WAIT_TIMEOUT && !busySince) continue;
 
         // Frame arrival has wait priority over motion. Consume both so an
@@ -106,7 +111,7 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
         }
         bool redraw = submitted || busySince || !presented.load();
         if (reason == WAIT_OBJECT_0 + 1 && !cancelled()) {
-            source.take([&](ID3D11Texture2D* frame, const VgDamage& damage) {
+            source->take([&](ID3D11Texture2D* frame, const VgDamage& damage) {
                 if (cancelled()) return false;
                 const auto now = GetTickCount64();
                 // Bound any missed-damage drift without polling a static screen.
@@ -122,9 +127,20 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
             });
         }
         if (!redraw || !cache.get() || cancelled()) continue;
-        // Never synthesize a monitor edge from an uncovered cache boundary.
-        if (!cache.covers(region.view)) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
-        if (source.lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
+        if (source->lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
+        if (!cache.covers(region.view)) {
+            // Switching edges can leave the one cached strip on the other
+            // side of a static desktop. Ask the same monitor for a fresh
+            // seed without extending this session's cancellation scope.
+            cache.clear();
+            busySince = lastComplete = 0;
+            waitingSince = GetTickCount64();
+            source.reset();
+            if (cancelled()) return;
+            openSource();
+            continue;
+        }
+        waitingSince = 0;
         if (cancelled()) return;
         if (!lens.drawDesktop(latest.geometry, latest.material, cache.get(), latest.params, cache.origin())) {
             const auto now = GetTickCount64();
@@ -133,13 +149,13 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
             continue;
         }
         busySince = 0;
-        if (source.lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
+        if (source->lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
         if (cancelled()) return;
         // Only a successful, non-busy present may acknowledge a command. Further
         // frames for the same command (motion or desktop updates) need no receipt.
         const auto previous = lastPresented.exchange(latest.params.seq);
         const bool first = !presented.exchange(true);
-        if ((first || previous != latest.params.seq) && !cancelled() && !source.lost())
+        if ((first || previous != latest.params.seq) && !cancelled() && !source->lost())
             PostMessageW(input, changed, epoch, 0);
     }
 }

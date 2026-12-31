@@ -157,7 +157,14 @@
         "copy": "LICENSE"
       },
       {
-        "source": "libs/core/src/rect.rs",
+        "source": "libs/core/src/resource/icon_pack/mod.ts",
+          "blob": "b847eb968318b4c3cc527b514936b8b4049745ff",
+          "adapted": [
+            "native/dock/icon_pack.cpp"
+          ]
+        },
+        {
+          "source": "libs/core/src/rect.rs",
         "blob": "30b69756e8a268a5cbb80affe97f3ba3f3b155e4",
         "adapted": [
           "crates/vitra-core/src/positioning.rs"

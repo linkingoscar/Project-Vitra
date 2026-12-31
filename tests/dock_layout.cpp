@@ -1,5 +1,6 @@
 #include "art.h"
 #include "layout.h"
+#include "visuals.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -145,6 +146,107 @@ void customLayout(float dpi)
             }
         }
     }
+}
+
+void allEdges(float dpi)
+{
+    const RECT work{-2093, -1393, -323, -70};
+    for (unsigned edge = 0; edge < 4; ++edge) {
+        for (unsigned align = 0; align < 3; ++align) {
+            Art art;
+            auto& m = art.metrics;
+            m.edge = edge;
+            m.alignment = align;
+            const bool side = edge >= 2;
+            const auto paged = layout::place(work, dpi, 40, 39, m);
+            check(paged.start > 0 && paged.start + paged.count == 40 && paged.count <= paged.slots,
+                  "edge paging lost the last item");
+            const auto placed = layout::place(work, dpi, 4, 0, m);
+            const auto r = placed.panel;
+            const LONG w = r.right - r.left, h = r.bottom - r.top;
+            const LONG length = side ? h : w, depth = side ? w : h;
+            const LONG along = side ? r.top - work.top : r.left - work.left;
+            const LONG spare = (side ? work.bottom - work.top : work.right - work.left) - length;
+            const LONG margin = edge == 2 ? r.left - work.left : edge == 3 ? work.right - r.right :
+                                edge == 1 ? r.top - work.top : work.bottom - r.bottom;
+            const LONG inset = std::lround(12 * dpi);
+            check(placed.count == 4 && placed.dpi == dpi && margin == inset &&
+                  along == (align == 1 ? inset : align == 2 ? spare - inset : spare / 2) &&
+                  depth == std::lround(80 * dpi) && length == std::lround(340 * dpi),
+                  "wrong work area, dimensions or alignment on a Dock edge");
+            const auto layer = layout::overlayRect(r, dpi, m);
+            check(layer.left >= work.left && layer.right <= work.right &&
+                  layer.top >= work.top && layer.bottom <= work.bottom, "art outside monitor work area");
+            art.tiles.resize(placed.count);
+            for (int i = 0; i <= placed.count; ++i) {
+                art.hovered = i;
+                const auto cursor = layout::centerX(i, placed.count, length, dpi, m);
+                layout::advance(art, dpi, cursor, 0, false, true);
+                const auto tile = tileRect(i, w, h, dpi, art);
+                auto painted = tileRect(i, layer.right - layer.left, layer.bottom - layer.top, dpi, art);
+                OffsetRect(&painted, layer.left - r.left, layer.top - r.top);
+                check(EqualRect(&tile, &painted) && tile.left >= 0 && tile.right <= w &&
+                      tile.top >= 0 && tile.bottom <= h &&
+                      layout::hit({tile.left, tile.top}, art, dpi) == i &&
+                      layout::hit({tile.right - 1, tile.bottom - 1}, art, dpi) == i,
+                      "edge magnification, hit bounds and painting disagree");
+                const LONG gap = std::lround(16 * dpi);
+                const auto at = layout::menuAnchor(r, i, art, dpi);
+                check(side ? (at.y == r.top + (tile.top + tile.bottom) / 2 &&
+                              at.x == (edge == 2 ? r.right + gap : r.left - gap)) :
+                             (at.x == r.left + (tile.left + tile.right) / 2 &&
+                              at.y == (edge == 1 ? r.bottom + gap : r.top - gap)),
+                      "menu did not face the work area");
+                check(!layout::advance(art, dpi, cursor, 16, false, true) && !art.motionChanged,
+                      "edge layout repainted stationary tiles");
+            }
+        }
+    }
+}
+
+void artPixels()
+{
+    Gdiplus::GdiplusStartupInput options;
+    ULONG_PTR token{};
+    check(Gdiplus::GdiplusStartup(&token, &options, nullptr) == Gdiplus::Ok, "GDI+ startup");
+    // An asymmetric replacement for the built-in folder catches mirrored,
+    // rotated or ignored icon packs independently of Windows system icons.
+    std::vector<uint8_t> icon(48 * 48 * 4, 255);
+    for (int y = 0; y < 48; ++y) for (int x = 0; x < 48; ++x) {
+        auto* pixel = icon.data() + (48 * y + x) * 4;
+        pixel[0] = x < 24 ? 0 : 255;
+        pixel[1] = y < 24 ? 0 : 255;
+    }
+    Art art;
+    art.tiles.push_back({1, L"Folder", 1, false, {48, 48, std::move(icon)}});
+    art.hovered = 0;
+    for (unsigned edge = 0; edge < 4; ++edge) {
+        art.metrics.edge = edge;
+        const auto panel = layout::place({0, 0, 1024, 768}, 1, 1, 0, art.metrics).panel;
+        const auto overlay = layout::overlayRect(panel, 1, art.metrics);
+        const int w = overlay.right - overlay.left, h = overlay.bottom - overlay.top;
+        const auto paint = [&](unsigned count, bool attention) {
+            art.tiles[0].count = count;
+            art.tiles[0].attention = attention;
+            std::vector<uint32_t> image(w * h);
+            paintArt(image.data(), w, h, 1, art);
+            return image;
+        };
+        const auto plain = paint(1, false);
+        const auto tile = tileRect(0, w, h, 1, art);
+        // Compare channel polarity, ignoring harmless resampling roundoff.
+        check((plain[(tile.top + 10) * w + tile.left + 10] & 0x80808080) == 0x80800000 &&
+              (plain[(tile.top + 10) * w + tile.right - 10] & 0x80808080) == 0x80800080 &&
+              (plain[(tile.bottom - 10) * w + tile.left + 10] & 0x80808080) == 0x80808000,
+              "icon orientation or override");
+        const int hintX = edge == 2 ? 120 : edge == 3 ? w - 120 : 47;
+        const int hintY = edge == 0 ? h - 120 : edge == 1 ? 120 : 47;
+        check(plain[hintY * w + hintX] >> 24, "missing or misplaced edge tooltip");
+        const auto group = paint(3, false);
+        check(plain != group && group != paint(12, false) && plain != paint(1, true),
+              "window count and attention badges were not painted");
+    }
+    Gdiplus::GdiplusShutdown(token);
 }
 
 void animation()
@@ -312,11 +414,13 @@ int main()
     for (float dpi : {1.f, 1.25f, 1.5f, 2.f}) {
         placement(dpi);
         customLayout(dpi);
+        allEdges(dpi);
         reducedMotion(dpi, true);
         reducedMotion(dpi, false);
     }
     std::puts("Dock settings: alignment, size, gaps, custom zoom, pagination and zero motion passed");
     paging();
+    artPixels();
     animation();
     for (const double hz : {30., 60., 120., 144., 240.}) springs(hz);
     std::puts("Dock work area, pagination, tile hits, menu anchors, wave and press springs passed");

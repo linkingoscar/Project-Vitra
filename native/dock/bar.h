@@ -4,8 +4,10 @@
 #include "lume_frame_clock.h"
 #include "app_index.h"
 #include "catalog.h"
+#include "window_effects.h"
 #include "drop.h"
 #include "icons.h"
+#include "launcher.h"
 #include "menu.h"
 #include "tray.h"
 #include "tray_organizer.h"
@@ -22,6 +24,7 @@ public:
     static constexpr UINT relayout = WM_APP + 32;
     static constexpr UINT reveal = WM_APP + 41;
     static constexpr UINT changeVisibility = WM_APP + 52;
+    static constexpr UINT configureDisplays = WM_APP + 53;
     Bar(VgHost& controller, HWND owner, const MaterialEditor& center)
         : host(controller), input(owner), settingsCenter(center) {}
     ~Bar();
@@ -35,7 +38,11 @@ public:
     void status(bool live, bool frost, const wchar_t* message = nullptr);
     // pause() publishes status after cancelling and hiding the capture.
     // Never wait on Explorer before the local stop.
-    void presentation(bool active) { presenting = active; }
+    void presentation(bool active)
+    {
+        presenting = active;
+        if (active) { cancelEffects(); launcherPanel.close(); }
+    }
     bool protect(DWORD affinity);
     bool excluded() const;
     bool sync(bool poll);
@@ -52,13 +59,21 @@ private:
     struct PendingCycle { uint64_t app; HWND foreground; ULONGLONG expires; };
     std::optional<PendingCycle> pending;
     Menu menu;
+    Launcher launcherPanel;
     Tray tray;
     TrayOrganizer organizer;
     PinDrop drop;
     Catalog catalog;
+    WindowEffects effects;
+    uint32_t behavior{};
+    UINT shellHook{};
+    std::map<uint64_t, uint64_t> alerts;
+    void cancelEffects();
+    RECT screenTile(int index) const;
+    void previewWindows();
     VgDockScene scene{};
     VgDockInventory last{sizeof(VgDockInventory), VG_DOCK_VERSION};
-    IconCache icons;
+    IconCache icons{loadDecoratedIcon};
     std::map<uint64_t, Launch> pins;
     uint64_t adding{};
     std::thread indexer;
@@ -88,10 +103,23 @@ private:
     std::vector<Window> scan();
     void observe() const;
     void bindPins();
+    void startIndex();
+    std::vector<AppEntry> launcherItems() const;
+    void openLauncher(Launcher::Page page);
+    void launchSelection(AppEntry selected);
+    void recordLaunch(const std::wstring& source);
     void appList();
     void addPin(const std::wstring& source, const std::wstring& windowModel = {});
     void browse();
     bool refreshIcons();
+    void toggleDisplays() { PostMessageW(input, configureDisplays, 0, 0); }
+    void openIconPack();
+    void undoPins() {
+        if (adding) notice(L"正在保存固定应用，请稍后再撤销");
+        else edit(VG_DOCK_UNDO);
+    }
+    void minimize(uint64_t window, int index);
+    bool attentionFor(const VgDockItem& item) const;
     void edit(uint32_t code);
     void page(int direction);
     void choose(int index, bool context, bool retry = false);

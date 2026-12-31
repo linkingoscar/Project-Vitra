@@ -1,5 +1,6 @@
 //! Translate native snapshots and atomically commit user-approved pin profiles.
 pub(crate) mod autohide;
+mod tray;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -17,6 +18,9 @@ const MAX_FILE: usize = 768 * 1024;
 
 pub(crate) struct Dock {
     profile: Profile,
+    // Only stable IDs and their exact order. The sole retired launch binding
+    // stays in the host, separate from settings undo and never persisted here.
+    undo: Option<Vec<u64>>,
     cycles: WindowCycles,
     directory: Option<PathBuf>,
     pub(crate) safe_start: bool,
@@ -89,12 +93,43 @@ fn settings_dir(base: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn local_settings_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").and_then(|base| settings_dir(Path::new(&base)))
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    display_dir(Path::new(&base), sys::display_key())
+}
+
+fn display_dir(base: &Path, key: u64) -> Option<PathBuf> {
+    let root = settings_dir(base)?;
+    if key == 0 { return Some(root); }
+    Some(root.join(format!("display-{key:016x}")))
+}
+
+fn display_parent(directory: &Path) -> Option<&Path> {
+    let parent = directory.parent()?;
+    (directory.file_name()?.to_str()?.starts_with("display-")
+        && parent.file_name()? == "Vitra").then_some(parent)
+}
+
+pub(crate) fn create_settings_dir(directory: &Path) -> io::Result<()> {
+    // Check the application root before creating even a single display folder.
+    if let Some(root) = display_parent(directory) {
+        fs::create_dir_all(root)?;
+        regular_path(root, true)?;
+        match fs::create_dir(directory) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            result => result?,
+        }
+    } else {
+        fs::create_dir_all(directory)?;
+    }
+    regular_path(directory, true)
 }
 
 pub(crate) fn regular_path(path: &Path, directory: bool) -> io::Result<()> {
     // Decline junctions and other reparse points inside the app directory.
     const REPARSE: u32 = 0x400;
+    if directory {
+        if let Some(root) = display_parent(path) { regular_path(root, true)?; }
+    }
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_attributes() & REPARSE != 0 || metadata.is_dir() != directory {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -166,6 +201,16 @@ impl Profile {
         let pins = self.pins.edited(edit(reason)?)?;
         let launches = self.launches.iter().filter(|p| pins.ids().contains(&p.app)).cloned().collect();
         Some(Self { pins, launches })
+    }
+
+    fn restore_ids(&self, ids: &[u64], restored: Option<sys::VgDockPin>) -> Option<Self> {
+        let mut launches: Vec<_> = self.launches.iter().filter(|p| ids.contains(&p.app)).cloned().collect();
+        if let Some(pin) = restored { launches.push(pin); }
+        Self::new(ids.to_vec(), launches)
+    }
+
+    fn removed_from(&self, ids: &[u64]) -> Option<u64> {
+        ids.iter().copied().find(|app| (16..=55).contains(app) && !self.pins.ids().contains(app))
     }
 
     // Original built-in-only files remain plain decimal IDs. Mixed profiles
@@ -314,7 +359,7 @@ impl Dock {
     pub(crate) fn load() -> Self {
         let directory = local_settings_dir();
         let (profile, safe_start) = directory.as_deref().map_or((Profile::default(), false), Self::restore);
-        Self { profile, cycles: WindowCycles::default(), directory, safe_start }
+        Self { profile, undo: None, cycles: WindowCycles::default(), directory, safe_start }
     }
 
     fn restore(directory: &Path) -> (Profile, bool) {
@@ -336,8 +381,7 @@ impl Dock {
 
     fn stage(&self, profile: &Profile) -> io::Result<(Staged, PathBuf)> {
         let directory = self.directory.as_deref().ok_or(io::ErrorKind::NotFound)?;
-        fs::create_dir_all(directory)?;
-        regular_path(directory, true)?;
+        create_settings_dir(directory)?;
         let path = directory.join(ORDER);
         let backup = directory.join(BACKUP);
         for target in [&path, &backup] {
@@ -358,6 +402,7 @@ impl Dock {
     }
 
     pub(crate) fn start(&self) -> Result<sys::Host, i32> {
+        sys::install_tray_preferences(tray::preferences);
         let initial = items(&self.profile.pins, &mut WindowCycles::default(), Vec::new());
         sys::Host::create_dock_with_pins(&initial, &self.profile.launches)
     }
@@ -371,12 +416,28 @@ impl Dock {
         let Some(reason) = reason else {
             return Self::publish(host, &self.profile.pins, &mut self.cycles, false);
         };
-        let adding = (0x310..=0x337).contains(&reason);
-        let slot = u64::from(reason & 255);
-        let Some(next) = self.profile.edited(reason, |app| host.dock_pin(app).ok()) else {
-            if adding && !self.profile.pins.ids().contains(&slot) {
-                host.forget_pin(slot)?;
-            }
+        let undoing = reason == sys::VG_DOCK_UNDO;
+        let mut proposed = None;
+        let next = if undoing {
+            let Some(ids) = self.undo.as_deref() else { return Ok(()); };
+            let restored = if let Some(slot) = self.profile.removed_from(ids) {
+                // The host refuses a collision with a newer, pending proposal.
+                // Never forget a slot we did not successfully recover ourselves.
+                let Ok(pin) = host.restore_pin(slot) else {
+                    return Self::publish(host, &self.profile.pins, &mut self.cycles, true);
+                };
+                proposed = Some(slot);
+                Some(pin)
+            } else { None };
+            self.profile.restore_ids(ids, restored)
+        } else {
+            self.profile.edited(reason, |app| {
+                if !self.profile.pins.ids().contains(&app) { proposed = Some(app); }
+                host.dock_pin(app).ok()
+            })
+        };
+        let Some(next) = next else {
+            if let Some(slot) = proposed { host.forget_pin(slot)?; }
             return Self::publish(host, &self.profile.pins, &mut self.cycles, true);
         };
         if next == self.profile {
@@ -389,19 +450,26 @@ impl Dock {
                 result = Self::publish(host, &next.pins, &mut self.cycles, false);
             }
             if result.is_ok() && draft.commit(&path).is_ok() {
-                self.profile = next;
-                // The previous binding must remain valid until a failed
-                // unpin can no longer roll back to the previous profile.
-                if (0x110..=0x137).contains(&reason) {
-                    host.forget_pin(slot)?;
+                let removed = next.removed_from(self.profile.pins.ids());
+                // Mutation of history is fenced by publication AND replacement.
+                // Failed writes keep both the last undo and its archived binding.
+                self.committed(next, undoing);
+                if undoing {
+                    if let Some(slot) = removed { host.forget_pin(slot)?; }
+                    host.archive_pin(None)?;
+                } else {
+                    host.archive_pin(removed)?;
                 }
                 return Ok(());
             }
         }
-        if adding {
-            host.forget_pin(slot)?;
-        }
+        if let Some(slot) = proposed { host.forget_pin(slot)?; }
         Self::publish(host, &self.profile.pins, &mut self.cycles, true)
+    }
+
+    fn committed(&mut self, next: Profile, undoing: bool) {
+        self.undo = (!undoing).then(|| self.profile.pins.ids().to_vec());
+        self.profile = next;
     }
 }
 
@@ -472,6 +540,55 @@ mod tests {
     }
 
     #[test]
+    fn pin_undo_restores_order_and_exact_removed_binding_once() {
+        let mut dock = Dock {
+            profile: Profile::default(), undo: None, cycles: WindowCycles::default(),
+            directory: None, safe_start: false,
+        };
+        assert!(dock.undo.is_none());
+        let pin = shortcut(16, "--old-profile");
+        let added = dock.profile.edited(0x310, |_| Some(pin.clone())).unwrap();
+        let moved = added.edited(0x11001, |_| None).unwrap();
+        let removed = moved.edited(0x110, |_| None).unwrap();
+        for (previous, next, restore) in [
+            (Profile::default(), added.clone(), false),
+            (added, moved.clone(), false),
+            (moved, removed, true),
+        ] {
+            dock.profile = previous.clone();
+            dock.committed(next, false);
+            let ids = dock.undo.as_deref().unwrap();
+            assert_eq!(dock.profile.removed_from(ids), restore.then_some(16));
+            if restore {
+                assert!(dock.profile.restore_ids(ids, None).is_none());
+                assert!(dock.profile.restore_ids(ids, Some(shortcut(17, ""))).is_none());
+            }
+            let recovered = dock.profile.restore_ids(ids, restore.then(|| pin.clone())).unwrap();
+            assert!(recovered == previous);
+            dock.committed(recovered, true);
+            assert!(dock.undo.is_none());
+        }
+        assert!(dock.profile.restore_ids(&[], None).is_none());
+    }
+
+    #[test]
+    fn display_stores_keep_the_primary_and_other_screens_separate() {
+        let base = std::env::temp_dir().join(format!("vitra-display-{}", std::process::id()));
+        let root = display_dir(&base, 0).unwrap();
+        let a = display_dir(&base, 42).unwrap();
+        let b = display_dir(&base, 43).unwrap();
+        assert_eq!(a, root.join("display-000000000000002a"));
+        create_settings_dir(&a).unwrap();
+        create_settings_dir(&b).unwrap();
+        fs::write(root.join(ORDER), "3\n").unwrap();
+        fs::write(a.join(ORDER), "2\n1\n").unwrap();
+        assert_eq!(Dock::restore(&root).0.pins.ids(), &[3]);
+        assert_eq!(Dock::restore(&a).0.pins.ids(), &[2, 1]);
+        assert!(Dock::restore(&b).0 == Profile::default());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn custom_edits_require_a_matching_verified_record() {
         let profile = Profile::default();
         assert!(profile.edited(0x110, |_| None).is_none());
@@ -506,6 +623,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vitra-custom-{}-{nonce}", std::process::id()));
         let mut model = Dock {
             profile: Profile::default(),
+            undo: None,
             cycles: WindowCycles::default(),
             directory: Some(dir.clone()),
             safe_start: false,
@@ -559,6 +677,7 @@ mod tests {
         assert!(!dir.exists());
         let model = Dock {
             profile: Profile::default(),
+            undo: None,
             cycles: WindowCycles::default(),
             directory: Some(dir.clone()),
             safe_start: false,

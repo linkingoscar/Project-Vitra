@@ -14,6 +14,14 @@ struct AppEntry {
     std::wstring label, source;
 };
 
+struct FolderItems {
+    std::vector<AppEntry> folders, files;
+    bool truncated{};
+};
+
+// A stack is a single explicit directory, never a recursive drive index.
+std::optional<FolderItems> folderEntries(std::wstring directory);
+
 // The index supplies display names and candidates only. Revalidate the selected
 // item for pinning and again on activation. All calls require COM on the caller.
 std::vector<AppEntry> indexApps(const std::atomic<bool>& stopping);

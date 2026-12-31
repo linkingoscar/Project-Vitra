@@ -26,12 +26,26 @@ inline CaptureArea captureArea(const Geometry& g, SIZE extent)
     view.bottom = std::min(screen.bottom, (view.bottom + 127L) & ~63L);
     if (!g.dock) return {screen, view};
     // On a static desktop WGC may not issue a new frame during a preview.
-    // Cover every horizontal alignment, the tallest body (36 + 64 DIP),
-    // largest bottom gap (48 DIP), and the lens shadow (18 DIP).
+    // Keep one strip along the selected edge. Cover all alignments, the
+    // largest body (36 + 64 DIP), margin (48 DIP) and shadow (18 DIP).
     const float dpi = std::max(g.workScale, g.scale);
-    const auto reach = std::lround(100 * dpi) + std::lround(48 * dpi) + std::lround(18 * dpi);
-    const auto top = std::max(0L, g.area.bottom - reach - pad - 64) & ~63L;
-    return {RECT{0, std::min(top, view.top), extent.cx, extent.cy}, view};
+    const auto reach = std::lround(100 * dpi) + std::lround(48 * dpi) + std::lround(18 * dpi) + pad + 64;
+    RECT storage = screen;
+    switch (g.dockEdge) {
+    case 1:
+        storage.bottom = std::max(view.bottom, std::min(extent.cy, (g.area.top + reach + 127L) & ~63L));
+        break;
+    case 2:
+        storage.right = std::max(view.right, std::min(extent.cx, (g.area.left + reach + 127L) & ~63L));
+        break;
+    case 3:
+        storage.left = std::min(view.left, std::max(0L, g.area.right - reach) & ~63L);
+        break;
+    default:
+        storage.top = std::min(view.top, std::max(0L, g.area.bottom - reach) & ~63L);
+        break;
+    }
+    return {storage, view};
 }
 
 inline VgArea asArea(RECT bounds)

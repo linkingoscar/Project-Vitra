@@ -9,6 +9,7 @@
 
 namespace {
 std::atomic<VgTrayPolicy> policy{};
+std::atomic<VgTrayPreferences> persistence{};
 // One in-flight shell query even if a provider stops answering and the
 // user repeatedly closes/reopens the menu. No join on the UI thread.
 std::atomic_flag busy{};
@@ -17,6 +18,11 @@ std::atomic_flag busy{};
 extern "C" void __cdecl vg_register_tray_policy(VgTrayPolicy callback)
 {
     policy.store(callback);
+}
+
+extern "C" void __cdecl vg_register_tray_preferences(VgTrayPreferences callback)
+{
+    persistence.store(callback);
 }
 
 namespace vitra::dock {
@@ -47,7 +53,33 @@ TrayOrganizer::TrayOrganizer(TrayProbe read) : probe(read)
 {
     for (uint32_t id = 1; id <= std::size(defaults); ++id)
         shortcuts.push_back(id <= 3 ? id | promoted : id);
+    preferences(false);
     arrange(shortcuts);
+}
+
+bool TrayOrganizer::preferences(bool save)
+{
+    const auto callback = persistence.load();
+    if (!callback) return true;
+    auto& entries = system ? order : shortcuts;
+    if (entries.empty() || entries.size() > VG_TRAY_LIMIT ||
+        (system && entries.size() != buttons.size())) return false;
+    std::array<uint64_t, VG_TRAY_LIMIT> keys{};
+    for (size_t i = 0; i < entries.size(); ++i)
+        keys[i] = system ? buttons[i].preference : i + 1;
+    auto next = entries;
+    if (callback(next.data(), keys.data(), uint32_t(next.size()), system, save) != 1) return false;
+    if (!save) {
+        // A preference may only reorder existing actions and change priority.
+        std::array<bool, VG_TRAY_LIMIT> seen{};
+        for (const auto row : next) {
+            const auto id = row & ~promoted;
+            if (!id || id > next.size() || seen[id - 1]) return false;
+            seen[id - 1] = true;
+        }
+        entries = std::move(next);
+    }
+    return true;
 }
 
 void TrayOrganizer::cancel()
@@ -198,6 +230,7 @@ std::vector<Row> TrayOrganizer::complete(WPARAM ticket)
     previous = std::move(keys);
     order = std::move(next);
     system = true;
+    if (!sessionOnly) preferences(false);
     return list();
 }
 
@@ -227,8 +260,13 @@ std::vector<Row> TrayOrganizer::select(HWND owner, uint64_t command)
     case Details: return details(id);
     case Toggle: case Up: case Down:
         if (arrange(system ? order : shortcuts, id,
-                    op == Toggle ? VG_TRAY_TOGGLE : op == Up ? VG_TRAY_UP : VG_TRAY_DOWN))
-            return list(system && op != Toggle);
+                    op == Toggle ? VG_TRAY_TOGGLE : op == Up ? VG_TRAY_UP : VG_TRAY_DOWN)) {
+            const bool saved = preferences(true);
+            if (system) sessionOnly = !saved;
+            auto rows = list(system && op != Toggle);
+            if (!saved) rows.push_back(link(L"部分更改仅本次有效 · 返回列表", Back));
+            return rows;
+        }
         return list();
     case Invoke:
         if (system && id && id <= buttons.size()) {

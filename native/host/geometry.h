@@ -16,6 +16,7 @@ struct Geometry {
     float radiusDip{38.f};
     float workScale{}; // Monitor scale before fitting the Dock to a narrow workspace.
     bool dock{};
+    unsigned dockEdge{}; // Bottom, top, left, right. Ignored for movable panels.
 
     void layout(int w, int h, float dpiScale)
     {

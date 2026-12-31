@@ -44,7 +44,11 @@ struct Number {
         next.*field = static_cast<float>(value) / static_cast<float>(scale());
         return next;
     }
-    bool enabled(const VgCmd& values) const { return !clearOnly || values.preset != VG_FROST; }
+    bool enabled(const VgCmd& values) const
+    {
+        if (clearOnly && values.preset == VG_FROST) return false;
+        return field != &VgCmd::dispersion || (values.blur < .25f && values.refraction > 0);
+    }
 };
 
 constexpr Number rows[]{
@@ -74,8 +78,8 @@ struct Slider {
 constexpr Slider sliders[]{
     {L"图标大小", &VgDockStyle::icon_dip, 32, 64, 1},
     {L"图标间距", &VgDockStyle::spacing, 8, 28, 2},
-    {L"底部距离", &VgDockStyle::margin, 4, 48, 3},
-    {L"动画强度", &VgDockStyle::intensity, 0, 100, 5},
+    {L"边缘距离", &VgDockStyle::margin, 4, 48, 3},
+    {L"动画强度", &VgDockStyle::intensity, 0, 100, 6},
 };
 constexpr int sliderCount = static_cast<int>(std::size(sliders));
 static_assert(Editor::Intensity - Editor::IconSize + 1 == sliderCount);
@@ -214,6 +218,8 @@ bool MaterialEditor::createControls()
                 return false;
             if (!slider(IconSize + i, count + i, s.label, s.minValue, s.maxValue)) return false;
         }
+        if (!label(EdgeLabel, L"停靠边缘") || !choice(EdgeBottom, {L"底部", L"顶部", L"左侧", L"右侧"}) ||
+            !label(Behavior, L"多窗口交互") || !choice(Cycle, {L"点击轮换", L"点击列表", L"悬停缩略图"})) return false;
         if (!label(Visibility, L"自动隐藏") || !choice(Always, {L"始终显示", L"自动隐藏", L"最大化时隐藏"})) return false;
     }
     return add(Reset, L"BUTTON", L"还原本页", WS_TABSTOP | WS_GROUP) &&
@@ -278,7 +284,7 @@ void MaterialEditor::layout(UINT dpi, const RECT* suggested)
     place(PresetTag, left + 115, 24, 60, 27, captionFont);
     place(Compare, right - 150, 19, 150, 36);
     place(GroupA, left + 4, 68, 410, 24, heading);
-    place(GroupB, left + 4, rowTop(dockPage ? 4 : 3, dockPage) - 32, 410, 24, heading);
+    place(GroupB, left + 4, rowTop(dockPage ? 5 : 3, dockPage) - 32, 410, 24, heading);
     const auto placeSlider = [&](int id, int index, int row, bool dock) {
         const int top = rowTop(row, dock) + (rowHeight(dock) - 36) / 2;
         place(Label + index, left + 19, top, 101, 36);
@@ -289,16 +295,19 @@ void MaterialEditor::layout(UINT dpi, const RECT* suggested)
     if (hasDock) {
         for (int i = 0; i < sliderCount; ++i)
             placeSlider(IconSize + i, count + i, sliders[i].row, true);
-        const auto choice = [&](int label, int first, int row) {
+        const auto choice = [&](int label, int first, int row, int items = 3) {
             const int top = rowTop(row, true) + (rowHeight(true) - 36) / 2;
             place(label, left + 19, top, 101, 36);
-            for (int i = 0; i < 3; ++i) place(first + i, 338 + i * 119, top + 2, 118, 32);
+            const int step = 357 / items;
+            for (int i = 0; i < items; ++i) place(first + i, 338 + i * step, top + 2, step - 1, 32);
         };
         choice(Alignment, AlignCenter, 0);
-        choice(Appearance, ThemeLight, 4);
-        choice(Visibility, Always, 6);
+        choice(EdgeLabel, EdgeBottom, 4, 4);
+        choice(Appearance, ThemeLight, 5);
+        choice(Visibility, Always, 7);
+        choice(Behavior, Cycle, 8);
     }
-    place(Feedback, left + 3, 440, right - left - 4, 32, captionFont);
+    place(Feedback, left + 3, 455, right - left - 4, 21, captionFont);
     place(Reset, left, 492, 94, 40);
     place(Undo, left + 98, 492, 94, 40);
     place(Cancel, right - 196, 492, 90, 40);
@@ -384,7 +393,8 @@ void MaterialEditor::paintControl(HWND control, HDC target) const
     const bool hot = control == hovered && IsWindowEnabled(control);
     const bool nav = id == MaterialPage || id == DockPage;
     const bool themeChoice = id >= ThemeLight && id <= ThemeSystem;
-    const bool selectable = nav || themeChoice || id == Compare || id == Apply || id == Reset || id == Cancel || id == Undo ||
+    const bool selectable = nav || themeChoice || (id >= EdgeBottom && id <= EdgeRight) ||
+                            (id >= Cycle && id <= Thumbnails) || id == Compare || id == Apply || id == Reset || id == Cancel || id == Undo ||
                             (id >= AlignCenter && id <= AlignRight) || (id >= Always && id <= Avoid);
     const bool reading = id >= Reading && id < Reading + count + sliderCount;
     const auto& c = theme::colors();
@@ -467,10 +477,14 @@ void MaterialEditor::visit(bool showDock)
         show(Alignment, dockPage);
         show(Appearance, dockPage);
         show(Visibility, dockPage);
+        show(EdgeLabel, dockPage);
+        show(Behavior, dockPage);
+        for (int i = EdgeBottom; i <= EdgeRight; ++i) show(i, dockPage);
         for (int i = 0; i < 3; ++i) {
             show(AlignCenter + i, dockPage);
             show(ThemeLight + i, dockPage);
             show(Always + i, dockPage);
+            show(Cycle + i, dockPage);
         }
         for (int i = 0; i < sliderCount; ++i) {
             show(Label + count + i, dockPage);
@@ -480,7 +494,7 @@ void MaterialEditor::visit(bool showDock)
     }
     if (changedPage) {
         SetWindowPos(GetDlgItem(window, GroupB), nullptr, LONG((left + 4) * scale),
-                     LONG((rowTop(dockPage ? 4 : 3, dockPage) - 32) * scale), 0, 0,
+                     LONG((rowTop(dockPage ? 5 : 3, dockPage) - 32) * scale), 0, 0,
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         makeCanvas();
     }
@@ -494,7 +508,8 @@ bool MaterialEditor::dirty() const
     for (const auto& s : sliders)
         if (draftStyle.*s.field != savedStyle.*s.field) return true;
     return draftStyle.alignment != savedStyle.alignment || draftStyle.visibility != savedStyle.visibility ||
-           draftStyle.theme != savedStyle.theme;
+           draftStyle.theme != savedStyle.theme || draftStyle.edge != savedStyle.edge ||
+           draftStyle.window_behavior != savedStyle.window_behavior;
 }
 
 void MaterialEditor::refresh()
@@ -528,6 +543,12 @@ void MaterialEditor::refresh()
     if (hasDock) {
         enable(DockPage, !saving);
         check(DockPage, dockPage);
+        setText(window, AlignLeft, draftStyle.edge >= 2 ? L"靠上" : L"靠左");
+        setText(window, AlignRight, draftStyle.edge >= 2 ? L"靠下" : L"靠右");
+        for (int i = 0; i < 4; ++i) {
+            enable(EdgeBottom + i, !saving);
+            check(EdgeBottom + i, draftStyle.edge == uint32_t(i));
+        }
         for (int i = 0; i < sliderCount; ++i) {
             const auto value = draftStyle.*sliders[i].field;
             const auto text = std::to_wstring(value) + (IconSize + i == Intensity ? L"%" : L" DIP");
@@ -537,6 +558,8 @@ void MaterialEditor::refresh()
             enable(AlignCenter + i, !saving);
             enable(ThemeLight + i, !saving);
             enable(Always + i, !saving);
+            enable(Cycle + i, !saving);
+            check(Cycle + i, draftStyle.window_behavior == uint32_t(i));
             check(AlignCenter + i, draftStyle.alignment == uint32_t(i));
             check(ThemeLight + i, draftStyle.theme == uint32_t(i));
             check(Always + i, draftStyle.visibility == uint32_t(i));
@@ -551,6 +574,9 @@ void MaterialEditor::refresh()
         comparing ? L"正在显示原效果，再次切换可继续预览。" :
         dockPage ? L"主题、布局和动画可实时预览，自动隐藏在应用后生效。" :
         draft.preset == VG_FROST ? L"磨砂关闭折射与色散。双击参数名可还原单项。" :
+        draft.blur >= .25f ? L"模糊达到 25% 时色散暂停。调低模糊可恢复原色散值。" :
+        draft.refraction <= 0 ? L"折射为零时色散暂停。调高折射可恢复原色散值。" :
+        draft.blur > 0 ? L"模糊越高，色散越弱。达到 25% 时暂停色散。" :
                                    L"双击参数名或按 Delete 还原单项，Ctrl+Z 撤销编辑。";
     setText(window, Feedback, status);
 }
@@ -588,8 +614,11 @@ void MaterialEditor::command(int id)
 {
     if (saving) return;
     if (hasDock && dockPage && ((id >= AlignCenter && id <= AlignRight) || (id >= Always && id <= Avoid) ||
-                               (id >= ThemeLight && id <= ThemeSystem))) {
-        if (id >= ThemeLight) draftStyle.theme = uint32_t(id - ThemeLight);
+                               (id >= ThemeLight && id <= ThemeSystem) || (id >= EdgeBottom && id <= EdgeRight) ||
+                               (id >= Cycle && id <= Thumbnails))) {
+        if (id >= Cycle) draftStyle.window_behavior = uint32_t(id - Cycle);
+        else if (id >= EdgeBottom) draftStyle.edge = uint32_t(id - EdgeBottom);
+        else if (id >= ThemeLight) draftStyle.theme = uint32_t(id - ThemeLight);
         else if (id >= Always) draftStyle.visibility = uint32_t(id - Always);
         else draftStyle.alignment = uint32_t(id - AlignCenter);
         preview();
@@ -605,7 +634,8 @@ void MaterialEditor::command(int id)
     case Reset:
         if (dockPage) {
             resetFields(draftStyle, &VgDockStyle::icon_dip, &VgDockStyle::alignment, &VgDockStyle::spacing,
-                        &VgDockStyle::margin, &VgDockStyle::intensity, &VgDockStyle::visibility, &VgDockStyle::theme);
+                        &VgDockStyle::margin, &VgDockStyle::intensity, &VgDockStyle::visibility, &VgDockStyle::theme,
+                        &VgDockStyle::edge, &VgDockStyle::window_behavior);
         } else {
             for (const auto& row : rows) draft.*row.field = preset.*row.field;
             draft = effectiveProfile(draft);

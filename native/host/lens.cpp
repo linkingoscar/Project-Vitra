@@ -158,11 +158,13 @@ bool Lens::render(const Geometry& g, Material material, ID3D11Texture2D* source,
     const auto bounds = surfaceBounds(g);
     const int w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;
     using Renderer = atrium::GlassRenderer;
-    if (!renderer) {
+    if (!renderer || dockPipeline != g.dock) {
+        renderer.reset();
+        dockPipeline = g.dock;
         if (target)
-            renderer = std::make_unique<Renderer>(device, target, w, h, true, true, true);
+            renderer = std::make_unique<Renderer>(device, target, w, h, true, !dockPipeline, true);
         else
-            renderer = std::make_unique<Renderer>(Renderer::Offscreen{}, device, w, h, true, true);
+            renderer = std::make_unique<Renderer>(Renderer::Offscreen{}, device, w, h, !dockPipeline, true);
     }
     if (!renderer->Ready())
         return false;
@@ -171,9 +173,11 @@ bool Lens::render(const Geometry& g, Material material, ID3D11Texture2D* source,
     renderer->SetOffset(desktop ? POINT{} : POINT{bounds.left, bounds.top});
     if (!desktop) renderer->Poll(); // Never map the desktop luminance grid on the CPU.
     renderer->UpdateBackdrop(source, bounds.left - origin.x, bounds.top - origin.y);
-    if (!renderer->HasBackdrop() || !renderer->Present(p, [&](auto* dc) {
-            if (!g.dock) overlay(dc, g, bounds, desktop);
-        }))
+    // The Dock has its own icon HWND. An empty callback would still force
+    // the upstream glass cache, full-surface copy and D2D begin/end pair.
+    std::function<void(ID2D1DeviceContext2*)> paint;
+    if (!dockPipeline) paint = [&](auto* dc) { overlay(dc, g, bounds, desktop); };
+    if (!renderer->HasBackdrop() || !renderer->Present(p, paint))
         throw std::runtime_error("glass presentation failed");
     return !renderer->LastPresentBusy();
 }

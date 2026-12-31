@@ -13,8 +13,7 @@ struct Attempt {
 
 impl Attempt {
     fn claim(directory: &Path, dock: bool) -> io::Result<Self> {
-        fs::create_dir_all(directory)?;
-        regular_path(directory, true)?;
+        crate::dock::create_settings_dir(directory)?;
         let pending = directory.join(if dock { "dock-startup.pending" } else { "glass-startup.pending" });
         let lock = pending.with_extension("lock");
         if let Err(e) = regular_path(&lock, false) {

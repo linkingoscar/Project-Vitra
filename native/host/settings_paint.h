@@ -17,14 +17,14 @@ constexpr int width = 740, height = 550, rail = 178;
 constexpr int left = 204, right = width - 26;
 enum {
     Title = 2120, GroupA, GroupB, Feedback, Brand, Product, Session, Hint, PresetTag,
-    Label = 2130, Reading = 2140, Alignment = 2150, Visibility, Appearance
+    Label = 2130, Reading = 2140, Alignment = 2150, Visibility, Appearance, EdgeLabel, Behavior
 };
 
-// The seventh Dock row fits in the same client area at every DPI.
-constexpr int rowHeight(bool dock) { return dock ? 42 : 48; }
+constexpr int rowHeight(bool dock) { return dock ? 36 : 48; }
 inline int rowTop(int row, bool dock)
 {
-    return 100 + row * rowHeight(dock) + (row >= (dock ? 4 : 3) ? 46 : 0);
+    if (dock) return 96 + row * rowHeight(true) + (row >= 5 ? 34 : 0);
+    return 100 + row * rowHeight(false) + (row >= 3 ? 46 : 0);
 }
 
 inline void setup(Graphics& g, float scale)
@@ -77,9 +77,9 @@ inline void backdrop(Graphics& g, bool dock, bool live)
     line(g, 22, 79, rail - 22, 79, 1, ink(0x95b0cc, 105));
     disc(g, 28, 490, 7.f, ink(live ? 0x31b78a : 0x8b90b8, 40));
     disc(g, 28, 490, 3.8f, ink(live ? (c.dim ? 0x53f2bf : 0x128465) : (c.dim ? 0xbbb3ff : 0x7075a0)));
-    const int middle = dock ? 4 : 3;
+    const int middle = dock ? 5 : 3;
     for (const int first : {0, middle}) {
-        const int end = first == 0 ? middle : (dock ? 7 : 6);
+        const int end = first == 0 ? middle : (dock ? 9 : 6);
         sheet(g, {left, float(rowTop(first, dock)), right - left, float((end - first) * rowHeight(dock))}, 17);
         for (int row = first + 1; row < end; ++row) {
             const float top = float(rowTop(row, dock));
@@ -87,8 +87,8 @@ inline void backdrop(Graphics& g, bool dock, bool live)
         }
     }
     if (dock) {
-        for (const int row : {0, 4, 6}) {
-            const float y = float(rowTop(row, true) + 3);
+        for (const int row : {0, 4, 5, 7, 8}) {
+            const float y = float(rowTop(row, true));
             box(g, {336, y, 360, 36}, 11, brush(c.panel), brush(c.panel, 210));
         }
     }
@@ -145,7 +145,8 @@ inline COLORREF button(Graphics& g, HWND child, int id, float w, float h, bool h
     const bool navigation = id == Editor::MaterialPage || id == Editor::DockPage;
     const bool action = id == Editor::Apply;
     const bool themeChoice = id >= Editor::ThemeLight && id <= Editor::ThemeSystem;
-    const bool choice = themeChoice || (id >= Editor::AlignCenter && id <= Editor::AlignRight) ||
+    const bool choice = themeChoice || (id >= Editor::EdgeBottom && id <= Editor::EdgeRight) ||
+                        (id >= Editor::Cycle && id <= Editor::Thumbnails) || (id >= Editor::AlignCenter && id <= Editor::AlignRight) ||
                         (id >= Editor::Always && id <= Editor::Avoid);
     const RectF bounds(1.5f, 1.5f, w - 3, h - 3);
     COLORREF text = enabled ? c.text : c.muted;

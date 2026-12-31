@@ -9,12 +9,14 @@
 namespace {
 std::atomic_flag inUse{};
 
-static_assert(sizeof(VgDockStyle) == 28 && offsetof(VgDockStyle, theme) == 24);
+static_assert(sizeof(VgDockStyle) == 36 && offsetof(VgDockStyle, theme) == 24 &&
+              offsetof(VgDockStyle, edge) == 28 && offsetof(VgDockStyle, window_behavior) == 32);
 bool validStyle(const VgDockStyle& s)
 {
     return s.alignment <= 2 && s.icon_dip >= 32 && s.icon_dip <= 64 &&
            s.spacing >= 8 && s.spacing <= 28 && s.margin >= 4 && s.margin <= 48 &&
-           s.intensity <= 100 && s.visibility <= VG_DOCK_AVOID && s.theme <= 2;
+           s.intensity <= 100 && s.visibility <= VG_DOCK_AVOID && s.theme <= 2 &&
+           s.edge <= 3 && s.window_behavior <= 2;
 }
 
 bool valid(const VgCmd& cmd)
@@ -428,6 +430,33 @@ int VgHost::forgetPin(uint64_t app)
     return VG_OK;
 }
 
+int VgHost::archivePin(uint64_t app)
+{
+    std::lock_guard guard(mutex);
+    if (!dock || stopping) return VG_CLOSING;
+    const auto it = dock->bindings.find(app);
+    if (app && it == dock->bindings.end()) return VG_INVALID;
+    SecureZeroMemory(&dock->archived, sizeof(VgDockPin));
+    if (app) {
+        dock->archived = it->second;
+        SecureZeroMemory(&it->second, sizeof(VgDockPin));
+        dock->bindings.erase(it);
+    }
+    return VG_OK;
+}
+
+int VgHost::restorePin(uint64_t app, VgDockPin& out)
+{
+    std::lock_guard guard(mutex);
+    if (!dock || stopping) return VG_CLOSING;
+    if (!customSlot(app) || dock->archived.app != app) return VG_INVALID;
+    // A new proposal can already own the freed slot. Never replace it, even
+    // if its label matches. Keep the archive until the disk commit succeeds.
+    if (!dock->bindings.emplace(app, dock->archived).second) return VG_BUSY;
+    out = dock->archived;
+    return VG_OK;
+}
+
 // A token is meaningful only for its own application in the exact inventory
 // used to build this scene. The UI checks live process identity before switching.
 static bool boundCycle(const VgDockInventory& inventory, const VgDockItem& tile)
@@ -584,6 +613,18 @@ extern "C" int32_t __cdecl vg_dock_forget_pin(VgHost* host, uint64_t app)
 {
     if (!host || !customSlot(app)) return VG_INVALID;
     return boundary([&] { return host->forgetPin(app); });
+}
+
+extern "C" int32_t __cdecl vg_dock_archive_pin(VgHost* host, uint64_t app)
+{
+    if (!host || (app && !customSlot(app))) return VG_INVALID;
+    return boundary([&] { return host->archivePin(app); });
+}
+
+extern "C" int32_t __cdecl vg_dock_restore_pin(VgHost* host, uint64_t app, VgDockPin* out)
+{
+    if (!host || !out || !customSlot(app)) return VG_INVALID;
+    return boundary([&] { return host->restorePin(app, *out); });
 }
 
 extern "C" int32_t __cdecl vg_dock_read(VgHost* host, VgDockInventory* out)

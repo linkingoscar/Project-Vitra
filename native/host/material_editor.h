@@ -18,7 +18,9 @@ public:
         IconSize = 2210, Spacing, Margin, Intensity,
         AlignCenter = 2220, AlignLeft, AlignRight,
         Always = 2230, AutoHide, Avoid,
-        ThemeLight = 2240, ThemeDark, ThemeSystem
+        ThemeLight = 2240, ThemeDark, ThemeSystem,
+        EdgeBottom = 2250, EdgeTop, EdgeLeft, EdgeRight,
+        Cycle = 2260, Titles, Thumbnails
     };
 
     MaterialEditor() = default;

@@ -26,6 +26,7 @@ impl From<DockStyle> for sys::VgDockStyle {
         Self {
             alignment: s.alignment, icon_dip: s.icon_dip, spacing: s.spacing,
             margin: s.margin, intensity: s.intensity, visibility: s.visibility, theme: s.theme,
+            edge: s.edge, window_behavior: s.window_behavior,
         }
     }
 }
@@ -35,6 +36,7 @@ impl From<sys::VgDockStyle> for DockStyle {
         Self {
             alignment: s.alignment, icon_dip: s.icon_dip, spacing: s.spacing,
             margin: s.margin, intensity: s.intensity, visibility: s.visibility, theme: s.theme,
+            edge: s.edge, window_behavior: s.window_behavior,
         }
     }
 }
@@ -198,7 +200,7 @@ mod tests {
     fn theme_roundtrips_without_shortcuts_or_solid_edits_changing_optics() {
         let mut saved = Profiles::defaults(true);
         saved.selected = Preset::Frost;
-        let mut style = DockStyle { theme: 1, icon_dip: 61, ..DockStyle::default() };
+        let mut style = DockStyle { theme: 1, icon_dip: 61, edge: 2, window_behavior: 2, ..DockStyle::default() };
         let input = sys::VgCmd { blur: f32::NAN, ..sys::VgCmd::default() };
         let next = draft(saved, Mode::Paused, sys::VG_EDIT_APPLY, Preset::Clear, input, style.into()).unwrap();
         saved.dock = Some(style);

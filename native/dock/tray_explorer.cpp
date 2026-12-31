@@ -5,9 +5,13 @@
 #include <ole2.h>
 #include <UIAutomation.h>
 #include <dwmapi.h>
+#include <wincrypt.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <optional>
+#include <cstring>
+
+#pragma comment(lib, "crypt32.lib")
 
 namespace vitra::dock {
 namespace {
@@ -65,6 +69,28 @@ struct Name {
     ~Name() { SysFreeString(value); }
 };
 
+// Explorer supplies no stable process ID for a notification button. Prefer an
+// actual GUID, never an arbitrary UIA runtime number. If none is available,
+// match only an unchanged caption. No readable names leave the native menu.
+uint64_t preferenceKey(Element* element, const std::wstring& label)
+{
+    Name automation;
+    GUID id{};
+    const bool guid = SUCCEEDED(element->get_CurrentAutomationId(&automation.value)) &&
+                      SysStringLen(automation.value) == 38 &&
+                      SUCCEEDED(CLSIDFromString(automation.value, &id)) && !IsEqualGUID(id, GUID_NULL);
+    const auto* input = guid ? reinterpret_cast<const BYTE*>(&id)
+                             : reinterpret_cast<const BYTE*>(label.data());
+    const auto length = DWORD(guid ? sizeof(id) : label.size() * sizeof(wchar_t));
+    BYTE digest[32]{};
+    DWORD size = sizeof(digest);
+    if (!CryptHashCertificate2(L"SHA256", 0, nullptr, input, length, digest, &size) ||
+        size != sizeof(digest)) return 0;
+    uint64_t key{};
+    std::memcpy(&key, digest, sizeof(key));
+    return key;
+}
+
 bool inspect(Element* element, const TrayIdentity& area, TrayButton& button,
              ComPtr<IUIAutomationInvokePattern>& invoke)
 {
@@ -99,6 +125,7 @@ bool inspect(Element* element, const TrayIdentity& area, TrayButton& button,
     for (const auto ch : button.label)
         if (ch < 0x20 || ch == 0x7f || (ch >= 0x2028 && ch <= 0x202e) ||
             (ch >= 0x2066 && ch <= 0x2069)) return false;
+    button.preference = preferenceKey(element, button.label);
     return true;
 }
 }

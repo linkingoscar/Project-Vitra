@@ -10,6 +10,7 @@ mod damage;
 mod ffi;
 mod grouping;
 mod tray_policy;
+pub use tray_policy::install_tray_preferences;
 mod visibility;
 pub use visibility::*;
 
@@ -24,7 +25,7 @@ pub use ffi::{
     VG_WANT_FROST,
     VG_MATERIAL, VG_EDIT_PREVIEW, VG_EDIT_APPLY, VG_EDIT_CANCEL, VG_EDIT_UNDO,
     VG_EDIT_VISIBILITY, VgDockStyle,
-    VG_DOCK_ACTIVE, VG_DOCK_ACTIVITY, VG_DOCK_CHANGED, VG_DOCK_EDIT, VG_DOCK_ITEMS, VG_DOCK_PINNED,
+    VG_DOCK_ACTIVE, VG_DOCK_ACTIVITY, VG_DOCK_CHANGED, VG_DOCK_EDIT, VG_DOCK_ITEMS, VG_DOCK_PINNED, VG_DOCK_UNDO,
     VgDockItem, VgDockPin, VgDockWindow,
 };
 
@@ -48,6 +49,12 @@ fn check(code: i32) -> Result<(), i32> {
         VG_OK => Ok(()),
         other => Err(other),
     }
+}
+
+/// Zero for the main profile and a stable per-monitor key for satellite Docks.
+pub fn display_key() -> u64 {
+    // SAFETY: reads only the immutable display selector for this process.
+    unsafe { ffi::vg_display_key() }
 }
 
 /// Independent Win32 recovery prompt, before host or renderer creation.
@@ -110,6 +117,18 @@ impl Host {
     pub fn forget_pin(&mut self, app: u64) -> Result<(), i32> {
         // SAFETY: the controller owns the live host and passes only a slot ID.
         check(unsafe { ffi::vg_dock_forget_pin(self.raw.as_ptr(), app) })
+    }
+
+    pub fn archive_pin(&mut self, app: Option<u64>) -> Result<(), i32> {
+        // SAFETY: the controller supplies an existing slot or zero to clear it.
+        check(unsafe { ffi::vg_dock_archive_pin(self.raw.as_ptr(), app.unwrap_or(0)) })
+    }
+
+    pub fn restore_pin(&mut self, app: u64) -> Result<VgDockPin, i32> {
+        let mut pin = VgDockPin::default();
+        // SAFETY: the host copies one previously approved binding to our output.
+        check(unsafe { ffi::vg_dock_restore_pin(self.raw.as_ptr(), app, &mut pin) })?;
+        Ok(pin)
     }
 
     pub fn dock_read(&mut self) -> Result<(u64, Vec<VgDockWindow>), i32> {

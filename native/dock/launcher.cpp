@@ -1,0 +1,820 @@
+// Adapted from Atrium Desktop 8fda9ca, native/core/ui/launchpad_model.h
+// (grid navigation), ui/spotlight_results.cpp (prefix-first matching) and
+// shell/folder_stacks.cpp (folder naming and deduplication). MIT, see
+// third-party/atrium-dock/LICENSE. Copyright (c) 2026 wynter-yaxley and
+// Atrium Desktop contributors.
+#include "launcher.h"
+#include "art.h"
+#include "identity.h"
+#include "visuals.h"
+
+#include <commctrl.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <wincrypt.h>
+#include <dpapi.h>
+#include <windowsx.h>
+#include <wrl/client.h>
+
+#include <cmath>
+#include <numeric>
+
+namespace vitra::dock {
+namespace launcher {
+namespace {
+constexpr auto filename = L"launcher.v1";
+constexpr DWORD maxBytes = 96 * 1024;
+struct Buffer {
+    DATA_BLOB data{};
+    ~Buffer()
+    {
+        if (data.pbData) {
+            SecureZeroMemory(data.pbData, data.cbData);
+            LocalFree(data.pbData);
+        }
+    }
+};
+
+bool validKey(const std::wstring& key)
+{
+    return !key.empty() && key.size() < 1024 && key.find(L'\0') == std::wstring::npos;
+}
+}
+
+int Grid::pages(int count) const
+{
+    return count <= 0 || capacity() <= 0 ? 0 : 1 + (count - 1) / capacity();
+}
+
+int Grid::move(int index, int count, int dx, int dy) const
+{
+    if (count <= 0 || columns <= 0 || rows <= 0) return -1;
+    index = std::clamp(index, 0, count - 1);
+    if (columns == 1) return std::clamp(index + dy + dx * rows, 0, count - 1);
+    int page = index / capacity(), col = index % columns + dx;
+    const int row = std::clamp((index % capacity()) / columns + dy, 0, rows - 1);
+    if (col >= columns && page + 1 < pages(count)) { ++page; col = 0; }
+    if (col < 0 && page > 0) { --page; col = columns - 1; }
+    return std::min(count - 1, page * capacity() + row * columns + std::clamp(col, 0, columns - 1));
+}
+
+std::wstring builtin(uint64_t id) { return L"builtin:" + std::to_wstring(id); }
+
+std::vector<size_t> matches(std::span<const AppEntry> apps, const std::wstring& text)
+{
+    std::vector<size_t> hits;
+    const auto first = text.find_first_not_of(L" \t");
+    if (first == std::wstring::npos) {
+        hits.resize(apps.size());
+        std::iota(hits.begin(), hits.end(), size_t{});
+        return hits;
+    }
+    const auto query = text.substr(first, text.find_last_not_of(L" \t") - first + 1);
+    std::vector<size_t> others;
+    for (size_t i = 0; i < apps.size(); ++i) {
+        const auto& name = apps[i].label;
+        const auto offset = FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
+            name.data(), int(name.size()), query.data(), int(query.size()), nullptr, nullptr, nullptr, 0);
+        if (offset >= 0) (offset == 0 ? hits : others).push_back(i);
+    }
+    hits.insert(hits.end(), others.begin(), others.end());
+    return hits;
+}
+
+bool Library::remember(const std::wstring& key)
+{
+    if (!tracking || !validKey(key) || (!recent.empty() && identity::same(key, recent.front()))) return false;
+    std::erase_if(recent, [&](const auto& item) { return identity::same(item, key); });
+    recent.insert(recent.begin(), key);
+    if (recent.size() > maxRecent) recent.resize(maxRecent);
+    return true;
+}
+
+bool Library::addFolder(std::wstring path)
+{
+    if (folders.size() >= maxFolders || !localProgramFolder(path) ||
+        std::any_of(folders.begin(), folders.end(), [&](const auto& item) { return identity::same(item, path); }))
+        return false;
+    folders.push_back(std::move(path));
+    return true;
+}
+
+bool Library::save(const std::filesystem::path& directory) const
+{
+    if (directory.empty() || folders.size() > maxFolders || recent.size() > maxRecent ||
+        (!tracking && !recent.empty())) return false;
+    // Versioned, bounded UTF-16 lists under user-scoped DPAPI. No plaintext
+    // intermediate, including on the first opt-in and when clearing history.
+    std::wstring plain = tracking ? L"VitraLauncher1+" : L"VitraLauncher1-";
+    for (const auto* list : {&folders, &recent}) {
+        plain.push_back(0);
+        for (const auto& key : *list) {
+            if (!validKey(key)) return false;
+            plain += key;
+            plain.push_back(0);
+        }
+    }
+    plain.push_back(0);
+    if (!pictures.empty() && !validKey(pictures)) return false;
+    plain += pictures;
+    DATA_BLOB input{DWORD(plain.size() * sizeof(wchar_t)), reinterpret_cast<BYTE*>(plain.data())};
+    Buffer sealed;
+    const auto ok = CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &sealed.data);
+    SecureZeroMemory(input.pbData, input.cbData);
+    if (!ok || sealed.data.cbData > maxBytes) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (ec) return false;
+    const auto path = directory / filename;
+    const auto temp = directory / (L"launcher-" + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64()) + L".tmp");
+    const auto file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD bytes{};
+    const bool written = WriteFile(file, sealed.data.pbData, sealed.data.cbData, &bytes, nullptr) &&
+                         bytes == sealed.data.cbData && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (written && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING)) return true;
+    DeleteFileW(temp.c_str());
+    return false;
+}
+
+std::optional<Library> Library::load(const std::filesystem::path& directory)
+{
+    Library value;
+    if (directory.empty()) return value;
+    const auto path = directory / filename;
+    const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const auto error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return value;
+        return {};
+    }
+    std::vector<BYTE> bytes(maxBytes + 1);
+    DWORD length{};
+    const bool read = ReadFile(file, bytes.data(), DWORD(bytes.size()), &length, nullptr) != FALSE;
+    CloseHandle(file);
+    if (!read || !length || length > maxBytes) return {};
+    DATA_BLOB input{length, bytes.data()};
+    Buffer clear;
+    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &clear.data) ||
+        !clear.data.cbData || clear.data.cbData % sizeof(wchar_t) || clear.data.cbData > maxBytes) return {};
+    std::wstring_view text(reinterpret_cast<const wchar_t*>(clear.data.pbData), clear.data.cbData / sizeof(wchar_t));
+    constexpr std::wstring_view magic = L"VitraLauncher1";
+    if (!text.starts_with(magic)) return {};
+    text.remove_prefix(magic.size());
+    if (text.empty() || (text.front() != L'+' && text.front() != L'-')) return {};
+    value.tracking = text.front() == L'+';
+    text.remove_prefix(1);
+    for (auto* list : {&value.folders, &value.recent}) {
+        if (text.empty() || text.front() != 0) return {};
+        text.remove_prefix(1);
+        const auto limit = list == &value.folders ? maxFolders : (value.tracking ? maxRecent : 0);
+        while (!text.empty() && text.front()) {
+            const auto end = text.find(L'\0');
+            if (end >= 1024 || list->size() >= limit) return {};
+            list->emplace_back(text.substr(0, end));
+            text.remove_prefix(end + 1);
+        }
+    }
+    if (text.empty() || text.front() != 0) return {};
+    text.remove_prefix(1);
+    value.pictures.assign(text);
+    if (!value.pictures.empty() && !validKey(value.pictures)) return {};
+    return value;
+}
+} // namespace launcher
+
+namespace {
+constexpr int queryId = 101, closeId = 102, primaryId = 103, secondaryId = 104;
+constexpr int prevId = 105, nextId = 106, firstTile = 110, maxTiles = 24;
+constexpr int top = 113, bottom = 62;
+
+std::wstring pickFolder(HWND owner, const wchar_t* title)
+{
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IFileOpenDialog> picker;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(picker.GetAddressOf())))) return {};
+    picker->SetTitle(title);
+    if (FAILED(picker->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
+                                  FOS_NODEREFERENCELINKS | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT)) ||
+        FAILED(picker->Show(owner))) return {};
+    ComPtr<IShellItem> item;
+    PWSTR path{};
+    if (FAILED(picker->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) return {};
+    std::wstring value(path);
+    CoTaskMemFree(path);
+    return value;
+}
+
+// A stack is a browser, not an executable allow-list. Reveal files in Explorer
+// without invoking their shell verbs, script hosts, or embedded link targets.
+bool revealFile(std::wstring directory, const std::wstring& path)
+{
+    if (!localProgramFolder(directory) || std::filesystem::path(path).parent_path() != directory) return false;
+    const auto flags = GetFileAttributesW(path.c_str());
+    if (flags == INVALID_FILE_ATTRIBUTES || (flags & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
+        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_SYSTEM))) return false;
+    auto item = ILCreateFromPathW(path.c_str());
+    if (!item) return false;
+    const auto hr = SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
+    ILFree(item);
+    return SUCCEEDED(hr);
+}
+
+uint64_t builtinId(const std::wstring& source)
+{
+    if (source.size() == 9 && source.starts_with(L"builtin:") && source.back() >= L'1' && source.back() <= L'8')
+        return uint64_t(source.back() - L'0');
+    return 0;
+}
+}
+
+Launcher::~Launcher()
+{
+    icons.stop();
+    if (window) DestroyWindow(window);
+    if (font) DeleteObject(font);
+}
+
+bool Launcher::create(HWND parent, std::filesystem::path profile)
+{
+    owner = parent;
+    if (auto saved = launcher::Library::load(profile)) {
+        library = std::move(*saved);
+        directory = std::move(profile);
+        if (!library.pictures.empty()) pictures.load(library.pictures);
+    }
+    WNDCLASSW wc{};
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpfnWndProc = proc;
+    wc.lpszClassName = L"VitraDockLauncher";
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_CONTROLPARENT,
+        wc.lpszClassName, L"琉境 · 启动台",
+        WS_POPUP | WS_CLIPCHILDREN, 0, 0, 1, 1, owner, nullptr, wc.hInstance, this);
+    return window && SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
+}
+
+int Launcher::px(int value) const { return int(std::lround(value * scale)); }
+
+bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pending)
+{
+    if (!window || modal) return false;
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &info)) return false;
+    const auto work = info.rcWork;
+    scale = std::min({dpi, (work.right - work.left) / 440.f, (work.bottom - work.top) / 322.f});
+    if (scale < .7f) return false;
+    page = next;
+    width = std::min(px(page == Page::Search ? 614 : 762), int(work.right - work.left) - px(20));
+    height = std::min(px(556), int(work.bottom - work.top) - px(20));
+    grid = page == Page::Search ? launcher::Grid{1, std::clamp((height - px(top + bottom)) / px(55), 1, 7)} :
+        launcher::Grid{std::clamp((width - px(32)) / px(116), 3, 6),
+                       std::clamp((height - px(top + bottom)) / px(94), 1, 4)};
+    iconSize = px(page == Page::Search ? 34 : 48);
+    refreshing = true;
+    for (int id = queryId; id < firstTile + maxTiles; ++id) {
+        if (id > nextId && id < firstTile) continue;
+        if (GetDlgItem(window, id)) continue;
+        const bool edit = id == queryId;
+        const auto child = CreateWindowExW(0, edit ? L"EDIT" : L"BUTTON", L"", WS_CHILD | WS_TABSTOP |
+            (edit ? ES_AUTOHSCROLL : BS_OWNERDRAW), 0, 0, 1, 1, window, reinterpret_cast<HMENU>(INT_PTR(id)),
+            GetModuleHandleW(nullptr), nullptr);
+        if (!child || !SetWindowSubclass(child, childProc, 1, reinterpret_cast<DWORD_PTR>(this))) {
+            if (child) DestroyWindow(child);
+            refreshing = false;
+            return false;
+        }
+    }
+    search = GetDlgItem(window, queryId);
+    auto old = font;
+    font = CreateFontW(-px(15), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    SendMessageW(search, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+    if (old) DeleteObject(old);
+    SendMessageW(search, EM_SETLIMITTEXT, 128, 0);
+    SendMessageW(search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(
+        page == Page::Folders ? L"筛选当前文件夹" : L"输入应用名称"));
+    SetWindowTextW(search, L"");
+    SetWindowTextW(window, page == Page::Grid ? L"琉境 · 启动台" : page == Page::Search ? L"琉境 · 搜索应用" :
+                          page == Page::Folders ? L"琉境 · 文件夹堆栈" : L"琉境 · 最近使用");
+    SetWindowPos(search, nullptr, px(32), px(68), width - px(64), px(25), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    const auto place = [&](int id, const wchar_t* name, int x, int y, int w) {
+        const auto child = GetDlgItem(window, id);
+        SetWindowTextW(child, name);
+        SetWindowPos(child, nullptr, x, y, px(w), px(34), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    };
+    place(closeId, L"关闭", width - px(82), px(13), 62);
+    place(prevId, L"上页", width - px(146), height - px(48), 60);
+    place(nextId, L"下页", width - px(80), height - px(48), 60);
+    place(primaryId, L"", px(20), height - px(48), 105);
+    place(secondaryId, L"", px(130), height - px(48), 105);
+    auto region = CreateRoundRectRgn(0, 0, width + 1, height + 1, px(36), px(36));
+    if (region && !SetWindowRgn(window, region, FALSE)) DeleteObject(region);
+    if (page != Page::Folders) icons.start(window);
+    wheel = 0;
+    trail.clear();
+    catalog = std::move(entries);
+    choice.reset();
+    loading = pending;
+    refreshing = false;
+    rebuild();
+    if (!SetWindowPos(window, HWND_TOPMOST, (work.left + work.right - width) / 2,
+                      (work.top + work.bottom - height) / 2, width, height, SWP_SHOWWINDOW)) {
+        close();
+        return false;
+    }
+    SetForegroundWindow(window);
+    SetFocus(search);
+    return true;
+}
+
+void Launcher::close(bool refocus)
+{
+    if (!window || !search || refreshing) return;
+    refreshing = true;
+    if (visible()) ShowWindow(window, SW_HIDE);
+    icons.update({}, 1, GetTickCount64());
+    composing = false;
+    SetWindowTextW(search, L"");
+    for (int i = 0; i < maxTiles; ++i) SetDlgItemTextW(window, firstTile + i, L"");
+    refreshing = false;
+    results.clear();
+    serial += items.size() + 1;
+    items.clear();
+    trail.clear();
+    catalog.clear();
+    sources.clear();
+    message.clear();
+    if (refocus && IsWindowVisible(owner)) { SetForegroundWindow(owner); SetFocus(owner); }
+}
+
+bool Launcher::commit(launcher::Library next)
+{
+    if (!next.save(directory)) {
+        message = L"未能保存，请检查配置目录";
+        InvalidateRect(window, nullptr, FALSE);
+        return false;
+    }
+    library = std::move(next);
+    return true;
+}
+
+bool Launcher::remember(const std::wstring& source)
+{
+    if (!library.tracking) return true;
+    auto next = library;
+    return !next.remember(source) || commit(std::move(next));
+}
+
+bool Launcher::choosePack()
+{
+    const auto answer = MessageBoxW(owner,
+        L"选择本地图标包文件夹？\n\n请用应用名称、程序文件名或应用 ID 命名 PNG 图片，"
+        L"例如 notepad.png。单张上限 1024 × 1024、2 MiB。\n\n选择“否”可恢复默认图标。",
+        L"琉境 · 自定义图标包", MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST);
+    if (!IsWindowVisible(owner) || (answer != IDYES && answer != IDNO)) return false;
+    auto path = answer == IDYES ? pickFolder(owner, L"选择包含 PNG 图片的本地文件夹") : std::wstring{};
+    if (!IsWindowVisible(owner) || (answer == IDYES && path.empty())) return false;
+    auto nextPack = pictures;
+    if (!nextPack.load(path)) {
+        MessageBoxW(owner, L"未找到可用的本地 PNG 图标。原图标保持不变。", L"琉境 · 自定义图标包",
+                    MB_ICONINFORMATION | MB_TOPMOST);
+        return false;
+    }
+    auto next = library;
+    next.pictures = nextPack.directory();
+    if (!commit(std::move(next))) {
+        MessageBoxW(owner, L"无法保存图标包设置。原图标保持不变。", L"琉境 · 自定义图标包",
+                    MB_ICONINFORMATION | MB_TOPMOST);
+        return false;
+    }
+    pictures = std::move(nextPack);
+    return true;
+}
+
+void Launcher::update(std::vector<AppEntry> entries)
+{
+    if (!visible() || !loading || page == Page::Folders) return;
+    // A newly indexed prefix match can reorder the results under a pressed
+    // tile. Cancel its pending click and keep keyboard focus on the same app.
+    const auto pressed = GetCapture();
+    if (pressed && IsChild(window, pressed) && GetDlgCtrlID(pressed) >= firstTile)
+        SendMessageW(pressed, WM_CANCELMODE, 0, 0);
+    const auto focused = GetFocus();
+    const bool keep = focused && IsChild(window, focused) && GetDlgCtrlID(focused) >= firstTile && !results.empty();
+    const auto previous = keep ? items[results[current]].source : std::wstring{};
+    catalog = std::move(entries);
+    loading = false;
+    rebuild();
+    if (keep) {
+        const auto match = std::find_if(results.begin(), results.end(),
+            [&](size_t i) { return items[i].source == previous; });
+        if (match == results.end()) SetFocus(search);
+        else {
+            display(int(match - results.begin()));
+            SetFocus(GetDlgItem(window, firstTile + current % grid.capacity()));
+        }
+    }
+}
+
+void Launcher::rebuild()
+{
+    message.clear();
+    serial += items.size() + 1;
+    items.clear();
+    folders = 0;
+    if (page == Page::Folders) {
+        if (trail.empty()) {
+            for (const auto& path : library.folders)
+                items.push_back({std::filesystem::path(path).filename().native(), path});
+            folders = items.size();
+        } else if (auto group = folderEntries(trail.back())) {
+            folders = group->folders.size();
+            items = std::move(group->folders);
+            items.insert(items.end(), group->files.begin(), group->files.end());
+            if (group->truncated) message = L"仅显示部分项目";
+        } else message = L"无法读取此本地文件夹";
+    } else if (page == Page::Recent) {
+        for (const auto& key : library.recent) {
+            const auto entry = std::find_if(catalog.begin(), catalog.end(), [&](const AppEntry& app) {
+                return identity::same(key, app.source);
+            });
+            if (entry != catalog.end()) items.push_back(*entry);
+        }
+    } else items = catalog;
+    filter();
+}
+
+void Launcher::filter()
+{
+    wchar_t query[129]{};
+    GetWindowTextW(search, query, ARRAYSIZE(query));
+    results = launcher::matches(items, query);
+    display(0);
+}
+
+void Launcher::display(int index)
+{
+    const int count = int(results.size());
+    current = std::clamp(index, 0, std::max(0, count - 1));
+    const int first = current / grid.capacity() * grid.capacity();
+    const int cellWidth = (width - px(32)) / grid.columns, cellHeight = (height - px(top + bottom)) / grid.rows;
+    const auto focus = GetFocus();
+    sources.clear();
+    for (int i = 0; i < maxTiles; ++i) {
+        const auto child = GetDlgItem(window, firstTile + i);
+        if (i >= grid.capacity() || first + i >= count) {
+            ShowWindow(child, SW_HIDE);
+            continue;
+        }
+        const auto& item = items[results[first + i]];
+        if (page != Page::Folders) {
+            const auto system = builtinId(item.source);
+            IconSource source{system ? system : uint64_t(16 + i), serial + results[first + i], nullptr, 0,
+                              system ? std::wstring{} : item.source};
+            pictures.decorate(source, item.label);
+            if (!system || source.style == IconSource::Style::Pack) sources.push_back(std::move(source));
+        }
+        SetWindowTextW(child, item.label.c_str());
+        SetWindowPos(child, nullptr, px(16) + i % grid.columns * cellWidth, px(top) + i / grid.columns * cellHeight,
+                     cellWidth, cellHeight, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(child, nullptr, FALSE);
+    }
+    icons.update(sources, iconSize, GetTickCount64());
+    const auto button = [&](int id, const wchar_t* text) {
+        const auto child = GetDlgItem(window, id);
+        if (text) SetWindowTextW(child, text);
+        ShowWindow(child, text ? SW_SHOW : SW_HIDE);
+        InvalidateRect(child, nullptr, FALSE);
+    };
+    if (page == Page::Recent) {
+        button(primaryId, library.tracking ? L"停止并清空" : L"开启记录");
+        button(secondaryId, library.recent.empty() ? nullptr : L"清空记录");
+    } else if (page == Page::Folders) {
+        button(primaryId, trail.empty() ? L"＋ 添加堆栈" : L"返回上层");
+        button(secondaryId, trail.empty() ? (count ? L"移除所选" : nullptr) : L"刷新");
+    } else {
+        button(primaryId, nullptr);
+        button(secondaryId, nullptr);
+    }
+    EnableWindow(GetDlgItem(window, prevId), first > 0);
+    EnableWindow(GetDlgItem(window, nextId), first + grid.capacity() < count);
+    if (focus && IsChild(window, focus) && (!IsWindowVisible(focus) || !IsWindowEnabled(focus))) SetFocus(search);
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+void Launcher::paint(HDC dc) const
+{
+    const auto& c = theme::colors();
+    const int saved = SaveDC(dc);
+    const RECT client{0, 0, width, height};
+    SetDCBrushColor(dc, c.panel);
+    FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    {
+        using namespace visuals;
+        Graphics g(dc);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        const RectF bounds(.5f, .5f, float(width - 1), float(height - 1));
+        const RectF field(float(px(20)), float(px(56)), float(width - px(40)), float(px(44)));
+        edge(g, bounds, px(18) * 1.f, brush(c.outline), 1);
+        box(g, field, px(12) * 1.f, brush(c.card), brush(c.card));
+        edge(g, field, px(12) * 1.f, brush(c.accent, c.contrast ? 255 : 160), scale);
+    }
+    if (font) SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    const auto text = [&](const std::wstring& value, RECT rect, COLORREF ink, UINT flags = DT_LEFT) {
+        SetTextColor(dc, ink);
+        DrawTextW(dc, value.c_str(), -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | flags);
+    };
+    const auto heading = page == Page::Grid ? L"启动台" : page == Page::Search ? L"搜索应用" :
+                         page == Page::Folders ? L"文件夹堆栈" : L"最近使用";
+    text(heading, {px(24), px(12), px(115), px(47)}, c.accent);
+    std::wstring info = message;
+    if (info.empty()) {
+        if (page == Page::Folders) {
+            if (trail.empty()) info = results.empty() ? L"仅保存在本机" : items[results[current]].source;
+            else info = L"文件在资源管理器定位  ·  " + trail.back();
+        } else if (loading) info = L"正在读取本机应用…";
+        else if (page == Page::Recent) info = L"仅记录从琉境启动的应用，最多 16 条";
+        else info = std::to_wstring(results.size()) + L" 个应用  ·  方向键选择  ·  Enter 启动";
+    }
+    text(info, {px(119), px(12), width - px(87), px(47)}, message.empty() ? c.secondary : c.destructive);
+    if (results.empty()) {
+        std::wstring empty = L"没有匹配项";
+        if (!GetWindowTextLengthW(search)) {
+            if (page == Page::Folders) empty = trail.empty() ? L"添加本地文件夹，快速浏览其中的内容" : L"没有可显示的项目";
+            else if (page == Page::Recent) empty = library.tracking ? L"还没有可用的记录" : L"最近使用已关闭。开启后仅在本机加密保存。";
+        }
+        text(empty, {px(18), px(top), width - px(18), height - px(bottom)}, c.secondary, DT_CENTER);
+    }
+    const auto n = grid.pages(int(results.size()));
+    const auto index = n ? current / grid.capacity() + 1 : 0;
+    text(std::to_wstring(index) + L" / " + std::to_wstring(n),
+         {px(16), height - px(48), width - px(159), height - px(14)}, c.secondary, DT_RIGHT);
+    if (page == Page::Grid || page == Page::Search)
+        text(L"PgUp / PgDn 翻页  ·  Esc 关闭", {px(24), height - px(48), width - px(255), height - px(14)}, c.secondary);
+    RestoreDC(dc, saved);
+}
+
+void Launcher::draw(const DRAWITEMSTRUCT& item) const
+{
+    const auto& c = theme::colors();
+    const auto dc = item.hDC;
+    const auto saved = SaveDC(dc);
+    auto r = item.rcItem;
+    SetDCBrushColor(dc, c.panel);
+    FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    const int offset = int(item.CtlID) - firstTile;
+    const int index = current / grid.capacity() * grid.capacity() + offset;
+    const bool tile = offset >= 0 && index < int(results.size());
+    const bool active = (item.itemState & (ODS_FOCUS | ODS_SELECTED)) || (tile && index == current);
+    const bool down = (item.itemState & ODS_SELECTED) != 0;
+    const auto fill = down ? c.press : active ? c.selection : c.card;
+    if (active || !tile) {
+        using namespace visuals;
+        Graphics g(dc);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        RectF card(2.f, 2.f, float(r.right - 4), float(r.bottom - 4));
+        box(g, card, px(10) * 1.f, brush(fill), brush(fill));
+        if (active || c.contrast) edge(g, card, px(10) * 1.f, brush(c.accent), scale);
+    }
+    wchar_t label[260]{};
+    GetWindowTextW(item.hwndItem, label, ARRAYSIZE(label));
+    UINT flags = DT_CENTER;
+    if (tile) {
+        const auto record = results[index];
+        const auto& entry = items[record];
+        const bool list = page == Page::Search;
+        const int x = list ? px(14) : (r.right - iconSize) / 2;
+        const int y = (r.bottom - iconSize - (list ? 0 : px(24))) / 2;
+        Tile image;
+        image.app = page == Page::Folders ? (record < folders ? 1 : 3) : builtinId(entry.source);
+        if (page != Page::Folders) image.icon = icons.find(image.app ? image.app : uint64_t(16 + offset));
+        paintGlyph(dc, {x, y, x + iconSize, y + iconSize}, image);
+        if (list) { r.left = x + iconSize + px(15); flags = DT_LEFT; }
+        else { r.top = y + iconSize + px(3); r.bottom = r.top + px(23); }
+    }
+    InflateRect(&r, -px(6), 0);
+    SetBkMode(dc, TRANSPARENT);
+    if (font) SelectObject(dc, font);
+    SetTextColor(dc, (item.itemState & ODS_DISABLED) ? c.muted : active && c.contrast ?
+                    GetSysColor(COLOR_HIGHLIGHTTEXT) : c.text);
+    DrawTextW(dc, label, -1, &r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    RestoreDC(dc, saved);
+}
+
+void Launcher::choose(int index)
+{
+    if (index < 0 || index >= int(results.size())) return;
+    const auto record = results[index];
+    const auto item = items[record];
+    if (page != Page::Folders) {
+        close(true);
+        choice = item;
+        SendMessageW(owner, selected, 0, 0);
+        choice.reset();
+    } else if (record < folders) {
+        trail.push_back(item.source);
+        refreshing = true;
+        SetWindowTextW(search, L"");
+        refreshing = false;
+        rebuild();
+        SetFocus(search);
+    } else if (!trail.empty()) {
+        const auto directoryPath = trail.back();
+        close(true);
+        if (!revealFile(directoryPath, item.source) && IsWindowVisible(owner))
+            MessageBoxW(owner, L"此文件已变动或无法在资源管理器中定位。", L"琉境 · 文件夹堆栈", MB_ICONINFORMATION);
+    }
+}
+
+void Launcher::pageBy(int delta)
+{
+    if (results.empty()) return;
+    const int pageIndex = current / grid.capacity();
+    const int next = std::clamp(pageIndex + delta, 0, grid.pages(int(results.size())) - 1);
+    if (next == pageIndex) return;
+    const bool focused = GetDlgCtrlID(GetFocus()) >= firstTile;
+    display(next * grid.capacity());
+    if (focused) SetFocus(GetDlgItem(window, firstTile));
+}
+
+void Launcher::command(int id)
+{
+    if (id >= firstTile && id < firstTile + grid.capacity()) {
+        choose(current / grid.capacity() * grid.capacity() + id - firstTile);
+    } else if (id == closeId) close(true);
+    else if (id == prevId || id == nextId) pageBy(id == nextId ? 1 : -1);
+    else if (id == primaryId || id == secondaryId) {
+        auto next = library;
+        if (page == Page::Recent) {
+            if (id == primaryId) next.tracking = !next.tracking;
+            next.recent.clear();
+        } else if (page == Page::Folders) {
+            if (!trail.empty()) {
+                if (id == primaryId) {
+                    trail.pop_back();
+                    refreshing = true;
+                    SetWindowTextW(search, L"");
+                    refreshing = false;
+                }
+                rebuild();
+                SetFocus(search);
+                return;
+            }
+            if (id == primaryId) {
+                modal = true;
+                auto path = pickFolder(window, L"添加一个本地文件夹到堆栈");
+                modal = false;
+                if (path.empty() || !visible()) return;
+                if (!next.addFolder(path)) {
+                    message = L"仅限不重复的本地文件夹，最多 12 个";
+                    InvalidateRect(window, nullptr, FALSE);
+                    return;
+                }
+            } else {
+                if (results.empty()) return;
+                next.folders.erase(next.folders.begin() + results[current]);
+            }
+        } else return;
+        if (commit(std::move(next))) {
+            refreshing = true;
+            SetWindowTextW(search, L"");
+            refreshing = false;
+            rebuild();
+            SetFocus(search);
+        }
+    }
+}
+
+bool Launcher::key(HWND child, WPARAM w, LPARAM l)
+{
+    if (composing || modal) return false;
+    const int id = GetDlgCtrlID(child);
+    const bool repeat = (l & (1LL << 30)) != 0;
+    if (w == VK_ESCAPE) { close(true); return true; }
+    if (w == VK_F4 || w == VK_F6) {
+        if (!repeat) {
+            close(true);
+            SendMessageW(owner, WM_KEYDOWN, w, l);
+        }
+        return true;
+    }
+    if (w == VK_TAB) {
+        const auto next = GetNextDlgTabItem(window, child, GetKeyState(VK_SHIFT) < 0);
+        if (next) SetFocus(next);
+        return true;
+    }
+    if (w == VK_RETURN) {
+        if (!repeat) {
+            if (child == search) choose(current);
+            else command(id);
+        }
+        return true;
+    }
+    if (w == 'F' && GetKeyState(VK_CONTROL) < 0) {
+        SetFocus(search);
+        SendMessageW(search, EM_SETSEL, 0, -1);
+        return true;
+    }
+    if (w == VK_NEXT || w == VK_PRIOR) { pageBy(w == VK_NEXT ? 1 : -1); return true; }
+    if (w == VK_BACK && child != search && page == Page::Folders && !trail.empty()) {
+        command(primaryId);
+        return true;
+    }
+    if (w < VK_LEFT || w > VK_DOWN || results.empty()) return false;
+    if (child == search && (w == VK_LEFT || w == VK_RIGHT) && GetWindowTextLengthW(search)) return false;
+    if (child != search && id < firstTile) return false;
+    const int next = grid.move(current, int(results.size()), (w == VK_RIGHT) - (w == VK_LEFT),
+                                (w == VK_DOWN) - (w == VK_UP));
+    if (next != current) display(next);
+    if (child != search) SetFocus(GetDlgItem(window, firstTile + current % grid.capacity()));
+    return true;
+}
+
+LRESULT CALLBACK Launcher::childProc(HWND child, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data)
+{
+    auto& panel = *reinterpret_cast<Launcher*>(data);
+    if (msg == WM_IME_STARTCOMPOSITION) panel.composing = true;
+    if (msg == WM_IME_ENDCOMPOSITION) panel.composing = false;
+    if (msg == WM_KEYDOWN && panel.visible() && panel.key(child, w, l)) return 0;
+    if (msg == WM_CHAR && !panel.composing && (w == VK_RETURN || w == VK_ESCAPE || w == VK_TAB)) return 0;
+    if (msg == WM_MOUSEWHEEL) return SendMessageW(panel.window, msg, w, l);
+    if (msg == WM_SETFOCUS && GetDlgCtrlID(child) >= firstTile && panel.visible() && !panel.refreshing) {
+        const auto index = panel.current / panel.grid.capacity() * panel.grid.capacity() + GetDlgCtrlID(child) - firstTile;
+        if (index != panel.current && index < int(panel.results.size())) {
+            const int previous = panel.current;
+            panel.current = index;
+            InvalidateRect(GetDlgItem(panel.window, firstTile + previous % panel.grid.capacity()), nullptr, FALSE);
+            InvalidateRect(panel.window, nullptr, FALSE);
+        }
+    }
+    return DefSubclassProc(child, msg, w, l);
+}
+
+LRESULT CALLBACK Launcher::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
+{
+    if (msg == WM_NCCREATE) {
+        auto create = reinterpret_cast<CREATESTRUCTW*>(l);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    const auto panel = reinterpret_cast<Launcher*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!panel) return DefWindowProcW(hwnd, msg, w, l);
+    auto& p = *panel;
+    switch (msg) {
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        p.window = p.search = nullptr;
+        break;
+    case WM_ERASEBKGND: return 1;
+    case WM_CLOSE: p.close(true); return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE && p.visible() && !p.modal) p.close();
+        return 0;
+    case WM_MOUSEWHEEL:
+        p.wheel += GET_WHEEL_DELTA_WPARAM(w);
+        if (const auto steps = p.wheel / WHEEL_DELTA) p.pageBy(-steps);
+        p.wheel %= WHEEL_DELTA;
+        return 0;
+    case WM_COMMAND:
+        if (!p.visible() || p.refreshing || p.modal) return 0;
+        if (LOWORD(w) == queryId && HIWORD(w) == EN_CHANGE) p.filter();
+        else if (HIWORD(w) == BN_CLICKED && l && GetDlgItem(hwnd, LOWORD(w)) == reinterpret_cast<HWND>(l))
+            p.command(LOWORD(w));
+        return 0;
+    case WM_CTLCOLOREDIT: {
+        const auto dc = reinterpret_cast<HDC>(w);
+        const auto& colors = theme::colors();
+        SetTextColor(dc, colors.text);
+        SetBkColor(dc, colors.card);
+        SetDCBrushColor(dc, colors.card);
+        return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+    }
+    case WM_DRAWITEM:
+        if (l) p.draw(*reinterpret_cast<const DRAWITEMSTRUCT*>(l));
+        return TRUE;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        const auto dc = BeginPaint(hwnd, &ps);
+        p.paint(dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case IconCache::ready:
+        if (p.visible()) {
+            p.icons.update(p.sources, p.iconSize, GetTickCount64());
+            const int first = p.current / p.grid.capacity() * p.grid.capacity();
+            for (int i = 0; i < p.grid.capacity() && first + i < int(p.results.size()); ++i)
+                InvalidateRect(GetDlgItem(hwnd, firstTile + i), nullptr, FALSE);
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, w, l);
+}
+
+} // namespace vitra::dock

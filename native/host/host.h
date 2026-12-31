@@ -23,6 +23,8 @@ struct VgHost {
         std::optional<VgDockScene> scene;
         std::array<uint32_t, 16> edits{};
         std::map<uint64_t, VgDockPin> bindings;
+        VgDockPin archived{};
+        ~Dock() { SecureZeroMemory(&archived, sizeof(archived)); }
         size_t pending{};
         bool changed{}, rollback{}, activityPending{};
     };
@@ -37,6 +39,8 @@ struct VgHost {
     bool propose(const VgDockPin& pin);
     int readPin(uint64_t app, VgDockPin& out);
     int forgetPin(uint64_t app);
+    int archivePin(uint64_t app);
+    int restorePin(uint64_t app, VgDockPin& out);
     static constexpr UINT dispatch = WM_APP + 13;
     void start();
     void attach(HWND input);

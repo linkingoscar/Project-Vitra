@@ -309,10 +309,11 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
                    saved.find("\"transparency\": 0.625") != std::string::npos;
         }, "first Apply did not commit JSON and close the editor");
         if (dock) {
-            require(app.layout(true) && saved.find("\"version\": 3") != std::string::npos &&
+            require(app.layout(true) && saved.find("\"version\": 4") != std::string::npos &&
+                    saved.find("\"edge\": 0") != std::string::npos &&
                     saved.find("\"theme\": 1") != std::string::npos &&
                     saved.find("\"intensity\": 68") != std::string::npos &&
-                    saved.find("\"visibility\": 0") != std::string::npos, "Dock settings missing in v3");
+                    saved.find("\"visibility\": 0") != std::string::npos, "Dock settings missing in v4");
         }
 
         editor = app.open(first);
@@ -535,12 +536,152 @@ void recovery(const wchar_t* exe, const fs::path& dir)
     fs::remove(config.wstring() + L".lock");
 }
 
+void session(const wchar_t* exe, const fs::path& dir)
+{
+    require(fs::create_directory(dir) && SetEnvironmentVariableW(L"VITRA_SYNTHETIC_RECOVERY", L"1") &&
+            SetEnvironmentVariableW(L"VITRA_TEST_ALLOW_REVEAL", L"2"), "isolate opt-in grant");
+    Host app(exe, true);
+    app.start(895);
+    HWND panel = app.panel;
+    const auto value = [&](PCWSTR name) { return reinterpret_cast<UINT_PTR>(GetPropW(panel, name)); };
+    const auto mark = [&](PCWSTR name, UINT_PTR n = 1) {
+        require(SetPropW(panel, name, reinterpret_cast<HANDLE>(n)), "mark synthetic event");
+    };
+    const auto retired = [&] {
+        DWORD affinity{};
+        return !app.visible(app.surface) &&
+            (!GetWindowDisplayAffinity(panel, &affinity) || affinity == WDA_NONE);
+    };
+    const auto prompts = [&] { return value(L"TestConsentRequests"); };
+    const auto reads = [&] { return value(L"TestFrameReads"); };
+    const auto pauseCheck = [&] {
+        app.wait(retired, "old worker not retired");
+        const auto before = reads();
+        Sleep(300);
+        require(retired() && reads() == before, "frames continued while stopped");
+    };
+    auto editor = app.open(895);
+    const auto dispersion = GetDlgItem(editor, Editor::Dispersion);
+    slide(editor, Editor::Dispersion, 338);
+    for (int ticks : {249, 250, 500, 45}) {
+        slide(editor, Editor::Blur, ticks);
+        require(!!IsWindowEnabled(dispersion) == (ticks < 250) && send(dispersion, TBM_GETPOS) == 338,
+                "dispersion threshold lost value or failed to update");
+    }
+    slide(editor, Editor::Refraction, 0);
+    require(!IsWindowEnabled(dispersion), "zero refraction left dispersion active");
+    slide(editor, Editor::Refraction, 190);
+    send(GetDlgItem(editor, Editor::DockPage), BM_CLICK);
+    MONITORINFO info{sizeof(info)};
+    require(GetMonitorInfoW(MonitorFromWindow(panel, MONITOR_DEFAULTTONULL), &info), "work area");
+    for (int edge : {1, 3, 0, 2}) {
+        send(GetDlgItem(editor, Editor::EdgeBottom + edge), BM_CLICK);
+        app.wait([&] {
+            RECT p{};
+            const auto& a = info.rcWork;
+            if (!GetWindowRect(panel, &p) || !app.showing(895)) return false;
+            if (((p.bottom - p.top) > (p.right - p.left)) != (edge >= 2)) return false;
+            const LONG gaps[]{a.bottom - p.bottom, p.top - a.top, p.left - a.left, a.right - p.right};
+            return gaps[edge] >= 0 && gaps[edge] < MulDiv(48, GetDpiForWindow(panel), 96);
+        }, "edge preview misplaced or stale");
+    }
+    mark(L"TestDockEdge", 3);
+    send(GetDlgItem(editor, Editor::Thumbnails), BM_CLICK);
+    send(GetDlgItem(editor, Editor::AutoHide), BM_CLICK);
+    post(GetDlgItem(editor, Editor::Apply), BM_CLICK, 0);
+    const auto file = dir / L"dock-materials.json";
+    app.wait([&] { return !app.visible(Editor::className) && value(L"TestSavedVisibility") == 2; },
+             "save edge and auto hide");
+    const auto saved = readProfile(file);
+    require(saved.find("\"edge\": 2") != saved.npos && saved.find("\"window_behavior\": 2") != saved.npos,
+            "edge or window interaction not persisted");
+    send(panel, WM_KEYDOWN, '2');
+    app.wait([&] { return app.showing(670); }, "choose frost");
+    const auto hide = [&] {
+        RemovePropW(panel, L"TestDockEdge");
+        app.wait([&] { return !IsWindowVisible(panel); }, "auto-hide failed");
+        pauseCheck();
+    };
+    hide();
+    const auto before = reads();
+    mark(L"TestDockEdge", 3);
+    app.wait([&] { return app.showing(670) && reads() > before; }, "edge did not restart frost");
+    mark(L"TestFullscreen");
+    app.wait([&] { return !IsWindowVisible(panel); }, "fullscreen did not hide Dock");
+    pauseCheck();
+    RemovePropW(panel, L"TestFullscreen");
+    app.wait([&] { return app.showing(670); }, "fullscreen resume");
+    mark(L"TestDeviceRemoved");
+    const auto last = reads();
+    app.wait([&] { return !value(L"TestDeviceRemoved") && app.showing(670) && reads() > last; },
+             "one-shot device rebuild");
+    require(prompts() == 1, "opt-in asked again");
+    hide();
+    send(panel, WM_KEYDOWN, '3');
+    mark(L"TestDockEdge", 3);
+    app.wait([&] { return IsWindowVisible(panel); }, "reveal after stop");
+    pauseCheck();
+    require(prompts() == 1, "revoke led to prompt");
+    send(panel, WM_KEYDOWN, '1');
+    app.wait([&] { return app.showing(895) && prompts() == 2; }, "stop did not revoke");
+    send(panel, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK);
+    send(panel, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK);
+    pauseCheck();
+    require(prompts() == 2, "unlock acquired consent");
+    send(panel, WM_KEYDOWN, '1');
+    app.wait([&] { return app.showing(895) && prompts() == 3; }, "lock did not revoke");
+    send(panel, WM_KEYDOWN, VK_F4);
+    send(panel, WM_KEYDOWN, '2');
+    pauseCheck();
+    send(panel, WM_KEYDOWN, VK_F4);
+    pauseCheck();
+    require(prompts() == 3, "presentation reused grant");
+    post(panel, WM_CLOSE, 0);
+    require(WaitForSingleObject(app.child.hProcess, 5000) == WAIT_OBJECT_0, "session exit");
+    // Start a different process with the narrower option. A valid profile
+    // must never be enough to recreate the previous process's broader grant.
+    require(SetEnvironmentVariableW(L"VITRA_TEST_ALLOW_REVEAL", L"1"), "narrow policy");
+    Host reveal(exe, true);
+    reveal.start(895);
+    panel = reveal.panel;
+    mark(L"TestDockEdge", 3);
+    editor = reveal.open(895);
+    send(GetDlgItem(editor, Editor::DockPage), BM_CLICK);
+    require(send(GetDlgItem(editor, Editor::EdgeLeft), BM_GETCHECK) == BST_CHECKED &&
+            send(GetDlgItem(editor, Editor::Thumbnails), BM_GETCHECK) == BST_CHECKED,
+            "new process did not restore side and window policy");
+    send(GetDlgItem(editor, Editor::Avoid), BM_CLICK);
+    post(GetDlgItem(editor, Editor::Apply), BM_CLICK, 0);
+    reveal.wait([&] { return !reveal.visible(Editor::className) && value(L"TestSavedVisibility") == 3; },
+                "maximized avoidance not saved");
+    RemovePropW(panel, L"TestDockEdge");
+    mark(L"TestMaximized");
+    reveal.wait([&] { return !IsWindowVisible(panel) && !reveal.visible(reveal.surface); },
+                "maximized window did not trigger stop");
+    const auto pausedAt = reads();
+    RemovePropW(panel, L"TestMaximized");
+    reveal.wait([&] { return reveal.showing(895) && reads() > pausedAt; }, "maximized avoidance did not resume");
+    mark(L"TestFullscreen");
+    reveal.wait([&] { return !IsWindowVisible(panel) && !reveal.visible(reveal.surface); }, "fullscreen stop");
+    RemovePropW(panel, L"TestFullscreen");
+    reveal.wait([&] { return IsWindowVisible(panel); }, "fullscreen release");
+    const auto frozen = reads();
+    Sleep(500);
+    require(frozen == reads() && !reveal.visible(reveal.surface) && prompts() == 1, "narrow grant covered fullscreen");
+    reveal.close();
+    std::puts("Dock reveal policy: restart, maximized avoidance and fullscreen isolation passed");
+    fs::remove(file);
+    fs::remove(file.wstring() + L".bak");
+    fs::remove(file.wstring() + L".lock");
+    std::puts("Dock session: blur gating, four edges, new frost frames, fullscreen, device, stop, lock and presentation passed");
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv)
 {
     const bool recover = argc == 3 && !lstrcmpW(argv[2], L"--recovery");
-    if (argc != 5 && !recover) return 2;
+    const bool optIn = argc == 3 && !lstrcmpW(argv[2], L"--session");
+    if (argc != 5 && !recover && !optIn) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
@@ -549,8 +690,9 @@ int wmain(int argc, wchar_t** argv)
         require(fs::create_directory(root) && SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()),
                 "could not isolate material profiles");
         const auto settings = root / L"Vitra";
-        if (recover) {
-            recovery(argv[1], settings);
+        if (recover || optIn) {
+            if (recover) recovery(argv[1], settings);
+            else session(argv[1], settings);
             fs::remove(settings);
             fs::remove(root);
             return 0;

@@ -10,7 +10,8 @@ namespace vitra::dock {
 
 enum class Action { Window, Pin, New, Apps, Browse, Index, Refresh, Select, Running, Clear, Frost, Pause,
                     Focus, Quit, More, Previous, Visibility, Tray, Settings, MaterialEditor, UndoMaterial,
-                    Presentation, RetryGlass };
+                    Presentation, RetryGlass, Launchpad, Spotlight, Folders, Recents, Displays,
+                    IconPack, UndoPins, Minimize };
 struct Row {
     std::wstring text;
     Action action;
@@ -25,7 +26,8 @@ public:
     HWND window{};
     int anchor{};
     bool create(HWND owner);
-    void show(std::vector<Row> items, int x, int bottom, RECT work, float dpi);
+    void show(std::vector<Row> items, int x, int y, RECT work, float dpi,
+              std::optional<lume_dock::Edge> dockEdge = {});
     void close(bool returnFocus = false);
     Row chosen{};
 

@@ -6,13 +6,15 @@
 
 namespace vitra {
 // Production asks the user. The test host links a scripted answer with its synthetic source.
-bool confirmCapture(HWND input);
+enum class CaptureGrant { Denied, Once, Reveal, Session };
+CaptureGrant confirmCapture(HWND input);
 std::wstring pickProgram(HWND input);
 bool confirmPin(HWND input, const std::wstring& review);
 // Synthetic tests can exercise edge reveal without moving the system cursor.
 bool dockPointer(HWND input, POINT& point);
 bool scriptedDockMotion(HWND input);
 bool scriptedFullscreen(HWND input);
+bool scriptedMaximized(HWND input);
 void observeDockFrame(HWND input, bool dragging);
 void observeMaterial(HWND input, float transparency);
 void observeStyle(HWND input, uint32_t iconDip);

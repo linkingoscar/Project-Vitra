@@ -155,12 +155,52 @@ bool applicationIcon(Graphics& g, const atrium::IconImage& icon)
     return image.GetLastStatus() == Ok && g.DrawImage(&image, RectF(0, 0, 48, 48)) == Ok;
 }
 
-void paintTile(Graphics& g, const Art& art, int index, RECT r, int height, float scale)
+void glyph(Graphics& g, const Tile& tile)
+{
+    // The icon cache also carries user overrides for built-in launchers.
+    if (applicationIcon(g, tile.icon)) return;
+    switch (tile.app) {
+    case 1: folder(g); break;
+    case 2: browser(g); break;
+    case 3: notebook(g); break;
+    case 4: calculator(g); break;
+    case 5: palette(g); break;
+    case 6: settings(g); break;
+    case 7: console(g); break;
+    case 8: chart(g); break;
+    default:
+        box(g, {3, 3, 42, 42}, 11, ink(0xb4a7ff), ink(0x5446c0));
+        for (float u : {16.f, 32.f})
+            for (float v : {16.f, 32.f}) disc(g, u, v, 5, ink(0xffffff, 233));
+    }
+}
+
+void badge(Graphics& g, const Tile& tile, RECT r, float scale)
+{
+    if (tile.count < 2 && !tile.attention) return;
+    const auto& c = theme::colors();
+    const auto fill = tile.attention ? c.destructive : c.accent;
+    const auto label = tile.count < 2 ? std::wstring(L"!") :
+                       tile.count > 99 ? std::wstring(L"99+") : std::to_wstring(tile.count);
+    const float h = 17 * scale, w = h + 6 * scale * (label.size() - 1);
+    const RectF bounds(r.right - w + scale, r.top - scale, w, h);
+    box(g, bounds, h / 2, brush(fill), brush(fill));
+    edge(g, bounds, h / 2, brush(c.panel), 1.5f * scale);
+    const SolidBrush text(brush(c.contrast ? c.panel : theme::luminance(fill) < 128 ? RGB(255,255,255) : RGB(8,18,42)));
+    const Font font(FontFamily::GenericSansSerif(), 11.5f * scale, FontStyleBold, UnitPixel);
+    StringFormat format;
+    format.SetAlignment(StringAlignmentCenter);
+    format.SetLineAlignment(StringAlignmentCenter);
+    format.SetFormatFlags(StringFormatFlagsNoWrap);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    g.DrawString(label.c_str(), -1, &font, bounds, &format, &text);
+}
+
+void paintTile(Graphics& g, const Art& art, int index, RECT r, const atrium::EdgeFrame& frame, float scale)
 {
     const bool system = index == int(art.tiles.size());
     const Tile* tile = system ? nullptr : &art.tiles[index];
     const float x = float(r.left), y = float(r.top), size = float(r.right - r.left);
-    const float cx = x + size * 0.5f;
     const auto saved = g.Save();
     g.TranslateTransform(x, y);
     g.ScaleTransform(size / 48, size / 48);
@@ -177,36 +217,25 @@ void paintTile(Graphics& g, const Art& art, int index, RECT r, int height, float
             ink(0x0a1635, 6), ink(0x09132b, 38 - i*8));
     }
     if (system) menu(g, art);
-    else switch (tile->app) {
-        case 1: folder(g); break;
-        case 2: browser(g); break;
-        case 3: notebook(g); break;
-        case 4: calculator(g); break;
-        case 5: palette(g); break;
-        case 6: settings(g); break;
-        case 7: console(g); break;
-        case 8: chart(g); break;
-        default:
-            if (!applicationIcon(g, tile->icon)) {
-                box(g, {3, 3, 42, 42}, 11, ink(0xb4a7ff), ink(0x5446c0));
-                for (float u : {16.f, 32.f})
-                    for (float v : {16.f, 32.f}) disc(g, u, v, 5, ink(0xffffff, 233));
-            }
-    }
+    else glyph(g, *tile);
     g.Restore(saved);
-    if (!tile || (!tile->count && !tile->active)) return;
-    const float bottom = height - 9 * scale;
+    if (!tile) return;
+    badge(g, *tile, r, scale);
+    if (!tile->count && !tile->active) return;
+    const auto logical = frame.FromArea(r);
+    const float cx = (logical.left + logical.right) * .5f;
+    const auto marker = [&](float offset) {
+        return frame.ToArea(D2D1_POINT_2F{cx + offset * scale, frame.Across() - 9 * scale});
+    };
     const auto& c = theme::colors();
     if (tile->active) {
-        line(g, cx - 6*scale, bottom, cx + 6*scale, bottom, 5.8f*scale, brush(c.card, 218));
-        line(g, cx - 6*scale, bottom, cx + 6*scale, bottom, 3.3f*scale, brush(c.accent));
+        const auto a = marker(-6), b = marker(6);
+        line(g, a.x, a.y, b.x, b.y, 5.8f*scale, brush(c.card, 218));
+        line(g, a.x, a.y, b.x, b.y, 3.3f*scale, brush(c.accent));
     } else {
-        const bool multi = tile->count > 1;
-        for (int i = 0; i < (multi ? 2 : 1); ++i) {
-            const float dot = cx + (multi ? (i ? 3.6f : -3.6f)*scale : 0);
-            disc(g, dot, bottom, 3*scale, brush(c.panel, 204));
-            disc(g, dot, bottom, 1.9f*scale, brush(c.text, 244));
-        }
+        const auto dot = marker(0);
+        disc(g, dot.x, dot.y, 3*scale, brush(c.panel, 204));
+        disc(g, dot.x, dot.y, 1.9f*scale, brush(c.text, 244));
     }
 }
 
@@ -219,8 +248,9 @@ void bubble(Graphics& g, int width, int height, float scale, const Art& art)
         ? art.tiles[index].label.c_str() : !art.live ? L"Vitra · 纯色" :
         art.frost ? L"Vitra · 磨砂" : L"Vitra · 清透";
     if (!*label) return;
-    const RECT tile = tileRect(index, width, height, scale, art);
-    const float anchor = notice ? width * 0.5f : (tile.left + tile.right) * 0.5f;
+    const atrium::EdgeFrame frame(layout::barEdge(art.metrics.edge), RECT{0, 0, width, height});
+    const auto tile = frame.FromArea(tileRect(index, width, height, scale, art));
+    const float anchor = notice ? frame.Along() * 0.5f : (tile.left + tile.right) * 0.5f;
     FontFamily family(L"Microsoft YaHei UI");
     Font font(family.IsAvailable() ? &family : FontFamily::GenericSansSerif(),
               13.5f * scale, FontStyleRegular, UnitPixel);
@@ -232,11 +262,16 @@ void bubble(Graphics& g, int width, int height, float scale, const Art& art)
     RectF measured{};
     g.MeasureString(label, -1, &font, PointF(0, 0), &format, &measured);
     const float margin = 4 * scale;
-    const float w = std::min({std::ceil(measured.Width + 22*scale), 320*scale, width - margin*2});
-    if (w <= 0) return;
-    const float x = std::clamp(anchor - w*0.5f, margin, std::max(margin, width - w - margin));
-    const float y = height - (art.metrics.body() + (notice ? 52 : 55)) * scale;
+    const bool side = layout::vertical(art.metrics.edge);
+    const float inner = frame.Across() - (art.metrics.body() + (notice ? 21 : 24)) * scale;
+    const float room = side ? inner - margin : width - margin * 2;
+    const float w = std::min({std::ceil(measured.Width + 22*scale), 320*scale, room});
     const float h = 31 * scale;
+    if (w <= 12 * scale || inner < (side ? w : h)) return;
+    const float length = side ? h : w;
+    const float start = std::clamp(anchor - length * .5f, margin, std::max(margin, frame.Along() - length - margin));
+    const auto position = frame.ToArea(D2D1_RECT_F{start, inner - (side ? w : h), start + length, inner});
+    const float x = position.left, y = position.top;
     const auto& c = theme::colors();
     if (!c.contrast) box(g, {x, y+2*scale, w, h}, 11*scale, ink(0x09142d, 50), ink(0x09142d, 73));
     const RectF bounds(x, y, w, h);
@@ -248,13 +283,30 @@ void bubble(Graphics& g, int width, int height, float scale, const Art& art)
 }
 } // namespace
 
+void paintGlyph(HDC dc, RECT rect, const Tile& tile)
+{
+    if (!dc || IsRectEmpty(&rect)) return;
+    const float scale = std::min(rect.right - rect.left, rect.bottom - rect.top) / 48.f;
+    Gdiplus::Graphics g(dc);
+    g.SetPageUnit(Gdiplus::UnitPixel);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    const auto saved = g.Save();
+    g.TranslateTransform(float(rect.left), float(rect.top));
+    g.ScaleTransform(scale, scale);
+    glyph(g, tile);
+    g.Restore(saved);
+    badge(g, tile, rect, scale);
+}
+
 RECT tileRect(int index, int width, int height, float scale, const Art& art)
 {
     const int count = int(art.tiles.size());
     if (index < 0 || index > count || !std::isfinite(scale) || scale <= 0) return {};
     const auto& m = art.metrics;
-    double cx = layout::centerX(index, count, width, scale, m);
-    double cy = height - m.baseline() * scale;
+    const atrium::EdgeFrame frame(layout::barEdge(m.edge), RECT{0, 0, width, height});
+    double cx = layout::centerX(index, count, int(frame.Along()), scale, m);
+    double cy = frame.Across() - m.baseline() * scale;
     double size = m.icon;
     const auto row = art.row.tiles();
     if (index == count) {
@@ -264,7 +316,7 @@ RECT tileRect(int index, int width, int height, float scale, const Art& art)
         const auto& tile = row[index];
         size = tile.size;
         cx = (tile.left + size * .5) * scale;
-        cy = height + (tile.top + size * .5 - m.body()) * scale;
+        cy = frame.Across() + (tile.top + size * .5 - m.body()) * scale;
     }
     // Keep the hit target and wave intact. The press follows the moving tile
     // in the reorder preview, then rebounds on its own slot after a click.
@@ -272,7 +324,7 @@ RECT tileRect(int index, int width, int height, float scale, const Art& art)
     if (index == button) size *= 1.f - .09f * art.pressDepth.value;
     const auto extent = std::max(1L, std::lround(size * scale));
     const auto left = std::lround(cx - extent*0.5f), top = std::lround(cy - extent*0.5f);
-    return {left, top, left + extent, top + extent};
+    return frame.ToArea(RECT{left, top, left + extent, top + extent});
 }
 
 void Art::trackPixels(float dpi)
@@ -289,8 +341,9 @@ void Art::trackPixels(float dpi)
     previous.hovered = hovered;
     previous.focused = focused;
     previous.pressed = pressed;
-    const int width = std::lround((layout::ends + metrics.pitch() * count) * dpi);
-    const auto height = layout::overlayHeight(dpi, metrics);
+    int width = std::lround((layout::ends + metrics.pitch() * count) * dpi);
+    int height = layout::overlayHeight(dpi, metrics);
+    if (layout::vertical(metrics.edge)) std::swap(width, height);
     for (int i = 0; i <= count; ++i) {
         const auto next = tileRect(i, width, height, dpi, *this);
         auto& prior = previous.bounds[i];
@@ -309,12 +362,19 @@ void paintArt(void* pixels, int width, int height, float scale, const Art& art)
     g.SetPageUnit(UnitPixel);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-    const float x = width - layout::dividerInset * scale, y = height - art.metrics.baseline() * scale;
+    const atrium::EdgeFrame frame(layout::barEdge(art.metrics.edge), RECT{0, 0, width, height});
+    const float x = frame.Along() - layout::dividerInset * scale;
+    const float y = frame.Across() - art.metrics.baseline() * scale;
+    const auto divider = [&](float along, float weight, Color color) {
+        const auto a = frame.ToArea(D2D1_POINT_2F{along, y - 19 * scale});
+        const auto b = frame.ToArea(D2D1_POINT_2F{along, y + 19 * scale});
+        line(g, a.x, a.y, b.x, b.y, weight, color);
+    };
     const auto& c = theme::colors();
-    line(g, x, y-19*scale, x, y+19*scale, 2*scale, brush(c.text, 106));
-    line(g, x+scale, y-19*scale, x+scale, y+19*scale, scale, brush(c.panel, 178));
+    divider(x, 2 * scale, brush(c.text, 106));
+    divider(x + scale, scale, brush(c.panel, 178));
     for (int i = 0; i <= int(art.tiles.size()); ++i)
-        paintTile(g, art, i, tileRect(i, width, height, scale, art), height, scale);
+        paintTile(g, art, i, tileRect(i, width, height, scale, art), frame, scale);
     bubble(g, width, height, scale, art);
 }
 
