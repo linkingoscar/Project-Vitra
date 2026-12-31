@@ -21,7 +21,7 @@ using Image = std::vector<std::uint32_t>;
 
 constexpr int width = 780, height = 470;
 constexpr float scale = 1.25f;
-constexpr int bar = 580, body = 100, overlay = 193, left = (width - bar) / 2;
+constexpr int bar = 580, body = 100, overlay = 193, insetX = (width - bar) / 2;
 
 void require(bool pass, const char* reason)
 {
@@ -48,8 +48,10 @@ void glass(Lens& lens, ID3D11Texture2D* grid, int top, Image& out)
     g.scale = scale;
     g.dock = true;
     g.radiusDip = 27;
-    g.panel = {left, top, left + bar, top + body};
-    require(lens.drawDesktop(g, Material::Clear, grid), "glass present");
+    g.panel = {insetX, top, insetX + bar, top + body};
+    const VgCmd clear{sizeof(VgCmd), VG_SYNC, 1, 1, VG_ALLOW, VG_CLEAR,
+                      .895f, .045f, 19.f, .84f, .17f, 27.f, 21.f, .5f, 0xadd6ff};
+    require(lens.drawDesktop(g, Material::Clear, grid, clear), "glass present");
     const auto r = surfaceBounds(g);
     auto* target = lens.offscreen();
     require(target != nullptr, "no WARP texture");
@@ -87,7 +89,7 @@ void icons(Art& art, int top, Image& out)
     const auto end = layer.begin() + 60 * bar;
     const bool bubble = std::any_of(layer.begin(), end, [](auto pixel) { return pixel >> 24; });
     require(bubble == (art.hovered >= 0), "incorrect tooltip visibility");
-    over(out, left, top + body - overlay, bar, overlay, layer.data(), bar * 4);
+    over(out, insetX, top + body - overlay, bar, overlay, layer.data(), bar * 4);
 }
 
 void save(const Image& image)

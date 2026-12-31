@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 
@@ -62,16 +63,28 @@ void send(HWND window, UINT message, WPARAM w, LPARAM l)
             "Dock message timed out");
 }
 
-void exercise(const PROCESS_INFORMATION& child, bool synthetic)
+void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::filesystem::path& profile)
 {
     const DWORD pid = child.dwProcessId;
     HWND panel{}, art{}, surface{};
-    waitFor(child.hProcess, [&] {
-        panel = visible(pid, L"VitraDockPanel");
-        art = visible(pid, L"VitraDockArt");
-        surface = visible(pid, L"VitraDockSurface");
-        return panel && art && (!synthetic || surface);
-    }, "missing Dock layers");
+    try {
+        waitFor(child.hProcess, [&] {
+            panel = visible(pid, L"VitraDockPanel");
+            art = visible(pid, L"VitraDockArt");
+            surface = visible(pid, L"VitraDockSurface");
+            return panel && art && (!synthetic || surface);
+        }, "missing Dock layers");
+    } catch (...) {
+        // Only this child's status. Do not log the catalog or any other HWND.
+        wchar_t state[100]{};
+        char utf8[400]{};
+        if (panel) GetWindowTextW(panel, state, ARRAYSIZE(state));
+        WideCharToMultiByte(CP_UTF8, 0, state, -1, utf8, sizeof(utf8), nullptr, nullptr);
+        std::fprintf(stderr, "synthetic=%d panel=%d overlay=%d surface=%d prompts=%zu status=%s\n",
+            int(synthetic), !!panel, !!art, !!surface, panel ?
+            reinterpret_cast<size_t>(GetPropW(panel, L"TestConsentRequests")) : 0, utf8);
+        throw;
+    }
     // Let the UI thread finish positioning all layers before reading their bounds.
     send(panel, WM_NULL, 0, 0);
 
@@ -127,6 +140,22 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic)
     require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == (synthetic ? 1u : 0u),
             "unexpected synthetic consent count");
 
+    // Verify the complete UI -> Rust edit -> atomic commit path in this
+    // child's private profile. Never click a launcher as part of this test.
+    if (bar.right - bar.left >= MulDiv(216, height, 80)) {
+        auto order = profile / L"Vitra" / L"dock-v1.txt";
+        require(!std::filesystem::exists(order), "wrote settings without an edit");
+        const LPARAM second = MAKELPARAM(MulDiv(109, height, 80), height / 2);
+        send(panel, WM_LBUTTONDOWN, MK_LBUTTON, point);
+        send(panel, WM_MOUSEMOVE, MK_LBUTTON, second);
+        send(panel, WM_LBUTTONUP, 0, second);
+        waitFor(child.hProcess, [&] {
+            std::ifstream file(order);
+            int a{}, b{};
+            return (file >> a >> b) && a == 2 && b == 1;
+        }, "drag did not reorder pins");
+    }
+
     require(PostMessageW(panel, WM_CLOSE, 0, 0) != FALSE, "WM_CLOSE failed");
     DWORD code{};
     require(WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0 &&
@@ -153,7 +182,7 @@ void run(const wchar_t* path, bool synthetic)
                            &startup, &child) != FALSE, "Dock startup failed");
     CloseHandle(child.hThread);
     try {
-        exercise(child, synthetic);
+        exercise(child, synthetic, profile);
     } catch (...) {
         if (WaitForSingleObject(child.hProcess, 0) == WAIT_TIMEOUT) {
             TerminateProcess(child.hProcess, 1);
@@ -163,7 +192,11 @@ void run(const wchar_t* path, bool synthetic)
         throw;
     }
     CloseHandle(child.hProcess);
-    RemoveDirectoryW(profile.c_str()); // Only succeeds for an empty test directory.
+    const auto settings = profile / L"Vitra";
+    DeleteFileW((settings / L"dock-v1.txt").c_str());
+    DeleteFileW((settings / L"dock-v1.bak").c_str());
+    RemoveDirectoryW(settings.c_str());
+    RemoveDirectoryW(profile.c_str());
 }
 
 } // namespace

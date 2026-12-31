@@ -18,7 +18,9 @@ struct Row {
 class Menu {
 public:
     static constexpr UINT selected = WM_APP + 31;
+    static constexpr UINT dismissed = WM_APP + 34;
     HWND window{};
+    int anchor{};
     bool create(HWND owner);
     void show(std::vector<Row> list, int x, int bottom, RECT work, float dpi);
     void close(bool returnFocus = false);

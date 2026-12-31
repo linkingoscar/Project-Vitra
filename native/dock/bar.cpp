@@ -55,7 +55,7 @@ bool Bar::create()
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW |
         WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP,
-        0, 0, 1, 1, input, nullptr, wc.hInstance, nullptr);
+        0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
     dc = CreateCompatibleDC(nullptr);
     if (!overlay || !dc || !menu.create(input)) return false;
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
@@ -65,7 +65,17 @@ bool Bar::create()
 
 bool Bar::protect(DWORD affinity)
 {
-    const bool a = SetWindowDisplayAffinity(overlay, affinity) != FALSE;
+    bool a = SetWindowDisplayAffinity(overlay, affinity) != FALSE;
+    // Some compositors require affinity to be set before the first
+    // UpdateLayeredWindow. Reset only the icon surface, before capture starts.
+    DWORD mode{};
+    if (affinity && (!a || !GetWindowDisplayAffinity(overlay, &mode) || mode != affinity)) {
+        auto style = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
+        SetWindowLongPtrW(overlay, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+        SetWindowLongPtrW(overlay, GWL_EXSTYLE, style);
+        a = SetWindowDisplayAffinity(overlay, affinity) != FALSE;
+        if (!show()) return false;
+    }
     const bool b = SetWindowDisplayAffinity(menu.window, affinity) != FALSE;
     return a && b;
 }
@@ -192,7 +202,17 @@ bool Bar::draw()
         size = next;
     }
     std::memset(pixels, 0, size_t(size.cx) * size.cy * 4);
-    paintArt(pixels, size.cx, size.cy, dpi, art);
+    const int from = art.pressed, to = art.hovered;
+    if (from >= 0 && from < count() && to >= 0 && to < count() && from != to &&
+        pinned(art.tiles[from].app) && pinned(art.tiles[to].app)) {
+        // Preview without changing the IDs used by the drop or by cancellation.
+        auto preview = art;
+        auto moving = std::move(preview.tiles[from]);
+        preview.tiles.erase(preview.tiles.begin() + from);
+        preview.tiles.insert(preview.tiles.begin() + to, std::move(moving));
+        preview.pressed = to;
+        paintArt(pixels, size.cx, size.cy, dpi, preview);
+    } else paintArt(pixels, size.cx, size.cy, dpi, art);
     POINT at{rect.left, rect.bottom - size.cy}, zero{};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     return UpdateLayeredWindow(overlay, nullptr, &at, &size, dc, &zero, 0, &blend, ULW_ALPHA) != FALSE;
@@ -310,6 +330,7 @@ void Bar::popup(std::vector<Row> rows, int index)
     if (!GetMonitorInfoW(MonitorFromWindow(input, MONITOR_DEFAULTTOPRIMARY), &info)) return;
     const auto x = index == count() ? rect.right - std::lround(40 * dpi) :
                                        rect.left + std::lround((47 + index * 62) * dpi);
+    menu.anchor = index;
     target(-1, -1);
     menu.show(std::move(rows), x, rect.top - std::lround(16 * dpi), info.rcWork, dpi);
 }
@@ -445,6 +466,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l)
             choose(i, w == VK_APPS || w == VK_UP);
         return 0;
     }
+    case Menu::dismissed: target(-1, std::min(menu.anchor, count())); return 0;
     case Menu::selected: perform(menu.chosen); return 0;
     case trayMessage:
         if (l == WM_RBUTTONUP) settings();

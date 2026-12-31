@@ -45,10 +45,11 @@ void Menu::show(std::vector<Row> list, int x, int bottom, RECT work, float dpi)
 
 void Menu::close(bool returnFocus)
 {
-    if (!window || !IsWindowVisible(window)) return;
+    if (!window || rows.empty()) return;
+    // Hide and release can synchronously deliver focus and capture changes.
+    rows.clear();
     ShowWindow(window, SW_HIDE);
     if (GetCapture() == window) ReleaseCapture();
-    rows.clear();
     if (returnFocus && IsWindowVisible(owner)) {
         SetForegroundWindow(owner);
         SetFocus(owner);
@@ -110,6 +111,7 @@ LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     }
     if (msg == WM_PAINT) { m.paint(); return 0; }
     if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_CLOSE) { m.close(true); return 0; }
     if (m.rows.empty()) return DefWindowProcW(hwnd, msg, w, l);
     auto choose = [&] {
         m.chosen = m.rows[m.current];
@@ -122,7 +124,10 @@ LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     }
     if (msg == WM_KEYDOWN) {
         switch (w) {
-        case VK_ESCAPE: m.close(true); break;
+        case VK_ESCAPE:
+            m.close(true);
+            SendMessageW(m.owner, dismissed, 0, 0);
+            break;
         case VK_TAB: m.move(GetKeyState(VK_SHIFT) < 0 ? -1 : 1); break;
         case VK_UP: case VK_LEFT: m.move(-1); break;
         case VK_DOWN: case VK_RIGHT: m.move(1); break;

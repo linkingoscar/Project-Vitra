@@ -276,13 +276,13 @@ struct Panel {
 
     void openSource(const VgCmd& cmd)
     {
-        if (!SetWindowDisplayAffinity(input, WDA_EXCLUDEFROMCAPTURE) ||
-            !SetWindowDisplayAffinity(visual, WDA_EXCLUDEFROMCAPTURE) ||
-            (bar && (!bar->protect(WDA_EXCLUDEFROMCAPTURE) || !bar->excluded())) ||
-            !excluded(input) || !excluded(visual)) {
+        const bool base = SetWindowDisplayAffinity(input, WDA_EXCLUDEFROMCAPTURE) &&
+            SetWindowDisplayAffinity(visual, WDA_EXCLUDEFROMCAPTURE) && excluded(input) && excluded(visual);
+        if (!base || (bar && (!bar->protect(WDA_EXCLUDEFROMCAPTURE) || !bar->excluded()))) {
             const auto error = GetLastError();
             restoreAffinity();
-            pause(L"无法排除自身窗口", VG_EXCLUSION, error ? HRESULT_FROM_WIN32(error) : E_FAIL);
+            pause(base ? L"无法排除图标或菜单" : L"无法排除自身窗口",
+                  VG_EXCLUSION, error ? HRESULT_FROM_WIN32(error) : E_FAIL);
             return;
         }
         try {
