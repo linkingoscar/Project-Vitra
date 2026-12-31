@@ -62,5 +62,14 @@ inline void run()
     }
     view.begin(0, {}, {}, entries);
     check(view.accept(make(0), 64, entries) == Result::Stale && !view.snapshot);
+
+    view.begin(17, root, dir, entries);
+    for (size_t i = 0; i < View::limit / 64; ++i) {
+        auto batch = make(0);
+        batch.number = i;
+        const bool last = i + 1 == View::limit / 64;
+        check(view.accept(std::move(batch), 64, entries) == (last ? Result::Limited : Result::More));
+    }
+    check(entries.size() == View::limit && !view.request);
 }
 } // namespace listing_fixture
