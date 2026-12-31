@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <iterator>
 #include <tuple>
+#include <utility>
 
 namespace vitra::dock {
 namespace {
@@ -29,7 +30,7 @@ struct CoverCache {
 thread_local CoverCache cache{};
 }
 
-bool WindowEvents::start(HWND recipient, DWORD sourceProcess)
+bool WindowEvents::start(HWND recipient, DWORD sourceProcess, Retire onDestroy)
 {
     if (listener || !recipient || GetWindowThreadProcessId(recipient, nullptr) != GetCurrentThreadId())
         return false;
@@ -52,6 +53,7 @@ bool WindowEvents::start(HWND recipient, DWORD sourceProcess)
         }
     }
     owner = recipient;
+    retire = std::move(onDestroy);
     CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
                      IID_PPV_ARGS(desktops.GetAddressOf()));
     cache.dirty = true;
@@ -63,6 +65,7 @@ void WindowEvents::stop()
 {
     if (listener == this) { listener = nullptr; cache.dirty = true; }
     owner = nullptr;
+    retire = {};
     pending = 0;
     for (auto& hook : hooks) {
         if (hook) UnhookWinEvent(hook);
@@ -82,6 +85,9 @@ void CALLBACK WindowEvents::received(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
     if (event != EVENT_OBJECT_DESTROY && event != EVENT_SYSTEM_FOREGROUND &&
         GetAncestor(hwnd, GA_ROOT) != hwnd) return;
     if (event != EVENT_OBJECT_NAMECHANGE) cache.dirty = true;
+    // The same process may create a window of the same class with the
+    // recycled HWND before the pending inventory refresh is consumed.
+    if (event == EVENT_OBJECT_DESTROY && self->retire) self->retire(hwnd);
     // Moving a non-foreground window can expose fullscreen pixels on this
     // monitor. Re-evaluate coverage on the next safety tick without forcing
     // the app catalogue to refresh on every move.

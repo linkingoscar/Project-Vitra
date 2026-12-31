@@ -99,9 +99,22 @@ void scrolling()
 }
 
 unsigned selected{}, dismissed{}, presentation{};
+WPARAM lastTicket{};
+uint64_t chosen{};
+bool replayed{};
 LRESULT CALLBACK ownerProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 {
-    if (msg == Menu::selected) { ++selected; return 0; }
+    if (msg == Menu::selected) {
+        auto& menu = *reinterpret_cast<Menu*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (lastTicket && menu.take(lastTicket)) replayed = true;
+        if (const auto row = menu.take(w)) {
+            ++selected;
+            chosen = row->value;
+            lastTicket = w;
+            if (menu.take(w)) replayed = true;
+        }
+        return 0;
+    }
     if (msg == Menu::dismissed) { ++dismissed; return 0; }
     if (msg == WM_KEYDOWN && w == VK_F4) { ++presentation; return 0; }
     return DefWindowProcW(hwnd, msg, w, l);
@@ -157,6 +170,7 @@ void interaction()
     } owner{CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1,
                              nullptr, nullptr, wc.hInstance, nullptr)};
     require(owner.window && menu.create(owner.window), "create private menu");
+    SetWindowLongPtrW(owner.window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&menu));
     const auto show = [&] {
         std::vector<Row> rows{{L"Alpha command", Action::Index}};
         for (unsigned i = 1; i < 2050; ++i) rows.push_back({L"Item " + std::to_wstring(i), Action::Select, i});
@@ -177,14 +191,16 @@ void interaction()
     key(VK_END);
     key(VK_PRIOR);
     key(VK_RETURN);
-    require(selected == 1 && menu.chosen.value == 2039 && !IsWindowVisible(menu.window), "page up and choose");
+    require(selected == 1 && chosen == 2039 && !IsWindowVisible(menu.window), "page up and choose");
     show();
+    SendMessageW(owner.window, Menu::selected, lastTicket, 0);
+    require(!replayed && selected == 1, "old menu action reached the new opening");
     for (const wchar_t c : std::wstring_view(L"ape")) {
         key(WPARAM(c - L'a' + L'A'));
         SendMessageW(menu.window, WM_CHAR, c, 0);
     }
     key(VK_RETURN);
-    require(selected == 2 && menu.chosen.value == 320, "typing did not find an application");
+    require(selected == 2 && chosen == 320, "typing did not find an application");
     show();
     key(VK_END);
     const auto point = MAKELPARAM(30, 8 + 18);
@@ -193,10 +209,11 @@ void interaction()
     require(selected == 2 && IsWindowVisible(menu.window), "press and release on different rows chose an action");
     SendMessageW(menu.window, WM_LBUTTONDOWN, MK_LBUTTON, point);
     SendMessageW(menu.window, WM_LBUTTONUP, 0, point);
-    require(selected == 3 && menu.chosen.value == 2040, "scrolled pointer hit");
+    require(selected == 3 && chosen == 2040, "scrolled pointer hit");
     show();
     key(VK_ESCAPE);
-    require(dismissed == 2 && selected == 3 && !IsWindowVisible(menu.window) &&
+    SendMessageW(owner.window, Menu::selected, lastTicket, 0);
+    require(dismissed == 2 && selected == 3 && !replayed && !IsWindowVisible(menu.window) &&
             GetCapture() != menu.window, "Escape did not dismiss the menu and release capture");
 }
 } // namespace

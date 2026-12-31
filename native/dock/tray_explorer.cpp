@@ -166,9 +166,8 @@ std::vector<TrayButton> explorerTray(HWND owner, const std::atomic_bool& cancell
         ComPtr<IUIAutomationInvokePattern> invoke;
         TrayButton button;
         if (FAILED(array->GetElement(i, &item)) || !inspect(item.Get(), *area, button, invoke)) continue;
-        if (std::any_of(result.begin(), result.end(), [&](const auto& b) { return b.key == button.key; }))
-            return {}; // Ambiguous runtime identity.
-        if (target && button == *target) selected = item;
+        if (!button.uniqueIn(result)) return {}; // Ambiguous runtime identity.
+        if (target && button.matchesInvocation(*target)) selected = item;
         result.push_back(std::move(button));
     }
     if (!valid() || notificationArea() != area) return {};
@@ -176,7 +175,7 @@ std::vector<TrayButton> explorerTray(HWND owner, const std::atomic_bool& cancell
     // Do not cache a COM pointer across menu visits or retry a failed Invoke.
     TrayButton fresh;
     ComPtr<IUIAutomationInvokePattern> invoke;
-    if (selected && inspect(selected.Get(), *area, fresh, invoke) && fresh == *target &&
+    if (selected && inspect(selected.Get(), *area, fresh, invoke) && fresh.matchesInvocation(*target) &&
         notificationArea() == area && valid()) invoke->Invoke();
     return {};
 }

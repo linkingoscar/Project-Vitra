@@ -829,7 +829,9 @@ struct Panel {
             KillTimer(input, refreshWindows);
             refreshPending = 0;
         } else if (!events.active()) {
-            events.start(input);
+            events.start(input, 0, [this](HWND window) {
+                if (bar) bar->windowDestroyed(window);
+            });
         }
         bar->eventsActive(events.active());
         bar->windowsChanged();
@@ -977,7 +979,7 @@ struct Panel {
                 return;
             }
         }
-        // Hook callbacks never touch the inventory or the capture session.
+        // Hooks only invalidate tokens. Refresh and capture stay outside the callback.
         // Recheck actual foreground state on the UI thread even on a missed event.
         if (refreshPending) {
             KillTimer(input, refreshWindows);
