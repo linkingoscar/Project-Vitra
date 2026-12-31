@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/vitra-core", "crates/vitra-sys", "crates/vitra-app"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+strip = "debuginfo"

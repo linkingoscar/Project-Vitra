@@ -1,0 +1,9 @@
+[package]
+name = "vitra-sys"
+links = "vitra_host"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+synthetic = []

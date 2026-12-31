@@ -1,0 +1,179 @@
+// Real UI and render threads, linked only to the scripted consent and frame source.
+#include "vitra_glass.h"
+#include <windows.h>
+
+#include <cstdio>
+#include <initializer_list>
+#include <limits>
+#include <stdexcept>
+
+namespace {
+
+void require(bool ok, const char* message)
+{
+    if (!ok) throw std::runtime_error(message);
+}
+
+HWND ownWindow(const wchar_t* type)
+{
+    HWND window{};
+    while ((window = FindWindowExW(nullptr, window, type, nullptr))) {
+        DWORD pid{};
+        GetWindowThreadProcessId(window, &pid);
+        if (pid == GetCurrentProcessId()) return window;
+    }
+    return nullptr;
+}
+
+VgEvent next(VgHost* host, bool skipState = true)
+{
+    const auto end = GetTickCount64() + 5000;
+    do {
+        VgEvent e{};
+        e.size = sizeof(e);
+        const auto rc = vg_poll(host, 250, &e);
+        if (rc == VG_TIMEOUT) continue;
+        require(rc == VG_OK && e.size == sizeof(e), "event poll failed");
+        std::printf("kind=%u seq=%llu epoch=%llu state=%u blockers=%u reason=%u hr=0x%08X\n",
+                    e.kind, e.seq, e.epoch, e.state, e.blockers, e.reason, unsigned(e.hr));
+        if (!skipState || e.kind != VG_STATE || e.seq != 0) return e;
+    } while (GetTickCount64() < end);
+    throw std::runtime_error("missing host event");
+}
+
+void exercise(VgHost* host)
+{
+    VgEvent badOutput{};
+    require(vg_poll(host, 0, &badOutput) == VG_INVALID, "accepted missing output size");
+    const auto initial = next(host, false);
+    require(initial.kind == VG_STATE && !initial.seq && initial.state == VG_SOLID && initial.epoch,
+            "host must start solid");
+    const auto panel = ownWindow(L"VitraDesktopPanel");
+    const auto surface = ownWindow(L"VitraDesktopSurface");
+    const auto prompts = [&] { return reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")); };
+    require(panel && surface && !IsWindowVisible(surface) && !prompts(), "startup requested capture");
+    auto* running = host;
+    require(vg_destroy(&running) == VG_BUSY && running == host, "destroyed a running host");
+
+    uint64_t seq{};
+    auto epoch = initial.epoch;
+    const auto command = [&](uint32_t op, uint32_t flags = 0) -> VgCmd {
+        return {sizeof(VgCmd), op, ++seq, epoch, flags, VG_CLEAR, 0.9f, 0.1f, 12.f,
+                0.8f, 0.2f, 38.f, 21.f, 0.5f, 0xabcdef, 0};
+    };
+    const auto submit = [&](VgCmd cmd, int expected = VG_OK) {
+        const auto rc = vg_submit(host, &cmd);
+        if (rc != expected)
+            std::fprintf(stderr, "op=%u seq=%llu epoch=%llu returned %d, expected %d\n",
+                         cmd.op, cmd.seq, cmd.epoch, rc, expected);
+        require(rc == expected, "unexpected command admission");
+        return cmd.seq;
+    };
+    auto invalid = command(VG_APPLY);
+    --invalid.size;
+    submit(invalid, VG_INVALID);
+    invalid = command(VG_SYNC);
+    invalid.refraction = std::numeric_limits<float>::quiet_NaN();
+    submit(invalid, VG_INVALID);
+    invalid = command(VG_PREVIEW);
+    invalid.tint_rgb |= 0xff000000u;
+    submit(invalid, VG_INVALID);
+    invalid = command(VG_APPLY);
+    invalid.reserved = 1;
+    submit(invalid, VG_INVALID);
+    submit(command(VG_PREVIEW, VG_ALLOW), VG_INVALID);
+
+    const auto start = submit(command(VG_SYNC, VG_ALLOW | VG_RESUME));
+    const auto active = next(host);
+    require(active.seq == start && active.kind == VG_APPLIED && active.state == VG_LIVE &&
+            IsWindowVisible(surface) && prompts() == 1, "acknowledged before first presentation");
+    epoch = active.epoch;
+
+    // Preview is lossy. The next terminal event must belong to the committed material.
+    for (float blur : {0.3f, 0.8f}) {
+        auto preview = command(VG_PREVIEW);
+        preview.blur = blur;
+        submit(preview);
+    }
+    auto apply = command(VG_APPLY);
+    apply.preset = VG_FROST;
+    submit(apply);
+    const auto applied = next(host);
+    require(applied.kind == VG_APPLIED && applied.seq == apply.seq && applied.state == VG_LIVE,
+            "preview leaked a receipt or displaced APPLY");
+
+    const auto pending = submit(command(VG_APPLY));
+    auto revoke = command(VG_INHIBIT);
+    revoke.epoch = initial.epoch;
+    submit(revoke);
+    const auto first = next(host);
+    const auto second = next(host);
+    const auto& ordinary = first.seq == pending ? first : second;
+    const auto& paused = first.seq == pending ? second : first;
+    // A fast renderer can finish before INHIBIT is admitted, but never after quiescence.
+    require(ordinary.seq == pending && (ordinary.kind == VG_REJECTED ||
+            (ordinary.kind == VG_APPLIED && first.seq == pending)), "lost or late ordinary receipt");
+    require(paused.seq == revoke.seq && paused.kind == VG_QUIESCED && paused.epoch > epoch &&
+            paused.state == VG_SOLID && (paused.blockers & VG_MANUAL) && !IsWindowVisible(surface),
+            "inhibit failed to retire the session");
+
+    submit(command(VG_SYNC, VG_ALLOW | VG_RESUME), VG_EXPIRED);
+    epoch = paused.epoch;
+    const auto retry = submit(command(VG_RETRY));
+    const auto rejected = next(host);
+    require(rejected.seq == retry && rejected.kind == VG_REJECTED && prompts() == 1,
+            "retry cleared the pause latch");
+    const auto resume = submit(command(VG_SYNC, VG_ALLOW | VG_RESUME));
+    const auto resumed = next(host);
+    require(resumed.seq == resume && resumed.kind == VG_APPLIED && prompts() == 2,
+            "explicit resume did not request fresh consent");
+    epoch = resumed.epoch;
+    const auto rebuild = submit(command(VG_RETRY));
+    const auto rebuilt = next(host);
+    require(rebuilt.seq == rebuild && rebuilt.kind == VG_APPLIED && rebuilt.state == VG_LIVE &&
+            rebuilt.epoch > epoch && prompts() == 2, "authorized retry did not rebuild the source");
+    epoch = rebuilt.epoch;
+    const auto hide = submit(command(VG_SYNC, VG_DEMO | VG_HIDE));
+    const auto hidden = next(host);
+    require(hidden.seq == hide && hidden.kind == VG_QUIESCED && hidden.state == VG_HIDDEN &&
+            (hidden.blockers & VG_PRESENTATION) && !IsWindowVisible(surface) && !IsWindowVisible(panel),
+            "presentation mode did not retire both layers");
+    epoch = hidden.epoch;
+    const auto blocked = submit(command(VG_RETRY));
+    const auto stillHidden = next(host);
+    require(stillHidden.seq == blocked && stillHidden.kind == VG_REJECTED && prompts() == 2,
+            "retry bypassed presentation mode");
+    const auto ask = submit(command(VG_SYNC, VG_ALLOW | VG_RESUME));
+    const auto denied = next(host);
+    require(denied.seq == ask && denied.kind == VG_REJECTED && denied.reason == VG_DENIED &&
+            denied.state == VG_SOLID && prompts() == 3 && !IsWindowVisible(surface),
+            "declined request opened a source");
+}
+
+} // namespace
+
+int main()
+{
+    VgHost* host{};
+    try {
+        require(vg_create(VG_ABI_VERSION + 1, &host) == VG_VERSION && !host, "ABI version mismatch");
+        require(vg_create(VG_ABI_VERSION, &host) == VG_OK && host, "create failed");
+        exercise(host);
+        const auto rc = vg_stop(host, 0);
+        require(rc == VG_OK || rc == VG_TIMEOUT, "nonblocking stop failed");
+        if (rc == VG_TIMEOUT) require(vg_stop(host, 5000) == VG_OK, "stop did not finish");
+        require(!ownWindow(L"VitraDesktopPanel") && !ownWindow(L"VitraDesktopSurface"),
+                "window survived stop");
+        require(vg_destroy(&host) == VG_OK && !host, "destroy did not clear the handle");
+        // Stop before the UI is necessarily attached. No stale HWND may survive.
+        require(vg_create(VG_ABI_VERSION, &host) == VG_OK && host, "second lifecycle failed");
+        require(vg_stop(host, 5000) == VG_OK && vg_destroy(&host) == VG_OK && !host,
+                "shutdown during startup failed");
+        std::puts("Host ABI: validation, first presentation, previews, inhibit, resume and shutdown passed");
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Host ABI: %s\n", e.what());
+        if (host && vg_stop(host, 5000) == VG_OK) vg_destroy(&host);
+        return 1;
+    }
+}

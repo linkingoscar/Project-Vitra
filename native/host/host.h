@@ -1,0 +1,54 @@
+#pragma once
+
+#include "vitra_glass.h"
+#include <windows.h>
+#include <winrt/base.h>
+
+#include <array>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+
+// The controller owns the opaque handle. All HWND and GPU work stays on native
+// threads. Only copied commands and numeric snapshots cross this boundary.
+struct VgHost {
+    static constexpr UINT dispatch = WM_APP + 13;
+    void start();
+    void attach(HWND input);
+    void publish(uint64_t epoch, uint32_t state, uint32_t blockers, uint32_t reason = 0, HRESULT hr = S_OK);
+    void intent(uint32_t reason);
+    void complete(uint64_t seq, uint32_t kind, uint32_t reason = 0, HRESULT hr = S_OK);
+    std::optional<VgCmd> next();
+    bool closing();
+    std::shared_ptr<winrt::handle> arm(uint64_t seq);
+
+    int submit(const VgCmd& cmd);
+    int poll(uint32_t timeout, VgEvent& out);
+    int stop(uint32_t timeout);
+    bool stopped() const { return !ui.joinable(); }
+
+private:
+    void finish(int code);
+    void receipt(uint64_t seq, uint32_t kind, uint32_t reason, HRESULT hr);
+    void rejectPending();
+    void wake();
+    HWND window{};
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::thread ui;
+    bool stopping{}, dirty{}, dispatched{};
+    uint64_t lastSeq{};
+    VgEvent snapshot{sizeof(VgEvent), VG_STATE};
+    std::optional<VgCmd> control, preview;
+    std::optional<VgEvent> action;
+    std::weak_ptr<winrt::handle> cancellation;
+    // One terminal slot per accepted control, plus priority and shutdown capacity.
+    std::array<VgEvent, 32> replies{};
+    size_t head{}, count{};
+};
+
+namespace vitra {
+int runDesktop(VgHost& host);
+}

@@ -30,10 +30,20 @@ jobs:
         run: python verify.py
       - name: Configure Visual Studio 2022
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
-      - name: Check Rust ABI layout without linking the host
-        run: rustc --edition 2021 --target x86_64-pc-windows-msvc --crate-type lib --emit metadata --out-dir build abi/vitra_glass.rs
-      - name: Compile ABI checks, HLSL, libraries, desktop panel, demo and tests
+      - name: Compile the native host, ABI checks, HLSL, demo and tests
         run: cmake --build build --config Release --parallel 4
+      - name: Link Rust controller and run workspace tests
+        run: |
+          $env:VITRA_NATIVE_DIR = (Resolve-Path build/Release).Path
+          $target = 'x86_64-pc-windows-msvc'
+          cargo test --release --locked --workspace --target $target --target-dir build/cargo
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked -p vitra-app --target $target --target-dir build/cargo
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item "build/cargo/$target/release/VitraGlass.exe" build/Release/VitraGlass.exe
+          cargo build --release --locked -p vitra-app --features synthetic --target $target --target-dir build/synthetic
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item "build/synthetic/$target/release/VitraGlass.exe" build/Release/VitraGlassSynthetic.exe
       - name: Verify synthetic frames and window behavior without desktop capture
         run: ctest --test-dir build -C Release --verbose --no-tests=error
       - name: Verify and stage both portable executables with licenses and checksums

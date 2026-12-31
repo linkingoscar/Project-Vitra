@@ -1,0 +1,16 @@
+[package]
+name = "vitra-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+synthetic = ["vitra-sys/synthetic"]
+
+[[bin]]
+name = "VitraGlass"
+path = "src/main.rs"
+
+[dependencies]
+vitra-core = { path = "../vitra-core" }
+vitra-sys = { path = "../vitra-sys" }

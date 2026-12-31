@@ -1,0 +1,276 @@
+#include "host.h"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+
+namespace {
+std::atomic_flag inUse{};
+
+bool valid(const VgCmd& cmd)
+{
+    constexpr auto flags = VG_ALLOW | VG_PAUSE | VG_DEMO | VG_HIDE | VG_REDUCED | VG_RESUME;
+    if (cmd.op < VG_SYNC || cmd.op > VG_INHIBIT || !cmd.seq || cmd.reserved ||
+        cmd.preset > VG_FROST || (cmd.tint_rgb & 0xff000000u) ||
+        (cmd.op != VG_SYNC ? cmd.flags != 0 : (cmd.flags & ~flags) != 0)) return false;
+    const auto range = [](float v, float high = 1.f) {
+        return std::isfinite(v) && v >= 0 && v <= high;
+    };
+    return range(cmd.transparency) && range(cmd.blur) && range(cmd.refraction, 24) &&
+           range(cmd.highlight) && range(cmd.dispersion) && range(cmd.radius, 64) &&
+           range(cmd.edge, 24) && (cmd.edge >= 1 || cmd.op == VG_INHIBIT || cmd.op == VG_RETRY) &&
+           range(cmd.shadow);
+}
+
+template<class F> int32_t boundary(F operation) noexcept
+{
+    try { return operation(); }
+    catch (...) { return VG_FAILED; }
+}
+} // namespace
+
+void VgHost::start()
+{
+    ui = std::thread([this] {
+        int code = 1;
+        try { code = vitra::runDesktop(*this); } catch (...) {}
+        finish(code);
+    });
+}
+
+void VgHost::attach(HWND input)
+{
+    std::lock_guard guard(mutex);
+    window = input;
+}
+
+void VgHost::wake()
+{
+    HWND target;
+    {
+        std::lock_guard guard(mutex);
+        target = window;
+    }
+    if (target) PostMessageW(target, dispatch, 0, 0);
+}
+
+void VgHost::publish(uint64_t epoch, uint32_t state, uint32_t blockers, uint32_t reason, HRESULT hr)
+{
+    std::lock_guard guard(mutex);
+    if (epoch != snapshot.epoch) {
+        preview.reset();
+        action.reset();
+    }
+    snapshot = {sizeof(VgEvent), VG_STATE, 0, epoch, hr, state, blockers, reason};
+    dirty = true;
+    changed.notify_one();
+}
+
+void VgHost::intent(uint32_t reason)
+{
+    std::lock_guard guard(mutex);
+    if (stopping) return;
+    action = snapshot;
+    action->kind = VG_INTENT;
+    action->reason = reason;
+    changed.notify_one();
+}
+
+// Called with the mutex held. Unlike status notifications, terminal replies
+// have reserved capacity and cannot be overwritten by previews or a later state.
+void VgHost::receipt(uint64_t seq, uint32_t kind, uint32_t reason, HRESULT hr)
+{
+    auto& event = replies[(head + count++) % replies.size()];
+    event = snapshot;
+    event.seq = seq;
+    event.kind = kind;
+    event.reason = reason;
+    event.hr = hr;
+    changed.notify_all();
+}
+
+void VgHost::rejectPending()
+{
+    if (control) receipt(control->seq, VG_REJECTED, VG_REVOKED, E_ABORT);
+    control.reset();
+    preview.reset();
+    dispatched = false;
+}
+
+int VgHost::submit(const VgCmd& cmd)
+{
+    if (!valid(cmd)) return VG_INVALID;
+    std::shared_ptr<winrt::handle> cancel;
+    bool notify = true;
+    {
+        std::lock_guard guard(mutex);
+        if (stopping) return VG_CLOSING;
+        if (cmd.seq <= lastSeq || (cmd.op != VG_INHIBIT &&
+            (!snapshot.epoch || cmd.epoch != snapshot.epoch))) return VG_EXPIRED;
+        if (cmd.op == VG_INHIBIT) {
+            if ((control && control->op == VG_INHIBIT) || count >= replies.size() - 1) return VG_BUSY;
+            rejectPending();
+            action.reset();
+            cancel = cancellation.lock();
+            control = cmd;
+        } else if (cmd.op == VG_PREVIEW) {
+            if (control && control->op == VG_INHIBIT) return VG_BUSY;
+            notify = !preview && !control;
+            preview = cmd;
+        } else {
+            if (control || count >= replies.size() - 2) return VG_BUSY;
+            preview.reset();
+            control = cmd;
+        }
+        lastSeq = cmd.seq;
+    }
+    if (cancel) SetEvent(cancel->get());
+    if (notify) wake();
+    return VG_OK;
+}
+
+std::optional<VgCmd> VgHost::next()
+{
+    std::lock_guard guard(mutex);
+    if (stopping || dispatched) return {};
+    if (control) {
+        dispatched = true;
+        return control;
+    }
+    return std::exchange(preview, std::nullopt);
+}
+
+std::shared_ptr<winrt::handle> VgHost::arm(uint64_t seq)
+{
+    auto signal = std::make_shared<winrt::handle>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    winrt::check_bool(signal->get());
+    std::lock_guard guard(mutex);
+    if (stopping || !control || control->seq != seq) return {};
+    cancellation = signal;
+    return signal;
+}
+
+void VgHost::complete(uint64_t seq, uint32_t kind, uint32_t reason, HRESULT hr)
+{
+    bool pending;
+    {
+        std::lock_guard guard(mutex);
+        if (!control || control->seq != seq) return; // Already preempted.
+        receipt(seq, kind, reason, hr);
+        control.reset();
+        dispatched = false;
+        pending = preview.has_value();
+    }
+    if (pending) wake();
+}
+
+int VgHost::poll(uint32_t timeout, VgEvent& out)
+{
+    std::unique_lock lock(mutex);
+    if (!changed.wait_for(lock, std::chrono::milliseconds(timeout),
+        [&] { return count || dirty || action || stopping; })) return VG_TIMEOUT;
+    if (count) {
+        out = replies[head];
+        head = (head + 1) % replies.size();
+        --count;
+    } else if (dirty) {
+        out = snapshot;
+        dirty = false;
+    } else if (action) {
+        out = *action;
+        action.reset();
+    } else return VG_CLOSING;
+    return VG_OK;
+}
+
+bool VgHost::closing()
+{
+    std::lock_guard guard(mutex);
+    return stopping;
+}
+
+void VgHost::finish(int code)
+{
+    std::lock_guard guard(mutex);
+    window = nullptr;
+    rejectPending();
+    action.reset();
+    dirty = false;
+    stopping = true;
+    receipt(0, VG_CLOSED, VG_SHUTDOWN, code ? E_FAIL : S_OK);
+}
+
+int VgHost::stop(uint32_t timeout)
+{
+    const auto start = GetTickCount64();
+    std::unique_lock lock(mutex);
+    if (!stopping) {
+        stopping = true;
+        rejectPending();
+        action.reset();
+        auto cancel = cancellation.lock();
+        lock.unlock();
+        if (cancel) SetEvent(cancel->get());
+        changed.notify_all();
+        wake();
+    } else lock.unlock();
+    if (!ui.joinable()) return VG_OK;
+    // The final event can be delivered before thread-local destructors finish.
+    // A timeout always leaves the thread and its owning host intact.
+    const auto elapsed = GetTickCount64() - start;
+    const DWORD remaining = elapsed >= timeout ? 0 : timeout - DWORD(elapsed);
+    const auto wait = WaitForSingleObject(ui.native_handle(), remaining);
+    if (wait == WAIT_TIMEOUT) return VG_TIMEOUT;
+    if (wait != WAIT_OBJECT_0) return VG_FAILED;
+    ui.join();
+    return VG_OK;
+}
+
+extern "C" int32_t __cdecl vg_create(uint32_t abi, VgHost** out)
+{
+    if (!out) return VG_INVALID;
+    *out = nullptr;
+    if (abi != VG_ABI_VERSION) return VG_VERSION;
+    if (inUse.test_and_set()) return VG_BUSY;
+    return boundary([&] {
+        try {
+            auto host = std::make_unique<VgHost>();
+            host->start();
+            *out = host.release();
+            return VG_OK;
+        } catch (...) {
+            inUse.clear();
+            throw;
+        }
+    });
+}
+
+extern "C" int32_t __cdecl vg_submit(VgHost* host, const VgCmd* cmd)
+{
+    if (!host || !cmd || cmd->size != sizeof(VgCmd)) return VG_INVALID;
+    return boundary([&] { return host->submit(*cmd); });
+}
+
+extern "C" int32_t __cdecl vg_poll(VgHost* host, uint32_t timeout, VgEvent* out)
+{
+    if (!host || !out || out->size != sizeof(VgEvent)) return VG_INVALID;
+    return boundary([&] { return host->poll(timeout, *out); });
+}
+
+extern "C" int32_t __cdecl vg_stop(VgHost* host, uint32_t timeout)
+{
+    if (!host) return VG_INVALID;
+    return boundary([&] { return host->stop(timeout); });
+}
+
+extern "C" int32_t __cdecl vg_destroy(VgHost** host)
+{
+    if (!host || !*host) return VG_INVALID;
+    if (!(*host)->stopped()) return VG_BUSY;
+    return boundary([&] {
+        delete *host;
+        *host = nullptr;
+        inUse.clear();
+        return VG_OK;
+    });
+}

@@ -1,6 +1,7 @@
 #include "desktop_chrome.h"
 #include "desktop_prompt.h"
 #include "desktop_session.h"
+#include "host.h"
 
 #include <windowsx.h>
 #include <wtsapi32.h>
@@ -12,7 +13,6 @@ namespace {
 constexpr auto panelClass = L"VitraDesktopPanel";
 constexpr auto visualClass = L"VitraDesktopSurface";
 constexpr auto title = L"Vitra Glass";
-constexpr UINT ask = WM_APP + 12;
 constexpr UINT_PTR checkState = 1;
 
 POINT mouse(LPARAM param) { return {GET_X_LPARAM(param), GET_Y_LPARAM(param)}; }
@@ -93,6 +93,7 @@ LPCWSTR cursorFor(int hit)
 }
 
 struct Panel {
+    VgHost& host;
     HWND input{}, visual{};
     HMONITOR monitor{};
     RECT screen{}, startRect{};
@@ -100,12 +101,15 @@ struct Panel {
     SIZE current{};
     DesktopView view{};
     std::unique_ptr<DesktopSession> session;
-    UINT_PTR epoch{};
+    std::optional<VgCmd> restarting;
+    UINT_PTR epoch{1};
+    uint64_t awaiting{}, quiescing{};
     int drag{HTTRANSPARENT};
-    bool registered{}, closing{}, prompting{}, locked{}, asleep{}, full{}, live{}, retry{};
+    bool registered{}, closing{}, prompting{}, locked{}, asleep{}, full{}, live{};
+    bool manual{}, hidden{}, demo{};
     const wchar_t* status = L"纯色 · 采集已关闭";
 
-    bool blocked() const { return locked || asleep || full || closing; }
+    bool blocked() const { return locked || asleep || full || hidden || closing; }
 
     void stopDrag()
     {
@@ -174,61 +178,184 @@ struct Panel {
         SetWindowDisplayAffinity(input, WDA_NONE);
     }
 
-    void pause(const wchar_t* reason)
+    uint32_t restrictions() const
+    {
+        return (manual ? VG_MANUAL : 0) | (locked ? VG_LOCKED : 0) | (asleep ? VG_SLEEP : 0) |
+               (full ? VG_FULLSCREEN : 0) | (demo ? VG_PRESENTATION : 0) |
+               (!visual || !registered ? VG_DISPLAY : 0);
+    }
+
+    void publish(uint32_t reason = 0, HRESULT hr = S_OK)
+    {
+        const uint32_t state = blocked() ? VG_HIDDEN : session && session->cancelled() ? VG_STOPPING :
+                               live ? VG_LIVE : session ? VG_STARTING : VG_SOLID;
+        host.publish(epoch, state, restrictions(), reason, hr);
+    }
+
+    void settle()
+    {
+        if (!session && quiescing)
+            host.complete(std::exchange(quiescing, 0), VG_QUIESCED);
+    }
+
+    void pause(const wchar_t* reason, uint32_t code = VG_REVOKED, HRESULT hr = S_OK)
     {
         ++epoch;
-        retry = false;
+        manual = true;
+        restarting.reset();
         status = reason;
-        wchar_t caption[96]{};
-        swprintf_s(caption, L"Vitra Glass · %ls", reason);
-        SetWindowTextW(input, caption);
-        stopDrag();
         if (session) session->cancel();
         if (visual) ShowWindow(visual, SW_HIDE);
         live = false;
+        stopDrag();
+        if (prompting) {
+            const auto popup = GetLastActivePopup(input);
+            if (popup && popup != input && GetWindow(popup, GW_OWNER) == input)
+                PostMessageW(popup, WM_COMMAND, IDNO, 0);
+        }
+        wchar_t caption[96]{};
+        swprintf_s(caption, L"Vitra Glass · %ls", reason);
+        SetWindowTextW(input, caption);
         SetLayeredWindowAttributes(input, 0, 255, LWA_ALPHA);
         InvalidateRect(input, nullptr, FALSE);
         if (blocked()) ShowWindow(input, SW_HIDE);
+        publish(code, hr);
+        if (awaiting)
+            host.complete(std::exchange(awaiting, 0), FAILED(hr) ? VG_FAULT : VG_REJECTED, code, hr);
+        settle();
     }
 
     void request(Material material)
     {
-        if (blocked() || prompting || IsIconic(input) || !IsWindowVisible(input)) return;
-        view.material = material;
-        if (session) {
-            if (!session->cancelled()) session->submit(view);
-            else retry = true; // Re-prompt only after the previous session has completely stopped.
-            return;
+        if (!blocked() && !prompting && !demo && !IsIconic(input) && IsWindowVisible(input))
+            host.intent(material == Material::Clear ? VG_WANT_CLEAR : VG_WANT_FROST);
+    }
+
+    void setMaterial(const VgCmd& cmd)
+    {
+        view.params = cmd;
+        view.material = cmd.preset == VG_CLEAR ? Material::Clear : Material::Frost;
+        if (view.geometry.radiusDip != cmd.radius) {
+            view.geometry.radiusDip = cmd.radius;
+            current = {};
+            place();
+        } else if (session && !session->cancelled()) {
+            session->submit(view);
         }
-        if (!visual || !registered) {
-            status = L"窗口保护不可用";
-            InvalidateRect(input, nullptr, FALSE);
-            return;
-        }
+    }
+
+    void begin(const VgCmd& cmd)
+    {
         const auto generation = ++epoch;
+        awaiting = cmd.seq;
         prompting = true;
         const bool consent = confirmCapture(input);
         prompting = false;
-        if (blocked() || generation != epoch || !consent || coversMonitor(screen) ||
-            IsIconic(input) || !IsWindowVisible(input)) return;
-        // No modal window remains. Both top-level windows must be excluded before constructing WGC.
+        // A nested message loop may have processed revocation or shutdown.
+        if (generation != epoch || closing || host.closing()) return;
+        if (!consent || blocked() || coversMonitor(screen) || IsIconic(input) || !IsWindowVisible(input)) {
+            pause(L"纯色 · 采集已关闭", VG_DENIED);
+            return;
+        }
+        openSource(cmd);
+    }
+
+    void openSource(const VgCmd& cmd)
+    {
         if (!SetWindowDisplayAffinity(input, WDA_EXCLUDEFROMCAPTURE) ||
             !SetWindowDisplayAffinity(visual, WDA_EXCLUDEFROMCAPTURE) ||
             !excluded(input) || !excluded(visual)) {
+            const auto error = GetLastError();
             restoreAffinity();
-            pause(L"无法排除自身窗口");
+            pause(L"无法排除自身窗口", VG_EXCLUSION, error ? HRESULT_FROM_WIN32(error) : E_FAIL);
             return;
         }
         try {
             const SIZE size{width(screen), height(screen)};
-            session = std::make_unique<DesktopSession>(input, visual, monitor, size, view, epoch);
+            auto cancellation = host.arm(cmd.seq);
+            if (!cancellation) {
+                restoreAffinity();
+                pause(L"采集已暂停");
+                return;
+            }
+            manual = false;
+            setMaterial(cmd);
+            session = std::make_unique<DesktopSession>(input, visual, monitor, size, view, epoch, cancellation);
             status = L"等待桌面首帧";
             SetWindowTextW(input, L"Vitra Glass · 等待首帧");
             InvalidateRect(input, nullptr, FALSE);
+            publish();
         } catch (...) {
+            const auto error = winrt::to_hresult();
             restoreAffinity();
-            pause(L"采集启动失败");
+            pause(L"采集启动失败", VG_DEVICE, error);
         }
+    }
+
+    void dispatch()
+    {
+        if (closing) return;
+        if (host.closing()) {
+            SendMessageW(input, WM_CLOSE, 0, 0);
+            return;
+        }
+        const auto next = host.next();
+        if (!next) return;
+        auto cmd = *next;
+        if (cmd.op != VG_INHIBIT && cmd.epoch != epoch) {
+            host.complete(cmd.seq, VG_REJECTED, VG_STALE);
+            return;
+        }
+        if (cmd.op == VG_INHIBIT || (cmd.op == VG_SYNC &&
+            (!(cmd.flags & VG_ALLOW) || (cmd.flags & (VG_PAUSE | VG_DEMO | VG_HIDE))))) {
+            quiescing = cmd.seq;
+            if (cmd.op == VG_SYNC) {
+                hidden = (cmd.flags & VG_HIDE) != 0;
+                demo = (cmd.flags & VG_DEMO) != 0;
+            }
+            pause(L"纯色 · 已停止采集");
+            if (!blocked()) ShowWindow(input, SW_SHOWNOACTIVATE);
+            return;
+        }
+        if (cmd.op == VG_SYNC && (cmd.flags & VG_RESUME) && !session && !locked && !asleep && !full) {
+            demo = hidden = false;
+            if (!IsWindowVisible(input)) ShowWindow(input, SW_SHOWNOACTIVATE);
+        }
+        if (blocked() || demo || prompting || (session && session->cancelled())) {
+            host.complete(cmd.seq, VG_REJECTED, VG_REVOKED);
+            return;
+        }
+        if (!session && cmd.op == VG_SYNC && (cmd.flags & VG_RESUME) && visual && registered) {
+            begin(cmd);
+            return;
+        }
+        if (cmd.op == VG_SYNC && !session) {
+            host.complete(cmd.seq, VG_REJECTED, VG_DENIED);
+            return;
+        }
+        if (cmd.op == VG_RETRY) {
+            // Rebuild only inside a currently authorized session. Any pause
+            // invalidates the deferred restart before the old worker exits.
+            if (!live || !session || !session->ready() || manual) {
+                host.complete(cmd.seq, VG_REJECTED, VG_REVOKED);
+                return;
+            }
+            awaiting = cmd.seq;
+            restarting = view.params;
+            restarting->seq = cmd.seq;
+            restarting->epoch = ++epoch;
+            session->cancel();
+            ShowWindow(visual, SW_HIDE);
+            live = false;
+            SetLayeredWindowAttributes(input, 0, 255, LWA_ALPHA);
+            status = L"正在重建采集会话";
+            InvalidateRect(input, nullptr, FALSE);
+            publish();
+            return;
+        }
+        if (session && cmd.op != VG_PREVIEW) awaiting = cmd.seq;
+        setMaterial(cmd);
+        if (!session && cmd.op != VG_PREVIEW) host.complete(cmd.seq, VG_APPLIED);
     }
 
     void reconcile()
@@ -236,10 +363,21 @@ struct Panel {
         if (!session) return;
         if (session->done()) {
             const auto error = session->error();
+            if (restarting && SUCCEEDED(error) && !manual && !blocked() && !host.closing() &&
+                restarting->epoch == epoch && IsWindowVisible(input) && !IsIconic(input) &&
+                !coversMonitor(screen) && excluded(input) && excluded(visual)) {
+                session.reset();
+                const auto cmd = *restarting;
+                restarting.reset();
+                openSource(cmd);
+                return;
+            }
             if (FAILED(error) && !closing) {
                 pause(error == DXGI_ERROR_ACCESS_LOST ? L"桌面采集已中断" :
                       error == E_ACCESSDENIED ? L"系统拒绝采集" :
-                      error == E_NOTIMPL ? L"系统不支持采集" : L"采集或图形设备不可用");
+                      error == E_NOTIMPL ? L"系统不支持采集" : L"采集或图形设备不可用", VG_DEVICE, error);
+            } else if (live || awaiting) {
+                pause(L"采集已暂停");
             }
             session.reset();
             restoreAffinity();
@@ -248,32 +386,42 @@ struct Panel {
                 return;
             }
             InvalidateRect(input, nullptr, FALSE);
-            if (retry) {
-                retry = false;
-                PostMessageW(input, ask, epoch, 0);
-            }
+            publish(FAILED(error) ? VG_DEVICE : 0, error);
+            settle();
             return;
         }
         if (session->cancelled() || blocked()) return;
         if (IsIconic(input) || !IsWindowVisible(input) || (live && !IsWindowVisible(visual))) {
             pause(L"面板已隐藏 · 采集停止");
         } else if (!excluded(input) || !excluded(visual)) {
-            pause(L"窗口排除已失效");
+            pause(L"窗口排除已失效", VG_EXCLUSION, E_ACCESSDENIED);
         } else if (session->timedOut(GetTickCount64())) {
-            pause(L"采集或呈现超时");
+            pause(L"采集或呈现超时", VG_DEVICE, DXGI_ERROR_WAIT_TIMEOUT);
         } else if (!live && session->ready()) {
             // Alpha 1 keeps hit testing active. The visual above it is fully click-through.
             if (!SetLayeredWindowAttributes(input, 0, 1, LWA_ALPHA)) {
-                pause(L"窗口合成不可用");
+                pause(L"窗口合成不可用", VG_DEVICE, E_FAIL);
+                return;
+            }
+            if (session->cancelled()) {
+                pause(L"采集已暂停");
                 return;
             }
             if (!SetWindowPos(visual, HWND_TOPMOST, 0, 0, 0, 0,
                               SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
-                pause(L"窗口合成不可用");
+                pause(L"窗口合成不可用", VG_DEVICE, E_FAIL);
+                return;
+            }
+            if (session->cancelled()) {
+                pause(L"采集已暂停");
                 return;
             }
             live = true;
             SetWindowTextW(input, L"Vitra Glass · 正在采集");
+            publish();
+        }
+        if (live && awaiting && session->presentedSeq() == awaiting) {
+            host.complete(std::exchange(awaiting, 0), VG_APPLIED);
         }
     }
 
@@ -282,9 +430,13 @@ struct Panel {
         if (condition == value) return;
         condition = value;
         if (value) pause(L"已暂停 · 需要重新授权");
-        else if (!blocked()) {
-            layout();
-            ShowWindow(input, SW_SHOWNOACTIVATE);
+        else {
+            ++epoch;
+            if (!blocked()) {
+                layout();
+                ShowWindow(input, SW_SHOWNOACTIVATE);
+            }
+            publish();
         }
     }
 
@@ -389,14 +541,16 @@ struct Panel {
         case WM_KEYDOWN:
             if (!(l & (1LL << 30)) || (w >= VK_LEFT && w <= VK_DOWN)) key(w);
             return 0;
-        case ask:
-            if (w == epoch && !session) request(view.material);
+        case VgHost::dispatch:
+            dispatch();
             return 0;
         case DesktopSession::changed:
             if (w == epoch || (session && session->done())) reconcile();
             return 0;
         case WM_TIMER:
             if (w == checkState) {
+                dispatch();
+                if (closing && !session) return 0;
                 if (!closing && !prompting) restrict(full, coversMonitor(screen));
                 reconcile();
             }
@@ -422,11 +576,13 @@ struct Panel {
             }
             return 0;
         case WM_CLOSE:
+            if (closing) return 0;
             closing = true;
             pause(L"正在退出");
             if (!session) DestroyWindow(input);
             return 0;
         case WM_DESTROY:
+            host.attach(nullptr);
             KillTimer(input, checkState);
             if (registered) WTSUnRegisterSessionNotification(input);
             if (visual) DestroyWindow(visual);
@@ -448,21 +604,29 @@ LRESULT CALLBACK inputProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     return panel ? panel->handle(msg, w, l) : DefWindowProcW(hwnd, msg, w, l);
 }
 
-int run(HINSTANCE instance, bool solid)
+int run(HINSTANCE instance, VgHost& host)
 {
     WNDCLASSW wc{};
     wc.hInstance = instance;
     wc.lpfnWndProc = visualProc;
     wc.lpszClassName = visualClass;
-    if (!RegisterClassW(&wc)) return 1;
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 1;
     wc.lpfnWndProc = inputProc;
     wc.lpszClassName = panelClass;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
     wc.style = CS_DBLCLKS;
-    if (!RegisterClassW(&wc)) return 1;
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 1;
 
-    Panel panel;
+    Panel panel{host};
+    // Initialization can fail after creating one or both windows. Destroy them
+    // on the STA while the panel and its notification registrations still exist.
+    struct Cleanup {
+        Panel& panel;
+        ~Cleanup() {
+            if (panel.input && IsWindow(panel.input)) DestroyWindow(panel.input);
+        }
+    } cleanup{panel};
     constexpr DWORD top = WS_EX_TOPMOST | WS_EX_LAYERED;
     panel.input = CreateWindowExW(top | WS_EX_APPWINDOW, panelClass, title, WS_POPUP,
         0, 0, 1, 1, nullptr, nullptr, instance, &panel);
@@ -479,7 +643,9 @@ int run(HINSTANCE instance, bool solid)
     if (!panel.registered || !panel.visual) panel.status = L"窗口保护不可用";
     ShowWindow(panel.input, SW_SHOWNORMAL);
     UpdateWindow(panel.input);
-    if (!solid) PostMessageW(panel.input, ask, panel.epoch, 0);
+    host.attach(panel.input);
+    panel.publish();
+    panel.dispatch();
     MSG msg{};
     int result{};
     while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
@@ -490,14 +656,13 @@ int run(HINSTANCE instance, bool solid)
 }
 
 } // namespace
-} // namespace vitra
-
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
+int runDesktop(VgHost& host)
 {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
     BufferedPaintInit();
-    const int result = vitra::run(instance, lstrcmpiW(args, L"--solid") == 0);
+    const int result = run(GetModuleHandleW(nullptr), host);
     BufferedPaintUnInit();
     CoUninitialize();
     return result;
 }
+} // namespace vitra

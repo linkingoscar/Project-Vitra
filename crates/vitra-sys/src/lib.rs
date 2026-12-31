@@ -1,0 +1,142 @@
+//! Safe single-threaded ownership of the native glass host.
+
+use std::marker::PhantomData;
+use std::mem::{forget, size_of};
+use std::ptr::{self, NonNull};
+use std::rc::Rc;
+
+#[path = "../../../abi/vitra_glass.rs"]
+mod ffi;
+
+// Only fixed-layout value types and protocol constants leave this crate.
+pub use ffi::{
+    VgCmd, VgEvent, VG_ABI_VERSION, VG_ALLOW, VG_APPLIED, VG_APPLY, VG_BUSY, VG_CLEAR, VG_CLOSED,
+    VG_CLOSING, VG_DEMO, VG_DENIED, VG_DEVICE, VG_DISPLAY, VG_EXCLUSION, VG_EXPIRED, VG_FAILED,
+    VG_FAULT, VG_FROST, VG_FULLSCREEN, VG_HIDDEN, VG_HIDE, VG_INHIBIT, VG_INTENT, VG_INVALID,
+    VG_LIVE, VG_LOCKED, VG_MANUAL, VG_OK, VG_PAUSE, VG_PRESENTATION, VG_PREVIEW, VG_QUIESCED,
+    VG_REDUCED, VG_REJECTED, VG_RESUME, VG_RETRY, VG_REVOKED, VG_SHUTDOWN, VG_SLEEP, VG_SOLID,
+    VG_STALE, VG_STARTING, VG_STATE, VG_STOPPING, VG_SYNC, VG_TIMEOUT, VG_VERSION, VG_WANT_CLEAR,
+    VG_WANT_FROST,
+};
+
+/// Unique, thread-affine owner. Native events are polled on the creating thread.
+///
+/// ```compile_fail
+/// fn must_be_send<T: Send>() {}
+/// must_be_send::<vitra_sys::Host>();
+/// ```
+/// ```compile_fail
+/// fn must_be_sync<T: Sync>() {}
+/// must_be_sync::<vitra_sys::Host>();
+/// ```
+pub struct Host {
+    raw: NonNull<ffi::VgHost>,
+    owner: PhantomData<Rc<()>>,
+}
+
+fn check(code: i32) -> Result<(), i32> {
+    match code {
+        VG_OK => Ok(()),
+        other => Err(other),
+    }
+}
+
+impl Host {
+    pub fn create() -> Result<Self, i32> {
+        let mut raw = ptr::null_mut();
+        // SAFETY: the output slot is local, writable and initially null.
+        check(unsafe { ffi::vg_create(VG_ABI_VERSION, &mut raw) })?;
+        Ok(Self {
+            raw: NonNull::new(raw).ok_or(VG_FAILED)?,
+            owner: PhantomData,
+        })
+    }
+
+    /// Success indicates acceptance. Terminal results arrive through poll.
+    pub fn submit(&mut self, mut cmd: VgCmd) -> Result<(), i32> {
+        cmd.size = size_of::<VgCmd>() as u32;
+        // SAFETY: the native queue copies cmd before returning. No pointers are retained.
+        check(unsafe { ffi::vg_submit(self.raw.as_ptr(), &cmd) })
+    }
+
+    pub fn poll(&mut self, timeout_ms: u32) -> Result<Option<VgEvent>, i32> {
+        let mut event = VgEvent {
+            size: size_of::<VgEvent>() as u32,
+            ..VgEvent::default()
+        };
+        // SAFETY: exclusive host access and a correctly sized, initialized output buffer.
+        match unsafe { ffi::vg_poll(self.raw.as_ptr(), timeout_ms, &mut event) } {
+            VG_OK if event.size as usize == size_of::<VgEvent>() => Ok(Some(event)),
+            VG_OK => Err(VG_VERSION),
+            VG_TIMEOUT => Ok(None),
+            code => Err(code),
+        }
+    }
+
+    fn release(&mut self, timeout_ms: u32) -> Result<(), i32> {
+        let mut raw = self.raw.as_ptr();
+        // SAFETY: stop must confirm that both native threads have exited before destruction.
+        check(unsafe { ffi::vg_stop(raw, timeout_ms) })?;
+        // SAFETY: this is the sole owner and stop succeeded. Failure retains ownership.
+        check(unsafe { ffi::vg_destroy(&mut raw) })?;
+        debug_assert!(raw.is_null());
+        Ok(())
+    }
+
+    /// On timeout retain the owner for another stop attempt or diagnostic polling.
+    pub fn close(mut self, timeout_ms: u32) -> Result<(), (Self, i32)> {
+        match self.release(timeout_ms) {
+            Ok(()) => {
+                forget(self); // Already destroyed. Do not run Drop on the former address.
+                Ok(())
+            }
+            Err(code) => Err((self, code)),
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // Keep a timed-out native host allocated rather than freeing live thread state.
+        let _ = self.release(1_000);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn real_host_starts_solid_and_stops_without_capture() {
+        let mut host = Host::create().expect("create native host");
+        let initial = host.poll(5_000).unwrap().expect("initial state");
+        assert_eq!((initial.kind, initial.state, initial.seq), (VG_STATE, VG_SOLID, 0));
+        let cmd = VgCmd {
+            op: VG_SYNC,
+            seq: 1,
+            epoch: initial.epoch,
+            flags: VG_PAUSE,
+            edge: 1.0,
+            ..VgCmd::default()
+        };
+        host.submit(cmd).expect("submit pure solid state");
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < end, "missing terminal receipt");
+            if let Some(event) = host.poll(100).unwrap() {
+                assert_ne!(event.state, VG_LIVE);
+                if event.seq == cmd.seq {
+                    assert_eq!(event.kind, VG_QUIESCED);
+                    break;
+                }
+            }
+        }
+        let stopped = match host.close(0) {
+            Ok(()) => return,
+            Err((owner, VG_TIMEOUT)) => owner,
+            Err((_, code)) => panic!("stop failed: {code}"),
+        };
+        assert!(stopped.close(5_000).is_ok());
+    }
+}

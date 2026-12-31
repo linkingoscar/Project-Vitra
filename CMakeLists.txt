@@ -9,6 +9,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/W4;/utf-8;/guard:cf>"
     "$<$<COMPILE_LANGUAGE:CXX>:/permissive->")
 add_link_options(/GUARD:CF /CETCOMPAT)
@@ -18,7 +19,7 @@ add_subdirectory(native/glass)
 enable_language(RC)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_library(vitra_scene STATIC native/host/backdrop.cpp native/host/chrome.cpp native/host/lens.cpp)
-target_include_directories(vitra_scene PUBLIC native/host)
+target_include_directories(vitra_scene PUBLIC native/host abi)
 target_link_libraries(vitra_scene PUBLIC vitra_glass gdi32 user32)
 
 set(icon "${CMAKE_CURRENT_BINARY_DIR}/vitra.ico")
@@ -36,18 +37,32 @@ endfunction()
 vitra_app(VitraGlassDemo native/host/main.cpp native/host/compositor.cpp)
 target_compile_definitions(VitraGlassDemo PRIVATE VITRA_GRID_DEMO)
 
-add_library(vitra_capture STATIC native/capture/monitor.cpp)
+add_library(vitra_capture STATIC native/capture/monitor.cpp native/host/desktop_prompt.cpp)
 target_link_libraries(vitra_capture PRIVATE vitra_glass windowsapp)
 add_library(vitra_desktop STATIC native/host/desktop_session.cpp
     native/host/desktop_chrome.cpp)
 target_include_directories(vitra_desktop PRIVATE native/capture)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
-vitra_app(VitraGlass native/host/desktop.cpp native/host/desktop_prompt.cpp)
-target_link_libraries(VitraGlass PRIVATE vitra_desktop vitra_capture)
+add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp)
+target_link_libraries(vitra_host PUBLIC vitra_desktop)
+
+# Cargo links the final GUI executable. Keep the icon, version and embedded
+# Atrium license identical to the previous C++ entry point.
+get_filename_component(sdk_bin "${VG_FXC}" DIRECTORY)
+set(sdk_include "${sdk_bin}/../../../Include/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
+set(app_res "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/vitra.res")
+add_custom_command(OUTPUT "${app_res}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>"
+    COMMAND "${sdk_bin}/rc.exe" /nologo /i "${sdk_include}/um" /i "${sdk_include}/shared"
+            /i "${CMAKE_CURRENT_BINARY_DIR}" /i "${PROJECT_SOURCE_DIR}/third-party/atrium"
+            /fo "${app_res}" "${PROJECT_SOURCE_DIR}/native/host/demo.rc"
+    DEPENDS vitra_icon "${icon}" native/host/demo.rc third-party/atrium/LICENSE
+    VERBATIM)
+add_custom_target(vitra_res ALL DEPENDS "${app_res}")
 
 include(CTest)
 if(BUILD_TESTING)
-    # Compile identical layout assertions in both languages without linking a host.
+    # Keep the independently compiled C/C++ layout assertions.
     enable_language(C)
     configure_file(tests/abi_layout.c abi_layout_cpp.cpp COPYONLY)
     add_library(vitra_abi_layout OBJECT tests/abi_layout.c "${CMAKE_CURRENT_BINARY_DIR}/abi_layout_cpp.cpp")
@@ -71,23 +86,29 @@ if(BUILD_TESTING)
     add_test(NAME demo.composition COMMAND vitra_demo_window "$<TARGET_FILE:VitraGlassDemo>" composition)
     set_tests_properties(demo.geometry demo.preview demo.window demo.composition PROPERTIES TIMEOUT 45)
 
-    # The host accepting test consent is never linked to the real WGC adapter.
-    vitra_app(VitraGlassSynthetic native/host/desktop.cpp tests/synthetic_monitor.cpp)
-    target_link_libraries(VitraGlassSynthetic PRIVATE vitra_desktop)
+    # Test consent and synthetic frames are one inseparable link-time replacement.
+    add_library(vitra_synthetic STATIC tests/synthetic_monitor.cpp)
+    target_include_directories(vitra_synthetic PRIVATE native/capture)
+    target_link_libraries(vitra_synthetic PRIVATE vitra_scene)
+    add_executable(vitra_host_tests tests/host_abi.cpp)
+    target_link_libraries(vitra_host_tests PRIVATE vitra_host vitra_synthetic)
+    add_test(NAME host.protocol COMMAND vitra_host_tests)
     add_executable(vitra_desktop_pixels tests/desktop_pixels.cpp)
     target_include_directories(vitra_desktop_pixels PRIVATE native/capture)
     target_link_libraries(vitra_desktop_pixels PRIVATE vitra_scene)
     add_executable(vitra_desktop_window tests/desktop_window.cpp)
-    add_dependencies(vitra_desktop_window VitraGlass VitraGlassSynthetic)
     target_link_libraries(vitra_desktop_window PRIVATE vitra_scene)
     add_test(NAME desktop.pixels COMMAND vitra_desktop_pixels)
     add_test(NAME desktop.window COMMAND vitra_desktop_window
-        "$<TARGET_FILE:VitraGlass>" "$<TARGET_FILE:VitraGlassSynthetic>")
-    set_tests_properties(desktop.pixels desktop.window PROPERTIES TIMEOUT 45)
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraGlass.exe"
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraGlassSynthetic.exe")
+    set_tests_properties(desktop.pixels desktop.window host.protocol PROPERTIES TIMEOUT 45)
     add_executable(vitra_wgc_window tests/wgc_window.cpp native/capture/monitor.cpp)
     target_compile_definitions(vitra_wgc_window PRIVATE VITRA_WGC_TEST_WINDOW)
     target_include_directories(vitra_wgc_window PRIVATE native/capture)
     target_link_libraries(vitra_wgc_window PRIVATE vitra_glass windowsapp d3d11 user32 gdi32)
     add_test(NAME desktop.wgc_window COMMAND vitra_wgc_window)
     set_tests_properties(desktop.wgc_window PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+    set_tests_properties(demo.window demo.composition desktop.window desktop.wgc_window host.protocol
+        PROPERTIES RUN_SERIAL TRUE)
 endif()

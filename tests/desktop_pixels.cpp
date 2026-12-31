@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -20,12 +21,13 @@ void require(bool pass, const char* reason)
 }
 
 // Read just the panel body, excluding its shadow and margin.
-Image draw(Lens& lens, const LastFrame& snapshot, int left, int top, Material material = Material::Clear)
+Image draw(Lens& lens, const LastFrame& snapshot, int left, int top, Material material = Material::Clear,
+           const VgCmd& params = {})
 {
     Geometry g;
     g.scale = 1;
     g.panel = {left, top, left + 320, top + 180};
-    require(lens.drawDesktop(g, material, snapshot.get()), "desktop presentation failed");
+    require(lens.drawDesktop(g, material, snapshot.get(), params), "desktop presentation failed");
     const auto& gpu = lens.gpu();
     const RECT bounds = surfaceBounds(g);
     const UINT x = left - bounds.left, y = top - bounds.top;
@@ -56,8 +58,55 @@ int contrast(const Image& image)
     return high - low;
 }
 
+void checkMaterial()
+{
+    Geometry g;
+    g.layout(1040, 650, 1.25f);
+    VgCmd cmd{};
+    cmd.size = sizeof(cmd);
+    cmd.blur = 0.4f;
+    cmd.transparency = 0.8f;
+    cmd.radius = g.radiusDip = 20;
+    cmd.refraction = 12;
+    cmd.edge = 8;
+    cmd.dispersion = 0.4f;
+    cmd.highlight = 0.7f;
+    cmd.shadow = 0.2f;
+    cmd.tint_rgb = 0xff8000;
+    const auto p = mapMaterial(g, Material::Clear, cmd);
+    require(p.radius == 25 && p.radius == g.radius() && p.edge == 10 && p.refract == 15,
+            "material DIP conversion diverged from hit testing");
+    require(p.blurMix == 1 && std::abs(p.blurLod - 2.8f) < 0.001f &&
+            std::abs(p.tintMix - 0.2f) < 0.001f && p.tintA == 1 && p.tintR == 1 &&
+            p.tintG == 128.f / 255.f && p.tintB == 0, "incorrect material color or blur mapping");
+    require(p.highlight == cmd.highlight && p.shadow == cmd.shadow && p.fade == 0 &&
+            p.fromArea._11 == 1 && p.fromArea._22 == 1, "shader defaults overwritten");
+    const auto frost = mapMaterial(g, Material::Frost, cmd);
+    require(frost.refract == 0 && frost.dispersion == 0 && frost.rippleA == 0 &&
+            frost.blurLod == p.blurLod, "frost retained lens distortion");
+
+    g.panel = {0, 0, 200, 100};
+    g.scale = 4;
+    cmd.radius = 64;
+    cmd.edge = 24;
+    cmd.refraction = 24;
+    cmd.blur = 0.125f;
+    cmd.dispersion = 1;
+    const auto limited = mapMaterial(g, Material::Clear, cmd);
+    require(limited.radius == 50 && limited.edge == 50 && limited.blurMix == 0.5f &&
+            limited.refract * (1 + limited.dispersion) < atrium::GlassRenderer::kPad,
+            "extreme DPI exceeded the panel or sampling margin");
+    cmd.blur = std::numeric_limits<float>::quiet_NaN();
+    try {
+        mapMaterial(g, Material::Clear, cmd);
+        throw std::runtime_error("accepted non-finite material");
+    } catch (const std::invalid_argument&) {}
+    std::puts("Material mapping: DPI, blur, tint, frost and sample limits passed");
+}
+
 void run()
 {
+    checkMaterial();
     Lens lens(nullptr, nullptr);
     const auto& gpu = lens.gpu();
     LastFrame snapshot;
@@ -104,6 +153,13 @@ void run()
     const auto blurred = contrast(draw(lens, snapshot, 320, 180, Material::Frost));
     std::printf("Desktop WARP contrast after source update: clear=%d frost=%d\n", sharp, blurred);
     require(sharp > 130 && blurred < 25, "stationary lens did not follow new content or blur it");
+    VgCmd color{};
+    color.size = sizeof(color);
+    color.edge = 8;
+    color.tint_rgb = 0x22abdf;
+    const auto tinted = draw(lens, snapshot, 320, 180, Material::Clear, color)[middle];
+    require(tinted.r == 0x22 && tinted.g == 0xab && tinted.b == 0xdf && tinted.a == 255,
+            "command tint did not reach the shader");
     snapshot.clear();
     require(!snapshot.get(), "cache survived session reset");
     try {

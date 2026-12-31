@@ -4,6 +4,63 @@
 
 #define VG_ABI_VERSION 0x00010000u
 
+/* Commands, SYNC flags, presets, events, states, blockers, reasons, return codes. */
+/* ALLOW | RESUME requests interactive consent. It never bypasses the native prompt. */
+#define VG_SYNC 1u
+#define VG_PREVIEW 2u
+#define VG_APPLY 3u
+#define VG_RETRY 4u
+#define VG_INHIBIT 5u
+
+#define VG_ALLOW 1u
+#define VG_PAUSE 2u
+#define VG_DEMO 4u
+#define VG_HIDE 8u
+#define VG_REDUCED 16u
+#define VG_RESUME 32u
+
+#define VG_CLEAR 0u
+#define VG_FROST 1u
+
+#define VG_STATE 1u
+#define VG_APPLIED 2u
+#define VG_REJECTED 3u
+#define VG_QUIESCED 4u
+#define VG_FAULT 5u
+#define VG_INTENT 6u
+#define VG_CLOSED 7u
+
+#define VG_SOLID 0u
+#define VG_STARTING 1u
+#define VG_LIVE 2u
+#define VG_STOPPING 3u
+#define VG_HIDDEN 4u
+
+#define VG_MANUAL 1u
+#define VG_FULLSCREEN 2u
+#define VG_LOCKED 4u
+#define VG_SLEEP 8u
+#define VG_DISPLAY 16u
+#define VG_PRESENTATION 32u
+
+#define VG_WANT_CLEAR 1u
+#define VG_WANT_FROST 2u
+#define VG_DENIED 3u
+#define VG_DEVICE 4u
+#define VG_EXCLUSION 5u
+#define VG_REVOKED 6u
+#define VG_STALE 7u
+#define VG_SHUTDOWN 8u
+
+#define VG_OK 0
+#define VG_TIMEOUT 1
+#define VG_INVALID (-1)
+#define VG_VERSION (-2)
+#define VG_EXPIRED (-3)
+#define VG_BUSY (-4)
+#define VG_CLOSING (-5)
+#define VG_FAILED (-6)
+
 typedef struct VgHost VgHost;
 
 typedef struct VgCmd {

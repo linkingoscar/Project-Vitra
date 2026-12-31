@@ -2,7 +2,7 @@
 
 Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目标是提供一条悬浮应用栏（Dock），让用户启动应用、切换窗口、自由调节玻璃材质，同时保留熟悉的系统任务栏。
 
-**开发状态**　v0.1 已进入 C 阶段。Vitra Glass 可作为独立的桌面悬浮面板使用。征得同意并确认自身窗口已排除后，程序通过 Windows Graphics Capture 采集主显示器，按面板位置实时折射或模糊背景。
+**开发状态**　v0.1 已进入 D 阶段。Rust 控制桌面版的授权请求和材质切换，C++ 管理窗口、采集与渲染。用户同意且窗口排除成功后，面板通过 Windows Graphics Capture 获取主显示器画面，实时折射或模糊背景。
 
 ## 先验证一块玻璃
 
@@ -13,7 +13,9 @@ Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目�
 
 ## 云端构建与测试
 
-发往 `main` 的拉取请求和合并后的提交都会触发检查，也可以手动运行工作流。云端使用 Visual Studio 2022、Windows SDK、CMake、Python 和 fxc，静态链接 MSVC 运行库。[C 与 Rust 接口](abi/) 目前只验证声明和内存布局。
+发往 `main` 的拉取请求和合并后的提交都会触发检查，也可以手动运行工作流。云端使用 Visual Studio 2022、Windows SDK、CMake、Python 和 fxc 构建原生静态库，再由 Cargo 链接桌面版单文件 EXE。MSVC 运行库静态链接。
+
+在 **Link Rust controller and run workspace tests** 中查看 [控制策略](crates/vitra-core)、[宿主封装](crates/vitra-sys)和[主程序](crates/vitra-app)的测试结果。[C 与 Rust 接口](abi/) 只传递按值复制的命令和事件。宿主会拒绝过期的恢复请求，允许高优先级撤权抢占材质提交。只有原生线程退出后才能销毁句柄。桌面纹理始终由渲染线程持有。
 
 在 **MSVC x64 / WARP → Verify synthetic frames and window behavior without desktop capture** 中查看折射、模糊、缓存重裁与交互结果。桌面版在 CI 中只运行纯色模式。另一个只链接合成帧源的测试程序验证授权、窗口合成、停采和失效回退。WGC 集成测试只允许采集测试进程自己的红蓝色块窗口。便携包和网格预览保存 14 天。真实主屏取景、防重影、显卡性能和多屏 DPI 切换需要实机验证。
 
