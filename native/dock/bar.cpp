@@ -12,6 +12,7 @@ namespace vitra::dock {
 namespace {
 constexpr UINT_PTR motion = 42;
 constexpr UINT trayMessage = WM_APP + 33;
+constexpr UINT raiseIcons = WM_APP + 35;
 constexpr const wchar_t* apps[] = {
     L"文件资源管理器", L"Microsoft Edge", L"记事本", L"计算器", L"画图", L"设置", L"终端", L"任务管理器"
 };
@@ -406,6 +407,15 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l)
 {
     if (msg && msg == taskbarCreated) { notify(NIM_ADD); return 0; }
     switch (msg) {
+    case WM_ACTIVATE:
+        // The standalone overlay has no owner. Activation of the input HWND
+        // can move its solid fill above the icons, including on menu dismissal.
+        if (LOWORD(w) != WA_INACTIVE) PostMessageW(input, raiseIcons, 0, 0);
+        break;
+    case raiseIcons:
+        if (IsWindowVisible(overlay) && !IsWindowVisible(menu.window))
+            SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return 0;
     case WM_DESTROY:
         if (tray) notify(NIM_DELETE);
         break;

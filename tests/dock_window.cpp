@@ -135,6 +135,14 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
     send(menu, WM_KEYDOWN, VK_ESCAPE, 0);
     send(panel, WM_KEYDOWN, VK_ESCAPE, 0);
     require(!visible(pid, L"VitraDockMenu"), "keyboard menu did not close");
+    waitFor(child.hProcess, [&] {
+        // Check actual stacking after activating the input and closing its popup.
+        // The solid background must never obscure the art.
+        HWND cursor = GetWindow(panel, GW_HWNDPREV);
+        for (int i = 0; cursor && i < 1024; ++i, cursor = GetWindow(cursor, GW_HWNDPREV))
+            if (cursor == art) return true;
+        return false;
+    }, "input obscured Dock icons after menu dismissal");
     require(IsWindowVisible(panel) && IsWindowVisible(art) &&
             (visible(pid, L"VitraDockSurface") != nullptr) == synthetic, "menu changed presentation mode");
     require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == (synthetic ? 1u : 0u),
@@ -154,6 +162,19 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
             int a{}, b{};
             return (file >> a >> b) && a == 2 && b == 1;
         }, "drag did not reorder pins");
+    }
+
+    if (synthetic) {
+        send(panel, WM_KEYDOWN, '3', 0);
+        waitFor(child.hProcess, [&] {
+            DWORD affinity{};
+            BYTE alpha{};
+            return !visible(pid, L"VitraDockSurface") && IsWindowVisible(art) &&
+                   IsWindowVisible(panel) && GetLayeredWindowAttributes(panel, nullptr, &alpha, nullptr) &&
+                   alpha == 255 && (!GetWindowDisplayAffinity(panel, &affinity) || affinity == WDA_NONE);
+        }, "pause did not retire glass and restore solid Dock");
+        require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 1u,
+                "pausing prompted for consent again");
     }
 
     require(PostMessageW(panel, WM_CLOSE, 0, 0) != FALSE, "WM_CLOSE failed");
