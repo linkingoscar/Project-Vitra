@@ -261,11 +261,11 @@ void MaterialEditor::layout(UINT dpi, const RECT* suggested)
         return CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
     };
-    const HFONT old[]{body, heading, title, small};
+    const HFONT old[]{body, heading, title, captionFont};
     body = font(14, FW_NORMAL);
     heading = font(15, FW_SEMIBOLD);
     title = font(23, FW_BOLD);
-    small = font(13, FW_NORMAL);
+    captionFont = font(13, FW_NORMAL);
     const auto place = [&](int id, int x0, int y0, int w, int h, HFONT face = nullptr) {
         if (auto child = GetDlgItem(window, id)) {
             SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(face ? face : body), FALSE);
@@ -273,13 +273,13 @@ void MaterialEditor::layout(UINT dpi, const RECT* suggested)
         }
     };
     place(Brand, 71, 15, 96, 31, title);
-    place(Product, 72, 43, 95, 20, small);
+    place(Product, 72, 43, 95, 20, captionFont);
     place(MaterialPage, 14, 96, 150, 46, heading);
     place(DockPage, 14, 150, 150, 46, heading);
     place(Session, 43, 477, 124, 26, heading);
-    place(Hint, 23, 503, 147, 24, small);
+    place(Hint, 23, 503, 147, 24, captionFont);
     place(Title, left + 2, 16, 119, 42, title);
-    place(PresetTag, left + 115, 24, 60, 27, small);
+    place(PresetTag, left + 115, 24, 60, 27, captionFont);
     place(Compare, right - 150, 19, 150, 36);
     place(GroupA, left + 4, 68, 410, 24, heading);
     place(GroupB, left + 4, rowTop(dockPage ? 4 : 3, dockPage) - 32, 410, 24, heading);
@@ -300,7 +300,7 @@ void MaterialEditor::layout(UINT dpi, const RECT* suggested)
             place(Always + i, 338 + i * 119, rowTop(5, true) + 8, 118, 32);
         }
     }
-    place(Feedback, left + 3, 440, right - left - 4, 32, small);
+    place(Feedback, left + 3, 440, right - left - 4, 32, captionFont);
     place(Reset, left, 492, 94, 40);
     place(Undo, left + 98, 492, 94, 40);
     place(Cancel, right - 196, 492, 90, 40);
@@ -740,8 +740,8 @@ LRESULT CALLBACK MaterialEditor::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         self->window = self->hovered = nullptr;
         self->releaseCanvas();
-        for (auto f : {self->body, self->heading, self->title, self->small}) if (f) DeleteObject(f);
-        self->body = self->heading = self->title = self->small = nullptr;
+        for (auto f : {self->body, self->heading, self->title, self->captionFont}) if (f) DeleteObject(f);
+        self->body = self->heading = self->title = self->captionFont = nullptr;
         if (self->graphics) GdiplusShutdown(self->graphics);
         self->graphics = 0;
         break;

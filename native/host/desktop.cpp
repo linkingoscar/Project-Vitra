@@ -311,8 +311,8 @@ struct Panel {
             if (!editor.visible()) edit(VG_EDIT_UNDO);
             return;
         }
-        const auto& current = view.params.size ? view.params : *defaults;
-        if (!editor.open(input, current, *defaults, bar ? &savedStyle : nullptr, live)) {
+        const auto& initial = view.params.size ? view.params : *defaults;
+        if (!editor.open(input, initial, *defaults, bar ? &savedStyle : nullptr, live)) {
             if (bar) bar->notice(L"无法安全显示琉境设置");
             else MessageBeep(MB_ICONWARNING);
         }

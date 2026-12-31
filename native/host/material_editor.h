@@ -37,7 +37,7 @@ public:
 private:
     HWND window{}, panel{};
     HWND hovered{};
-    HFONT body{}, heading{}, title{}, small{};
+    HFONT body{}, heading{}, title{}, captionFont{};
     HDC background{};
     HBITMAP canvas{};
     HGDIOBJ prior{};
