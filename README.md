@@ -2,13 +2,13 @@
 
 Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目标是提供一条悬浮应用栏（Dock），让用户启动应用、切换窗口、自由调节玻璃材质，同时保留熟悉的系统任务栏。
 
-**开发状态**　v0.1 已进入 E1 阶段。玻璃 Dock 可启动内置应用、在运行中的窗口间切换，并显示图标悬停动画。Rust 管理应用分组、固定顺序和授权状态。C++ 管理原生窗口、采集与渲染。动态应用图标在后台转换，悬停时直接复用像素。
+**开发状态**　v0.1 已进入 E2 阶段。玻璃 Dock 可从运行窗口、已安装应用列表、本地 EXE 或快捷方式添加固定项。Rust 管理分组、固定配置和采集授权。C++ 处理应用索引、快捷方式解析、窗口识别、图标提取、采集与渲染。
 
 ## 体验 Windows 版本
 
 登录 GitHub，打开 [Windows glass 构建记录](https://github.com/linkingoscar/Project-Vitra/actions/workflows/windows.yml)，选择最近成功的 `main` 构建。在 **Artifacts** 中下载对应的单文件 EXE，或带校验和及说明的同名 win-x64 压缩包。三个版本均为未签名的 Windows 11 x64 体验版。
 
-- [玻璃应用栏 VitraDock.exe](DOCK.md)　点击图标启动应用或选择窗口，拖动调整固定顺序。使用右侧 V 菜单切换材质和停止采集。拒绝采集后仍可使用。
+- [玻璃应用栏 VitraDock.exe](DOCK.md)　从右侧 V 菜单添加程序或快捷方式，也可右键固定运行中的应用。点击图标启动应用或选择窗口，拖动调整固定顺序。拒绝采集后仍可使用。
 - [桌面版 VitraGlass.exe](DESKTOP.md)　拖动面板经过文字和视频，滚轮缩放，双击切换清透和磨砂，右键停止采集。拒绝授权时仍可使用纯色面板。
 - [网格演示版 VitraGlassDemo.exe](DEMO.md)　使用程序生成的曲线与网格，保留独立演示窗口，不链接桌面采集模块。
 
@@ -25,6 +25,8 @@ Dock 的原生测试包括布局与动画（`dock.layout`）、异步图标与�
 ## Atrium 源码复用
 
 玻璃渲染保留 [Atrium Desktop 原有版本](https://github.com/wynter-yaxley/atrium-desktop/tree/faf3d9ed193ee2be855d8cd949109300a7730557)。Dock 共享其中的 `motion.h`，从[另一固定版本](https://github.com/wynter-yaxley/atrium-desktop/tree/8fda9ca385d057d7ec5875beffcb4621e05ae43d)引入工作区定位、图标像素和缓存模块，并适配只读窗口识别与对话框选择逻辑。两份源码保留同一份 [MIT 许可](third-party/atrium/LICENSE)。
+
+E2 继续从同一 Dock 版本适配开始菜单与 AppsFolder 索引、快捷方式读取、启动参数处理、打包应用激活和图标提取。应用目录仅提供候选项，用户确认后才保存启动信息。云测用临时快捷方式和受控子进程检查目标变更、参数区分、图标与多实例分组。
 
 `verify.py` 离线核对[渲染清单](third-party/atrium.json)和 [Dock 清单](third-party/atrium-dock.json)、原样引入的文件及许可证。局部适配在清单中单独记录来源和目标文件，构建无需下载完整上游项目。
 

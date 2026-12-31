@@ -1,8 +1,10 @@
 #pragma once
 
 #include <windows.h>
+#include "launch.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -22,9 +24,11 @@ struct IconSource {
     std::uint64_t app, token;
     HWND hwnd;
     DWORD pid;
+    std::wstring file{};
 };
 
-// UI-thread only. Only opaque, process-local IDs cross the controller ABI.
+// UI-thread only. Launch targets come from the approved pin list, never
+// from window captions, relaunch commands or the window's claimed ID.
 class Catalog {
 public:
     Catalog();
@@ -32,6 +36,9 @@ public:
     std::vector<Window> scan();
     bool activate(std::uint64_t token);
     bool launch(std::uint64_t app);
+    bool bind(std::map<std::uint64_t, Launch> pins);
+    std::uint64_t builtin(const Launch& pin) const;
+    std::wstring pinSource(std::uint64_t app, std::wstring* model = nullptr) const;
     std::vector<IconSource> iconSources(std::uint64_t app) const;
 
 private:

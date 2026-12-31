@@ -1,0 +1,280 @@
+// Adapted from Atrium Desktop 8fda9ca, native/core/shell:
+// app_catalog.cpp (AppsFolder enumeration, sort), app_catalog_stamp.cpp (links),
+// shell_icon.cpp (resource extraction, package lookup, bitmap conversion) and
+// shell_launch.cpp (AUMID activation). MIT, see third-party/atrium-dock/LICENSE.
+// Copyright (c) 2026 wynter-yaxley and Atrium Desktop contributors
+#include "app_index.h"
+#include "icons.h"
+#include "identity.h"
+
+#include <appmodel.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <propsys.h>
+#include <propkey.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <string_view>
+#include <utility>
+
+namespace vitra::dock {
+namespace {
+using Microsoft::WRL::ComPtr;
+using atrium::IconImage;
+using identity::same;
+using Text = std::wstring_view;
+constexpr wchar_t appsFolder[] = L"shell:AppsFolder\\";
+constexpr size_t maxEntries = 2048;
+
+struct ShellString {
+    PWSTR value{};
+    ~ShellString() { CoTaskMemFree(value); }
+};
+
+std::wstring labelOf(Text name)
+{
+    if (name.empty() || name.find_first_of(L"\r\n\t") != Text::npos) return {};
+    size_t n = std::min<size_t>(name.size(), 63);
+    if (IS_HIGH_SURROGATE(name[n - 1])) --n;
+    return std::wstring(name.substr(0, n));
+}
+
+// Do not load arbitrary shell links or their external icon paths when listing
+// Programs. Only the chosen entry is passed to resolveLaunch.
+void collectLinks(const std::wstring& dir, std::vector<AppEntry>& out, const std::atomic<bool>& stopping,
+                  size_t& inspected, unsigned depth = 0)
+{
+    if (depth > 8 || stopping || out.size() >= maxEntries || inspected >= 8192) return;
+    WIN32_FIND_DATAW data{};
+    struct Search {
+        HANDLE handle;
+        ~Search() { if (handle != INVALID_HANDLE_VALUE) FindClose(handle); }
+    } search{FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0)};
+    if (search.handle == INVALID_HANDLE_VALUE) return;
+    do {
+        if (stopping || out.size() >= maxEntries || ++inspected > 8192) break;
+        if (data.dwFileAttributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_REPARSE_POINT))
+            continue;
+        const Text name = data.cFileName;
+        if (name.empty() || name.back() == L'.' || name.back() == L' ' || dir.size() + name.size() + 1 > 1023) continue;
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!same(name, L"Startup")) collectLinks(dir + L"\\" + data.cFileName, out, stopping, inspected, depth + 1);
+        } else if (name.size() > 4 && same(name.substr(name.size() - 4), L".lnk")) {
+            auto label = labelOf(name.substr(0, name.size() - 4));
+            if (!label.empty()) out.push_back({std::move(label), dir + L"\\" + data.cFileName});
+        }
+    } while (FindNextFileW(search.handle, &data));
+}
+
+void arrange(std::vector<AppEntry>& apps)
+{
+    std::sort(apps.begin(), apps.end(), [](const AppEntry& a, const AppEntry& b) {
+        const int order = CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
+                                           a.label.c_str(), -1, b.label.c_str(), -1, nullptr, nullptr, 0);
+        return order == CSTR_EQUAL ? a.source < b.source : order == CSTR_LESS_THAN;
+    });
+    apps.erase(std::unique(apps.begin(), apps.end(), [](const AppEntry& a, const AppEntry& b) {
+        return same(a.source, b.source);
+    }), apps.end());
+}
+
+bool modelSyntax(Text id)
+{
+    const auto bang = id.find(L'!');
+    if (!bang || bang == Text::npos || bang + 1 == id.size() || id.size() > 131 ||
+        id.find(L'!', bang + 1) != Text::npos || id.substr(0, bang).find(L'_') == Text::npos) return false;
+    return std::all_of(id.begin(), id.end(), [](wchar_t c) {
+        return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+               c == L'.' || c == L'_' || c == L'-' || c == L'!';
+    });
+}
+
+std::wstring itemModel(IShellItem2* item)
+{
+    ShellString value;
+    if (FAILED(item->GetString(PKEY_AppUserModel_ID, &value.value)) || !value.value || !modelSyntax(value.value))
+        return {};
+    return value.value;
+}
+
+std::wstring itemLabel(IShellItem* item)
+{
+    ShellString value;
+    if (FAILED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &value.value)) || !value.value) return {};
+    return labelOf(value.value);
+}
+
+void collectPackages(std::vector<AppEntry>& apps, const std::atomic<bool>& stopping)
+{
+    ComPtr<IShellItem> folder;
+    if (stopping || FAILED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr,
+                                                   IID_PPV_ARGS(folder.GetAddressOf()))) || !folder) return;
+    ComPtr<IEnumShellItems> items;
+    if (FAILED(folder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(items.GetAddressOf()))) || !items) return;
+    for (int n = 0; !stopping && n < 4096 && apps.size() < maxEntries; ++n) {
+        ComPtr<IShellItem> item;
+        if (items->Next(1, item.GetAddressOf(), nullptr) != S_OK || !item) break;
+        ShellString parsed;
+        if (FAILED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &parsed.value)) ||
+            !parsed.value || !modelSyntax(parsed.value)) continue;
+        ComPtr<IShellItem2> properties;
+        if (FAILED(item.As(&properties)) || !properties || !same(itemModel(properties.Get()), parsed.value)) continue;
+        auto label = itemLabel(item.Get());
+        if (!label.empty()) apps.push_back({std::move(label), appsFolder + std::wstring(parsed.value)});
+    }
+}
+
+// Verify both a registered package family and the individual AppsFolder item.
+// A window-supplied ID or a path with a shell: prefix cannot stand in for either.
+ComPtr<IShellItem2> packageItem(const std::wstring& source)
+{
+    if (!source.starts_with(appsFolder)) return {};
+    const auto id = source.substr(ARRAYSIZE(appsFolder) - 1);
+    if (!modelSyntax(id)) return {};
+    UINT32 count{}, length{};
+    if (GetPackagesByPackageFamily(id.substr(0, id.find(L'!')).c_str(), &count, nullptr, &length, nullptr)
+        != ERROR_INSUFFICIENT_BUFFER || !count) return {};
+    ComPtr<IShellItem2> item;
+    if (FAILED(SHCreateItemFromParsingName(source.c_str(), nullptr, IID_PPV_ARGS(item.GetAddressOf()))) ||
+        !item || !same(itemModel(item.Get()), id)) return {};
+    return item;
+}
+
+// Top-down BGRA from the Shell. Some providers return straight alpha or a
+// smaller bitmap, but all cached images must be square and premultiplied.
+IconImage bitmapImage(HBITMAP bitmap, int size)
+{
+    BITMAP bm{};
+    if (!GetObjectW(bitmap, sizeof(bm), &bm)) return {};
+    const int w = bm.bmWidth, h = bm.bmHeight;
+    if (w <= 0 || h <= 0 || w > 512 || h > 512) return {};
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+    std::vector<BYTE> bytes(size_t(w) * h * 4);
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return {};
+    const int lines = GetDIBits(dc, bitmap, 0, h, bytes.data(), &info, DIB_RGB_COLORS);
+    DeleteDC(dc);
+    if (lines != h) return {};
+    bool alpha = false, straight = false;
+    for (size_t i = 0; i < bytes.size(); i += 4) {
+        const auto a = bytes[i + 3];
+        alpha |= a != 0;
+        straight |= bytes[i] > a || bytes[i + 1] > a || bytes[i + 2] > a;
+    }
+    if (!alpha) {
+        for (size_t i = 3; i < bytes.size(); i += 4) bytes[i] = 255;
+    } else if (straight) {
+        for (size_t i = 0; i < bytes.size(); i += 4)
+            for (size_t c = 0; c < 3; ++c) bytes[i + c] = BYTE((bytes[i + c] * bytes[i + 3] + 127) / 255);
+    }
+    if (w == size && h == size) return IconImage::FromBgra(size, size, std::move(bytes));
+    std::vector<BYTE> out(size_t(size) * size * 4);
+    const double scale = double(size) / std::max(w, h);
+    const int dw = std::max(1, int(std::lround(w * scale))), dh = std::max(1, int(std::lround(h * scale)));
+    const int ox = (size - dw) / 2, oy = (size - dh) / 2;
+    auto at = [&](int x, int y, int c) {
+        return bytes[(size_t(std::clamp(y, 0, h - 1)) * w + std::clamp(x, 0, w - 1)) * 4 + c];
+    };
+    for (int y = 0; y < dh; ++y) {
+        const double fy = (y + 0.5) * h / dh - 0.5;
+        const int iy = int(std::floor(fy));
+        const double ty = fy - iy;
+        for (int x = 0; x < dw; ++x) {
+            const double fx = (x + 0.5) * w / dw - 0.5;
+            const int ix = int(std::floor(fx));
+            const double tx = fx - ix;
+            for (int c = 0; c < 4; ++c) {
+                const double value = (at(ix, iy, c) * (1 - tx) + at(ix + 1, iy, c) * tx) * (1 - ty)
+                                   + (at(ix, iy + 1, c) * (1 - tx) + at(ix + 1, iy + 1, c) * tx) * ty;
+                out[(size_t(y + oy) * size + x + ox) * 4 + c] = BYTE(std::lround(value));
+            }
+        }
+    }
+    return IconImage::FromBgra(size, size, std::move(out));
+}
+} // namespace
+
+std::vector<AppEntry> detail::indexPrograms(const std::vector<std::wstring>& roots, const std::atomic<bool>& stopping)
+{
+    std::vector<AppEntry> apps;
+    size_t inspected{};
+    for (auto root : roots) {
+        if (stopping) return {};
+        if (localProgramFolder(root)) collectLinks(root, apps, stopping, inspected);
+    }
+    if (stopping) return {};
+    arrange(apps);
+    return apps;
+}
+
+std::vector<AppEntry> indexApps(const std::atomic<bool>& stopping)
+{
+    std::vector<std::wstring> roots;
+    for (const auto folder : {&FOLDERID_Programs, &FOLDERID_CommonPrograms}) {
+        if (stopping) return {};
+        ShellString path;
+        if (SUCCEEDED(SHGetKnownFolderPath(*folder, KF_FLAG_DONT_VERIFY, nullptr, &path.value)) && path.value)
+            roots.emplace_back(path.value);
+    }
+    auto apps = detail::indexPrograms(roots, stopping);
+    collectPackages(apps, stopping);
+    if (stopping) return {};
+    arrange(apps);
+    return apps;
+}
+
+std::optional<Launch> packagedLaunch(const std::wstring& source)
+{
+    auto item = packageItem(source);
+    if (!item) return {};
+    Launch result;
+    result.label = itemLabel(item.Get());
+    if (result.label.empty()) return {};
+    result.source = source;
+    result.model = source.substr(ARRAYSIZE(appsFolder) - 1);
+    return result;
+}
+
+bool startPackaged(const Launch& app)
+{
+    if (!app.target.empty() || !app.args.empty() || !app.workdir.empty() ||
+        app.source != appsFolder + app.model || !packageItem(app.source)) return false;
+    ComPtr<IApplicationActivationManager> activation;
+    if (FAILED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_LOCAL_SERVER,
+                                IID_PPV_ARGS(activation.GetAddressOf()))) || !activation) return false;
+    DWORD pid{};
+    return SUCCEEDED(activation->ActivateApplication(app.model.c_str(), nullptr, AO_NONE, &pid));
+}
+
+IconImage fileIcon(const std::wstring& source, int pixels)
+{
+    if (pixels <= 0 || pixels > 256 || source.empty()) return {};
+    if (source.starts_with(appsFolder)) {
+        auto item = packageItem(source);
+        ComPtr<IShellItemImageFactory> factory;
+        if (!item || FAILED(item.As(&factory)) || !factory) return {};
+        struct Bitmap {
+            HBITMAP value{};
+            ~Bitmap() { if (value) DeleteObject(value); }
+        } bitmap;
+        if (FAILED(factory->GetImage(SIZE{pixels, pixels}, SIIGBF_ICONONLY, &bitmap.value)) || !bitmap.value) return {};
+        return bitmapImage(bitmap.value, pixels);
+    }
+    // Resolve the target, never an untrusted icon location on the link. No
+    // thumbnail providers, external icon helpers or application launches.
+    const auto app = resolveLaunch(source);
+    if (!app || app->target.empty()) return {};
+    struct Icon {
+        HICON value{};
+        ~Icon() { if (value) DestroyIcon(value); }
+    } icon;
+    if (SHDefExtractIconW(app->target.c_str(), 0, 0, &icon.value, nullptr, MAKELONG(pixels, 0)) != S_OK)
+        return {};
+    return decodeIcon(icon.value, pixels);
+}
+
+} // namespace vitra::dock

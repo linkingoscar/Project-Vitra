@@ -1,4 +1,5 @@
-// Inspect our own windows only. No screenshots, app selections or OS prompt responses.
+// Inspect our own windows only. Synthetic pinning uses a link-time picker
+// for the test executable. No screenshots, launcher clicks or OS prompts.
 #include <windows.h>
 
 #include <cstdio>
@@ -63,7 +64,62 @@ void send(HWND window, UINT message, WPARAM w, LPARAM l)
             "Dock message timed out");
 }
 
-void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::filesystem::path& profile)
+// Allow the controller to atomically replace settings during polling.
+std::string prefix(const std::filesystem::path& path)
+{
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    char bytes[64]{};
+    DWORD n{};
+    const auto ok = ReadFile(file, bytes, sizeof(bytes), &n, nullptr);
+    CloseHandle(file);
+    return ok ? std::string(bytes, n) : std::string{};
+}
+
+void editSyntheticPin(const PROCESS_INFORMATION& child, HWND panel, const std::filesystem::path& order,
+                      bool restart, std::string& original)
+{
+    const std::string magic("VITRA2\0", 7);
+    if (!restart) {
+        // On an unusually narrow screen the drag exercise can be skipped.
+        original = prefix(order);
+        if (original.empty()) original = "1\n2\n3\n4\n5\n6\n";
+    } else {
+        require(prefix(order).starts_with(magic), "encrypted profile not retained on restart");
+    }
+
+    send(panel, WM_KEYDOWN, VK_END, 0);
+    send(panel, WM_KEYDOWN, VK_RETURN, 0);
+    HWND menu{};
+    const auto menuOpen = [&] {
+        menu = visible(child.dwProcessId, L"VitraDockMenu");
+        return menu && GetWindow(menu, GW_OWNER) == panel;
+    };
+    waitFor(child.hProcess, menuOpen, "settings menu did not open");
+    // Optional page navigation precedes the fixed entries. Count from Quit.
+    send(menu, WM_KEYDOWN, VK_END, 0);
+    for (int i = 0; i < (restart ? 6 : 5); ++i) send(menu, WM_KEYDOWN, VK_UP, 0);
+    send(menu, WM_KEYDOWN, VK_RETURN, 0);
+    if (!restart) {
+        require(GetPropW(panel, L"TestPinConfirmed") == panel, "synthetic program not reviewed");
+        waitFor(child.hProcess, [&] {
+            const auto bytes = prefix(order);
+            return bytes.size() > magic.size() && bytes.starts_with(magic);
+        }, "adding a custom pin did not persist the protected profile");
+    } else {
+        // The last entry in the pin list is the custom app restored by Rust.
+        waitFor(child.hProcess, menuOpen, "restored pin list did not appear");
+        send(menu, WM_KEYDOWN, VK_END, 0);
+        send(menu, WM_KEYDOWN, VK_RETURN, 0);
+        waitFor(child.hProcess, [&] { return prefix(order) == original; },
+                "removing restored pin did not preserve the original order");
+        require(!GetPropW(panel, L"TestPinConfirmed"), "removal reopened the picker");
+    }
+}
+
+void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::filesystem::path& profile,
+              bool restart, std::string& original)
 {
     const DWORD pid = child.dwProcessId;
     HWND panel{}, art{}, surface{};
@@ -150,8 +206,8 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
 
     // Verify the complete UI -> Rust edit -> atomic commit path in this
     // child's private profile. Never click a launcher as part of this test.
-    if (bar.right - bar.left >= MulDiv(216, height, 80)) {
-        auto order = profile / L"Vitra" / L"dock-v1.txt";
+    const auto order = profile / L"Vitra" / L"dock-v1.txt";
+    if (!restart && bar.right - bar.left >= MulDiv(216, height, 80)) {
         require(!std::filesystem::exists(order), "wrote settings without an edit");
         const LPARAM second = MAKELPARAM(MulDiv(109, height, 80), height / 2);
         send(panel, WM_LBUTTONDOWN, MK_LBUTTON, point);
@@ -165,6 +221,7 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
     }
 
     if (synthetic) {
+        editSyntheticPin(child, panel, order, restart, original);
         send(panel, WM_KEYDOWN, '3', 0);
         waitFor(child.hProcess, [&] {
             DWORD affinity{};
@@ -183,27 +240,18 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
             GetExitCodeProcess(child.hProcess, &code) && code == 0, "unclean Dock exit");
 }
 
-void run(const wchar_t* path, bool synthetic)
+void instance(const wchar_t* path, bool synthetic, const std::filesystem::path& profile,
+              bool restart, std::string& original)
 {
-    namespace fs = std::filesystem;
-    const auto file = fs::path(path).filename();
-    require(lstrcmpiW(file.c_str(), synthetic ? L"VitraDockSynthetic.exe" : L"VitraDock.exe") == 0,
-            "unexpected Dock binary");
     std::wstring command = L"\"" + std::wstring(path) + L"\"";
     if (!synthetic) command += L" --solid";
-
-    // Process-local override inherited only by the test child. Never read a user's pins.
-    const auto profile = fs::current_path() / (L"dock-test-" + std::to_wstring(GetCurrentProcessId()) +
-        L"-" + std::to_wstring(GetTickCount64()) + (synthetic ? L"-synthetic" : L"-solid"));
-    require(fs::create_directory(profile) && SetEnvironmentVariableW(L"LOCALAPPDATA", profile.c_str()),
-            "could not isolate Dock settings");
     STARTUPINFOW startup{sizeof(STARTUPINFOW)};
     PROCESS_INFORMATION child{};
     require(CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
                            &startup, &child) != FALSE, "Dock startup failed");
     CloseHandle(child.hThread);
     try {
-        exercise(child, synthetic, profile);
+        exercise(child, synthetic, profile, restart, original);
     } catch (...) {
         if (WaitForSingleObject(child.hProcess, 0) == WAIT_TIMEOUT) {
             TerminateProcess(child.hProcess, 1);
@@ -213,6 +261,25 @@ void run(const wchar_t* path, bool synthetic)
         throw;
     }
     CloseHandle(child.hProcess);
+}
+
+void run(const wchar_t* path, bool synthetic)
+{
+    namespace fs = std::filesystem;
+    const auto file = fs::path(path).filename();
+    require(lstrcmpiW(file.c_str(), synthetic ? L"VitraDockSynthetic.exe" : L"VitraDock.exe") == 0,
+            "unexpected Dock binary");
+    // Process-local override inherited only by the test child. Never read a user's pins.
+    const auto profile = fs::current_path() / (L"dock-test-" + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64()) + (synthetic ? L"-synthetic" : L"-solid"));
+    require(fs::create_directory(profile) && SetEnvironmentVariableW(L"LOCALAPPDATA", profile.c_str()),
+            "could not isolate Dock settings");
+    std::string original;
+    instance(path, synthetic, profile, false, original);
+    if (synthetic) {
+        instance(path, true, profile, true, original);
+        std::puts("Synthetic Dock pin, protected profile, restart, unpin and order recovery passed");
+    }
     const auto settings = profile / L"Vitra";
     DeleteFileW((settings / L"dock-v1.txt").c_str());
     DeleteFileW((settings / L"dock-v1.bak").c_str());

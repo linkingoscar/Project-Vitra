@@ -11,7 +11,7 @@ import sys
 # new commit and its Git tree, including the source IDs of partial adaptations.
 MANIFESTS = {
     "atrium": "124236ccdcd639d610985616f210d06f255e08996fc441ac1b0400ac06fe599e",
-    "atrium-dock": "9656c98440cda60fca77a7ebb276906263e2eb95b20a5f9ac93fb6f3e3b44a68",
+    "atrium-dock": "43bdb03834bbe4834ff111482c3df6912669834d3abb55bec6b92d5354a240f0",
 }
 
 
@@ -68,7 +68,8 @@ def main():
     # The complete upstream files are absent by design. Their provenance is
     # pinned in the manifest, while the adapted Vitra code can evolve.
     for path, adaptation in dock["adaptations"].items():
-        if path in dock["blobs"] or not (root.parent / adaptation["target"]).is_file():
+        targets = [adaptation["target"], *adaptation.get("additional_targets", [])]
+        if path in dock["blobs"] or not all((root.parent / target).is_file() for target in targets):
             errors.append(f"Invalid Atrium adaptation target for {path}")
     if errors:
         sys.exit("\n".join(errors))

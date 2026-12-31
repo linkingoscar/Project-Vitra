@@ -19,6 +19,43 @@
     }
   },
   "adaptations": {
+    "native/core/shell/app_catalog.cpp": {
+      "blob": "7f4d6a25b1f52d6ed7047fef1752a82c7c5204b0",
+      "target": "native/dock/app_index.cpp",
+      "functions": ["PropString", "Enumerate", "SortCatalogApps"],
+      "scope": "AppsFolder enumeration, item names and sorting."
+    },
+    "native/core/shell/app_catalog_rules.h": {
+      "blob": "8a85d6a604334442241364d1c6fa09ff0a0c7dba",
+      "target": "native/dock/launch.cpp",
+      "functions": ["IsCatalogDrivePath", "CanonicalizeExistingLongPath", "ResolveCatalogWorkingDir", "StartMenuShortcutIndex::TryClaimShortcut"],
+      "scope": "Local path checks and link identity with case-sensitive arguments."
+    },
+    "native/core/shell/app_catalog_stamp.cpp": {
+      "blob": "5b94cbab6177a2a83c32e97589315cfdf565f06f",
+      "target": "native/dock/launch.cpp",
+      "additional_targets": ["native/dock/app_index.cpp"],
+      "functions": ["CollectTopLevelLinks", "IndexShortcutFolder", "PropVariantText", "CleanShortcutWorkDir", "ReadShortcutEntry"],
+      "scope": "Bounded Programs traversal and read-only Shell Link snapshots."
+    },
+    "native/core/shell/task_launch.cpp": {
+      "blob": "e646b55fb4a714b3a0ed06f4f68551b406d73eb0",
+      "target": "native/dock/launch.cpp",
+      "functions": ["QuoteArg"],
+      "scope": "Quoting the explicit executable in a CreateProcessW launch."
+    },
+    "native/core/shell/shell_launch.cpp": {
+      "blob": "857572c3a945baafa71822521eb7f59bf81dd031",
+      "target": "native/dock/app_index.cpp",
+      "functions": ["ExecuteDirect"],
+      "scope": "Activation of a locally registered packaged application."
+    },
+    "native/core/shell/shell_icon.cpp": {
+      "blob": "2a71ce80d6eb208179a4a13bf81b56377945e1b9",
+      "target": "native/dock/app_index.cpp",
+      "functions": ["ReadBits", "MakePremultiplied", "ShellImage", "ResampleRect", "FitToSquare", "ExtractIconResource", "PackageInstallPath"],
+      "scope": "Executable resources, package lookup and premultiplied Shell image pixels."
+    },
     "native/core/shell/task_model_windows.cpp": {
       "blob": "fc6fa34cd57839c25878d31804ef66b3ed3b11ba",
       "target": "native/dock/catalog.cpp",

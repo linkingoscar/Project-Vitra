@@ -32,9 +32,14 @@
 #define VG_DOCK_CHANGED 8u
 #define VG_DOCK_EDIT 9u
 
-/* Dock scenes have an independent version. Only fixed catalog IDs can launch. */
-#define VG_DOCK_VERSION 0x00010000u
+/* 1..8 builtins, 16..55 explicit local bindings, >=256 session-only windows.
+   Pin records are copied separately, never embedded in frame snapshots. */
+#define VG_DOCK_VERSION 0x00020000u
 #define VG_DOCK_ROLLBACK 1u
+typedef struct VgDockPin {
+    uint64_t app;
+    uint16_t label[64], source[1024], target[1024], args[2048], workdir[1024], model[132];
+} VgDockPin;
 typedef struct VgDockWindow {
     uint64_t app, token;
     uint32_t active, reserved;
@@ -125,6 +130,10 @@ extern "C" {
 
 int32_t __cdecl vg_create(uint32_t abi, VgHost **out);
 int32_t __cdecl vg_create_dock(uint32_t abi, const VgDockScene *initial, VgHost **out);
+int32_t __cdecl vg_create_dock_with_pins(uint32_t abi, const VgDockScene *initial,
+                                        const VgDockPin *pins, uint32_t count, VgHost **out);
+int32_t __cdecl vg_dock_pin(VgHost *h, uint64_t app, VgDockPin *out);
+int32_t __cdecl vg_dock_forget_pin(VgHost *h, uint64_t app);
 int32_t __cdecl vg_dock_read(VgHost *h, VgDockInventory *out);
 int32_t __cdecl vg_dock_set(VgHost *h, const VgDockScene *scene);
 int32_t __cdecl vg_submit(VgHost *h, const VgCmd *cmd);

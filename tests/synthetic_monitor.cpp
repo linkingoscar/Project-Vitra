@@ -14,6 +14,38 @@ bool confirmCapture(HWND input)
     return count <= 2;
 }
 
+// The test picker can nominate only this instance of the synthetic Dock.
+// Never enumerate other programs or interact with system file/consent dialogs.
+static std::wstring ownDock(HWND input)
+{
+    DWORD pid{};
+    if (!GetWindowThreadProcessId(input, &pid) || pid != GetCurrentProcessId()) return {};
+    wchar_t file[1024]{};
+    const DWORD n = GetModuleFileNameW(nullptr, file, ARRAYSIZE(file));
+    if (!n || n >= ARRAYSIZE(file)) return {};
+    std::wstring path(file, n);
+    for (auto& ch : path) if (ch == L'/') ch = L'\\';
+    if (!path.ends_with(L"\\VitraDockSynthetic.exe")) return {};
+    return path;
+}
+
+std::wstring pickProgram(HWND input)
+{
+    auto path = ownDock(input);
+    if (!path.empty()) SetPropW(input, L"TestPicker", input);
+    return path;
+}
+
+bool confirmPin(HWND input, const std::wstring& review)
+{
+    const auto path = ownDock(input);
+    if (path.empty() || RemovePropW(input, L"TestPicker") != input ||
+        review.find(L"\n程序　" + path + L"\n") == std::wstring::npos ||
+        review.find(L"\n来源　") != std::wstring::npos || review.find(L"\n参数　") != std::wstring::npos)
+        return false;
+    return SetPropW(input, L"TestPinConfirmed", input) != FALSE;
+}
+
 struct MonitorCapture::State {
     winrt::handle ready;
     winrt::com_ptr<ID3D11Texture2D> texture;

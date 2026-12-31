@@ -1,4 +1,6 @@
 #include "icons.h"
+#include "app_index.h"
+#include <objbase.h>
 
 #include <cstring>
 #include <utility>
@@ -55,7 +57,10 @@ atrium::IconImage decodeIcon(HICON icon, int size)
 
 atrium::IconImage loadIconPixels(const IconSource& source, int size)
 {
-    if (!sameOwner(source) || size <= 0 || size > maxPixels) return {};
+    if (size <= 0 || size > maxPixels) return {};
+    if (!source.file.empty() && source.app >= 16 && source.app <= 55)
+        return fileIcon(source.file, size);
+    if (!sameOwner(source)) return {};
     DWORD_PTR value{};
     SendMessageTimeoutW(source.hwnd, WM_GETICON, ICON_BIG, 0,
         SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 30, &value);
@@ -98,11 +103,15 @@ void IconCache::stop()
 
 void IconCache::run(HWND recipient)
 {
+    struct Apartment {
+        HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        ~Apartment() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } apartment;
     for (;;) {
         std::unique_lock guard(lock);
         wake.wait(guard, [&] { return stopping || pending; });
         if (stopping) return;
-        auto job = *pending;
+        auto job = std::move(*pending);
         pending.reset();
         guard.unlock();
         atrium::IconImage image;
@@ -146,8 +155,8 @@ void IconCache::update(std::span<const IconSource> sources, int pixels, ULONGLON
     std::vector<atrium::IconKey> keys;
     std::map<uint64_t, size_t> groups;
     visible.clear();
-    for (auto source : sources) {
-        if (!source.token || source.app < 256) continue;
+    for (const auto& source : sources) {
+        if (!source.token || (source.app < 256 && (source.app < 16 || source.app > 55))) continue;
         if (groups.size() == maxSlots && !groups.contains(source.app)) continue;
         auto& count = groups[source.app];
         if (count == sourcesPerApp) continue;

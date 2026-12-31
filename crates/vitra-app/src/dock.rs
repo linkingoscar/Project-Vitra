@@ -1,4 +1,5 @@
-//! Translate native snapshots and commit only validated built-in pin IDs.
+//! Translate native snapshots and atomically commit user-approved pin profiles.
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::MetadataExt;
@@ -8,19 +9,28 @@ use vitra_sys as sys;
 
 const ORDER: &str = "dock-v1.txt";
 const BACKUP: &str = "dock-v1.bak";
+const MAGIC: &[u8] = b"VITRA2\0";
+// 40 records with at most 5,316 UTF-16 units each, plus framing and DPAPI.
+const MAX_FILE: usize = 768 * 1024;
 
 pub(crate) struct Dock {
-    pins: Pins,
+    profile: Profile,
     directory: Option<PathBuf>,
     pub(crate) safe_start: bool,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Profile {
+    pins: Pins,
+    launches: Vec<sys::VgDockPin>,
+}
+
 fn edit(reason: u32) -> Option<Edit> {
     match reason {
-        0x101..=0x108 => Some(Edit::Toggle((reason & 15).into())),
-        0x200..=0x2ff => Some(Edit::Move {
-            from: ((reason >> 4) & 15).into(),
-            to: (reason & 15).into(),
+        0x101..=0x108 | 0x110..=0x137 => Some(Edit::Toggle((reason & 255).into())),
+        0x10000..=0x1ffff => Some(Edit::Move {
+            from: ((reason >> 8) & 255).into(),
+            to: (reason & 255).into(),
         }),
         _ => None,
     }
@@ -60,18 +70,18 @@ fn items(pins: &Pins, windows: Vec<sys::VgDockWindow>) -> Vec<sys::VgDockItem> {
         .collect()
 }
 
-fn settings_dir(base: &Path) -> Option<PathBuf> {
+fn local(base: &Path) -> bool {
     let mut parts = base.components();
-    let Component::Prefix(prefix) = parts.next()? else {
-        return None;
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return false;
     };
-    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-        || parts.next()? != Component::RootDir
-        || !parts.all(|part| matches!(part, Component::Normal(_)))
-    {
-        return None;
-    }
-    Some(base.join("Vitra"))
+    matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        && parts.next() == Some(Component::RootDir)
+        && parts.all(|part| matches!(part, Component::Normal(_)))
+}
+
+fn settings_dir(base: &Path) -> Option<PathBuf> {
+    local(base).then(|| base.join("Vitra"))
 }
 
 fn regular_path(path: &Path, directory: bool) -> io::Result<()> {
@@ -84,35 +94,161 @@ fn regular_path(path: &Path, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn read(path: &Path) -> io::Result<Pins> {
+fn fields(pin: &sys::VgDockPin) -> [&[u16]; 6] {
+    [&pin.label, &pin.source, &pin.target, &pin.args, &pin.workdir, &pin.model]
+}
+
+fn text(field: &[u16]) -> Option<String> {
+    let end = field.iter().position(|&u| u == 0)?;
+    String::from_utf16(&field[..end]).ok()
+}
+
+fn wide<const N: usize>(s: &str) -> Option<[u16; N]> {
+    let mut out = [0; N];
+    for (index, unit) in s.encode_utf16().enumerate() {
+        *out.get_mut(index)? = unit;
+    }
+    (out[N - 1] == 0).then_some(out)
+}
+
+// Reject unknown or incomplete records before they can enter the initial
+// scene. Only the native resolver can check the current on-disk target.
+fn checked_name(pin: &sys::VgDockPin) -> Option<String> {
+    let [label, source, target, args, workdir, model] = fields(pin).map(text);
+    let (label, source, target, args, workdir, model) = (label?, source?, target?, args?, workdir?, model?);
+    let valid = if target.is_empty() {
+        model.contains('!') && source == format!(r"shell:AppsFolder\{model}")
+            && args.is_empty() && workdir.is_empty()
+    } else {
+        let src = Path::new(&source);
+        let dst = Path::new(&target);
+        local(src) && local(dst) && (workdir.is_empty() || local(Path::new(&workdir)))
+            && src.extension().and_then(|v| v.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk"))
+            && dst.extension().and_then(|v| v.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    };
+    valid.then_some(label)
+}
+
+impl Profile {
+    fn new(ids: Vec<u64>, mut launches: Vec<sys::VgDockPin>) -> Option<Self> {
+        launches.sort_by_key(|pin| pin.app);
+        let mut names = BTreeMap::new();
+        for pin in &launches {
+            if names.insert(pin.app, checked_name(pin)?).is_some() {
+                return None;
+            }
+        }
+        Some(Self { pins: Pins::from_catalog(ids, names)?, launches })
+    }
+
+    fn edited(&self, reason: u32, resolve: impl FnOnce(u64) -> Option<sys::VgDockPin>) -> Option<Self> {
+        if (0x310..=0x337).contains(&reason) {
+            let app = u64::from(reason - 0x300);
+            let pin = resolve(app)?;
+            if pin.app != app || self.pins.ids().contains(&app) {
+                return None;
+            }
+            let mut ids = self.pins.ids().to_vec();
+            let mut launches = self.launches.clone();
+            ids.push(app);
+            launches.push(pin);
+            return Self::new(ids, launches);
+        }
+        let pins = self.pins.edited(edit(reason)?)?;
+        let launches = self.launches.iter().filter(|p| pins.ids().contains(&p.app)).cloned().collect();
+        Some(Self { pins, launches })
+    }
+
+    // Original built-in-only files remain plain decimal IDs. Mixed profiles
+    // contain NUL-delimited UTF-8 records under user-scoped DPAPI. No escaping,
+    // quoting or argument normalization is needed to preserve the exact strings.
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        let mut body = String::new();
+        for id in self.pins.ids() {
+            body.push_str(&id.to_string());
+            if self.launches.is_empty() {
+                body.push('\n');
+                continue;
+            }
+            body.push('\0');
+            if let Some(pin) = self.launches.iter().find(|p| p.app == *id) {
+                for field in fields(pin) {
+                    body.push_str(&text(field).ok_or(io::ErrorKind::InvalidData)?);
+                    body.push('\0');
+                }
+            }
+        }
+        if self.launches.is_empty() {
+            return Ok(body.into_bytes());
+        }
+        let mut body = body.into_bytes();
+        let result = sys::dock_storage::protect(&body);
+        body.fill(0);
+        let mut protected = MAGIC.to_vec();
+        protected.extend(result?);
+        Ok(protected)
+    }
+
+    fn decode(body: &[u8]) -> Option<Self> {
+        let mut records = std::str::from_utf8(body).ok()?.strip_suffix('\0')?.split('\0');
+        let mut ids = Vec::new();
+        let mut launches = Vec::new();
+        while let Some(record) = records.next() {
+            if ids.len() >= sys::VG_DOCK_ITEMS {
+                return None;
+            }
+            let app = record.parse().ok()?;
+            ids.push(app);
+            if (16..=55).contains(&app) {
+                launches.push(sys::VgDockPin {
+                    app, label: wide(records.next()?)?, source: wide(records.next()?)?,
+                    target: wide(records.next()?)?, args: wide(records.next()?)?,
+                    workdir: wide(records.next()?)?, model: wide(records.next()?)?,
+                });
+            }
+        }
+        Self::new(ids, launches)
+    }
+}
+
+fn read(path: &Path) -> io::Result<Profile> {
     regular_path(path, false)?;
-    let mut text = String::new();
-    File::open(path)?.take(65).read_to_string(&mut text)?;
-    if text.len() > 64 {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_FILE {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    if let Some(encrypted) = bytes.strip_prefix(MAGIC) {
+        let mut body = sys::dock_storage::unprotect(encrypted)?;
+        let profile = Profile::decode(&body);
+        body.fill(0);
+        return profile.ok_or_else(|| io::ErrorKind::InvalidData.into());
+    }
+    if bytes.len() > 64 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
     let ids = text
         .split_ascii_whitespace()
         .map(str::parse::<u64>)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| io::ErrorKind::InvalidData)?;
-    Pins::from_ids(ids).ok_or_else(|| io::ErrorKind::InvalidData.into())
+    Profile::new(ids, vec![]).ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 // A temporary file belongs to this edit only. Never clean up a preexisting file.
 struct Staged(PathBuf);
 
 impl Staged {
-    fn write(path: &Path, pins: &Pins) -> io::Result<Self> {
+    fn write(path: &Path, profile: &Profile) -> io::Result<Self> {
         let mut name = path.as_os_str().to_owned();
         name.push(format!(".{}.tmp", std::process::id()));
         let temp = PathBuf::from(name);
         let mut file = File::create_new(&temp)?;
         let staged = Self(temp);
         let result = (|| {
-            for id in pins.ids() {
-                writeln!(file, "{id}")?;
-            }
+            file.write_all(&profile.encode()?)?;
             file.sync_all()
         })();
         drop(file);
@@ -139,28 +275,28 @@ impl Dock {
     pub(crate) fn load() -> Self {
         let directory = std::env::var_os("LOCALAPPDATA")
             .and_then(|base| settings_dir(Path::new(&base)));
-        let (pins, safe_start) = directory.as_deref().map_or((Pins::default(), false), Self::restore);
-        Self { pins, directory, safe_start }
+        let (profile, safe_start) = directory.as_deref().map_or((Profile::default(), false), Self::restore);
+        Self { profile, directory, safe_start }
     }
 
-    fn restore(directory: &Path) -> (Pins, bool) {
+    fn restore(directory: &Path) -> (Profile, bool) {
         match regular_path(directory, true) {
             Ok(()) => {}
-            Err(e) => return (Pins::default(), e.kind() != io::ErrorKind::NotFound),
+            Err(e) => return (Profile::default(), e.kind() != io::ErrorKind::NotFound),
         }
         match read(&directory.join(ORDER)) {
             Ok(pins) => (pins, false),
             Err(first) => match read(&directory.join(BACKUP)) {
                 Ok(pins) => (pins, false),
                 Err(second) => (
-                    Pins::default(),
+                    Profile::default(),
                     first.kind() != io::ErrorKind::NotFound || second.kind() != io::ErrorKind::NotFound,
                 ),
             },
         }
     }
 
-    fn stage(&self, pins: &Pins) -> io::Result<(Staged, PathBuf)> {
+    fn stage(&self, profile: &Profile) -> io::Result<(Staged, PathBuf)> {
         let directory = self.directory.as_deref().ok_or(io::ErrorKind::NotFound)?;
         fs::create_dir_all(directory)?;
         regular_path(directory, true)?;
@@ -173,13 +309,13 @@ impl Dock {
                 }
             }
         }
-        let draft = Staged::write(&path, pins)?;
-        Staged::write(&backup, &self.pins)?.commit(&backup)?;
+        let draft = Staged::write(&path, profile)?;
+        Staged::write(&backup, &self.profile)?.commit(&backup)?;
         Ok((draft, path))
     }
 
-    pub(crate) fn initial(&self) -> Vec<sys::VgDockItem> {
-        items(&self.pins, Vec::new())
+    pub(crate) fn start(&self) -> Result<sys::Host, i32> {
+        sys::Host::create_dock_with_pins(&items(&self.profile.pins, Vec::new()), &self.profile.launches)
     }
 
     fn publish(host: &mut sys::Host, pins: &Pins, rollback: bool) -> Result<(), i32> {
@@ -189,26 +325,39 @@ impl Dock {
 
     pub(crate) fn update(&mut self, host: &mut sys::Host, reason: Option<u32>) -> Result<(), i32> {
         let Some(reason) = reason else {
-            return Self::publish(host, &self.pins, false);
+            return Self::publish(host, &self.profile.pins, false);
         };
-        let Some(next) = edit(reason).and_then(|change| self.pins.edited(change)) else {
-            return Self::publish(host, &self.pins, true);
+        let adding = (0x310..=0x337).contains(&reason);
+        let slot = u64::from(reason & 255);
+        let Some(next) = self.profile.edited(reason, |app| host.dock_pin(app).ok()) else {
+            if adding && !self.profile.pins.ids().contains(&slot) {
+                host.forget_pin(slot)?;
+            }
+            return Self::publish(host, &self.profile.pins, true);
         };
-        if next == self.pins {
-            return Self::publish(host, &self.pins, false);
+        if next == self.profile {
+            return Self::publish(host, &self.profile.pins, false);
         }
         if let Ok((draft, path)) = self.stage(&next) {
             // A foreground change can invalidate the inventory between read and set.
-            let mut result = Self::publish(host, &next, false);
+            let mut result = Self::publish(host, &next.pins, false);
             if result == Err(sys::VG_EXPIRED) {
-                result = Self::publish(host, &next, false);
+                result = Self::publish(host, &next.pins, false);
             }
             if result.is_ok() && draft.commit(&path).is_ok() {
-                self.pins = next;
+                self.profile = next;
+                // The previous binding must remain valid until a failed
+                // unpin can no longer roll back to the previous profile.
+                if (0x110..=0x137).contains(&reason) {
+                    host.forget_pin(slot)?;
+                }
                 return Ok(());
             }
         }
-        Self::publish(host, &self.pins, true)
+        if adding {
+            host.forget_pin(slot)?;
+        }
+        Self::publish(host, &self.profile.pins, true)
     }
 }
 
@@ -220,14 +369,91 @@ mod tests {
     #[test]
     fn dock_updates_respect_ids_and_utf16_boundaries() {
         assert!(edit(0x109).is_none());
-        let moved = Pins::default().edited(edit(0x213).unwrap()).unwrap();
+        assert!(edit(0x213).is_none());
+        let moved = Pins::default().edited(edit(0x10103).unwrap()).unwrap();
         assert_eq!(moved.ids(), &[2, 3, 1, 4, 5, 6]);
-        assert!(moved.edited(edit(0x2f1).unwrap()).is_none());
+        assert!(moved.edited(edit(0x10f01).unwrap()).is_none());
         let text = "界".repeat(62);
         let data = label(&format!("{text}🚀"));
         assert_eq!(data[62], 0);
         assert_eq!(String::from_utf16(&data[..62]).unwrap(), text);
         assert_eq!(label("a\0b"), label("a"));
+    }
+
+    fn shortcut(app: u64, args: &str) -> sys::VgDockPin {
+        sys::VgDockPin {
+            app,
+            label: wide("编辑器 🚀").unwrap(),
+            source: wide(r"C:\Start Menu\编辑器.lnk").unwrap(),
+            target: wide(r"C:\Tools\editor.exe").unwrap(),
+            args: wide(args).unwrap(),
+            workdir: wide(r"C:\Tools").unwrap(),
+            model: wide("Vitra.Editor").unwrap(),
+        }
+    }
+
+    #[test]
+    fn custom_edits_require_a_matching_verified_record() {
+        let profile = Profile::default();
+        assert!(profile.edited(0x110, |_| None).is_none());
+        assert!(profile.edited(0x310, |_| None).is_none());
+        assert!(profile.edited(0x310, |_| Some(shortcut(17, ""))).is_none());
+        assert!(profile.edited(0x338, |_| Some(shortcut(56, ""))).is_none());
+        let mut invalid = shortcut(16, "");
+        invalid.target = wide(r"\\share\dir\tool.exe").unwrap();
+        assert!(profile.edited(0x310, |_| Some(invalid)).is_none());
+        let profile = profile.edited(0x310, |app| Some(shortcut(app, "-a"))).unwrap();
+        assert!(profile.edited(0x310, |app| Some(shortcut(app, "-a"))).is_none());
+        let store = sys::VgDockPin {
+            app: 55,
+            label: wide("Store").unwrap(),
+            source: wide(r"shell:AppsFolder\Vendor_123!App").unwrap(),
+            model: wide("Vendor_123!App").unwrap(),
+            ..sys::VgDockPin::default()
+        };
+        let profile = profile.edited(0x337, |_| Some(store)).unwrap();
+        let moved = profile.edited(0x13710, |_| None).unwrap();
+        assert_eq!(moved.pins.ids(), &[1, 2, 3, 4, 5, 6, 55, 16]);
+        let bytes = moved.encode().unwrap();
+        let body = sys::dock_storage::unprotect(bytes.strip_prefix(MAGIC).unwrap()).unwrap();
+        assert!(Profile::decode(&body) == Some(moved));
+        assert!(Profile::decode(&body[..body.len() - 1]).is_none());
+        assert!(Profile::decode(b"16\0").is_none());
+    }
+
+    #[test]
+    fn custom_profiles_are_protected_recoverable_and_revert_to_plain_ids_on_removal() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("vitra-custom-{}-{nonce}", std::process::id()));
+        let mut model = Dock { profile: Profile::default(), directory: Some(dir.clone()), safe_start: false };
+        let args = r#"--profile "Private value" --Case=AbC"#;
+        let first = model.profile.edited(0x310, |id| Some(shortcut(id, args))).unwrap();
+        let (draft, path) = model.stage(&first).unwrap();
+        draft.commit(&path).unwrap();
+        model.profile = first.clone();
+        assert!(Dock::restore(&dir) == (first.clone(), false));
+        let data = fs::read(&path).unwrap();
+        assert!(data.starts_with(MAGIC));
+        assert!(!data.windows(args.len()).any(|s| s == args.as_bytes()));
+        let reordered = model.profile.edited(0x11001, |_| None).unwrap();
+        let (draft, _) = model.stage(&reordered).unwrap();
+        draft.commit(&path).unwrap();
+        assert!(Dock::restore(&dir) == (reordered, false));
+        let mut corrupt = fs::read(&path).unwrap();
+        let middle = corrupt.len() / 2;
+        corrupt[middle] ^= 1;
+        fs::write(&path, corrupt).unwrap();
+        assert!(read(&path).is_err());
+        assert!(Dock::restore(&dir) == (first, false));
+        let removed = model.profile.edited(0x110, |_| None).unwrap();
+        assert!(removed.launches.is_empty());
+        let (draft, _) = model.stage(&removed).unwrap();
+        draft.commit(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "1\n2\n3\n4\n5\n6\n");
+        assert!(Dock::restore(&dir) == (Profile::default(), false));
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(dir.join(BACKUP)).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
@@ -244,25 +470,25 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vitra-pins-{}-{nonce}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let dir = root.join("Vitra");
-        assert_eq!(Dock::restore(&dir), (Pins::default(), false));
+        assert!(Dock::restore(&dir) == (Profile::default(), false));
         assert!(!dir.exists());
         let model = Dock {
-            pins: Pins::default(),
+            profile: Profile::default(),
             directory: Some(dir.clone()),
             safe_start: false,
         };
-        let next = model.pins.edited(edit(0x108).unwrap()).unwrap();
+        let next = model.profile.edited(0x108, |_| None).unwrap();
         let (draft, path) = model.stage(&next).unwrap();
         assert!(!path.exists());
         assert!(model.stage(&next).is_err());
         draft.commit(&path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "1\n2\n3\n4\n5\n6\n8\n");
-        assert_eq!(Dock::restore(&dir), (next.clone(), false));
+        assert!(Dock::restore(&dir) == (next.clone(), false));
         fs::write(&path, r"C:\invalid.exe").unwrap();
-        assert_eq!(Dock::restore(&dir), (Pins::default(), false));
+        assert!(Dock::restore(&dir) == (Profile::default(), false));
         let backup = dir.join(BACKUP);
         fs::write(&backup, "1 1").unwrap();
-        assert_eq!(Dock::restore(&dir), (Pins::default(), true));
+        assert!(Dock::restore(&dir) == (Profile::default(), true));
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         assert!(model.stage(&next).is_err());

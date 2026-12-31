@@ -7,19 +7,21 @@
 #include <array>
 #include <condition_variable>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <thread>
 
 // The controller owns the opaque handle. All HWND and GPU work stays on native
-// threads. Only copied commands and numeric snapshots cross this boundary.
+// threads. The controller receives owned copies of snapshots and user-approved pins.
 struct VgHost {
     struct Dock {
         VgDockInventory inventory{sizeof(VgDockInventory), VG_DOCK_VERSION};
         std::optional<VgDockScene> scene;
         std::array<uint32_t, 16> edits{};
+        std::map<uint64_t, VgDockPin> bindings;
         size_t pending{};
-        bool changed{};
+        bool changed{}, rollback{};
     };
     std::unique_ptr<Dock> dock;
     void inventory(const VgDockInventory& next);
@@ -27,6 +29,9 @@ struct VgHost {
     int setDock(const VgDockScene& scene);
     std::optional<VgDockScene> takeScene();
     bool edit(uint32_t reason);
+    bool propose(const VgDockPin& pin);
+    int readPin(uint64_t app, VgDockPin& out);
+    int forgetPin(uint64_t app);
     static constexpr UINT dispatch = WM_APP + 13;
     void start();
     void attach(HWND input);

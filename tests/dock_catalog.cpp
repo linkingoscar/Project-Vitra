@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cwchar>
+#include <filesystem>
 #include <stdexcept>
 
 namespace {
@@ -73,7 +74,7 @@ LRESULT CALLBACK fixtureProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     return DefWindowProcW(hwnd, msg, w, l);
 }
 
-int fixture(DWORD parent)
+int fixture(DWORD parent, wchar_t variant = 0)
 {
     struct WindowIds {
         HWND windows[2]{};
@@ -96,7 +97,8 @@ int fixture(DWORD parent)
     WNDCLASSW proxy = wc;
     proxy.lpszClassName = frame;
     if (!RegisterClassW(&proxy)) return 1;
-    for (const wchar_t id : L"ABTCDFGH") {
+    const wchar_t single[]{variant, 0};
+    for (const wchar_t id : std::wstring_view(variant ? single : L"ABTCDFGH")) {
         if (!id) break;
         HWND hwnd = CreateWindowExW(id == L'T' ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW,
             id == L'F' || id == L'G' ? frame : wc.lpszClassName,
@@ -108,7 +110,7 @@ int fixture(DWORD parent)
             ids.windows[id - L'C'] = hwnd;
             if (!setModel(hwnd, id == L'C' ? L"Vitra.Fixture.First" : L"Vitra.Fixture.Second")) return 1;
         }
-        if (id == L'A' && !SetTimer(hwnd, 1, 25000, nullptr)) return 1;
+        if ((variant || id == L'A') && !SetTimer(hwnd, 1, 25000, nullptr)) return 1;
         if (id != L'H')
             ShowWindow(hwnd, id == L'B' ? SW_SHOWMINNOACTIVE : id == L'A' ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE);
     }
@@ -125,6 +127,115 @@ void waitFor(Predicate ready, const char* message)
         require(GetTickCount64() < until, message);
         Sleep(15);
     }
+}
+
+void pinning(Catalog& catalog, const Window& running)
+{
+    namespace fs = std::filesystem;
+    const DWORD parent = GetCurrentProcessId();
+    wchar_t module[1024]{};
+    const auto n = GetModuleFileNameW(nullptr, module, ARRAYSIZE(module));
+    const auto source = catalog.pinSource(running.app);
+    const auto pin = resolveLaunch(source);
+    require(n && n < ARRAYSIZE(module) && pin && fs::equivalent(source, module) &&
+            !catalog.builtin(*pin) && pin->args.empty(), "wrong launch source for running process");
+    require(catalog.bind({{16, *pin}}) && !catalog.bind({{16, *pin}}), "repeat bind changed a pin");
+    const auto fixed = catalog.scan();
+    const auto mapped = std::ranges::find(fixed, running.title, &Window::title);
+    const auto fixedIcons = catalog.iconSources(16);
+    require(mapped != fixed.end() && mapped->app == 16 && mapped->token != running.token &&
+            !catalog.activate(running.token) && fixedIcons.size() > 1 &&
+            fixedIcons.front().file == pin->target && !fixedIcons.front().hwnd,
+            "running window did not move to a file-backed pin");
+    for (const auto& w : fixed) {
+        if (w.title == name(parent, L'C') || w.title == name(parent, L'D') ||
+            w.title == name(parent, L'F') || w.title == name(parent, L'G'))
+            require(w.app != 16, "plain program claimed a distinct explicit ID or anonymous hosted window");
+    }
+    require(catalog.bind({}), "unpin was ignored");
+    const auto free = catalog.scan();
+    const auto dynamic = std::ranges::find(free, running.title, &Window::title);
+    require(dynamic != free.end() && dynamic->app >= 256 && !catalog.activate(mapped->token) &&
+            catalog.iconSources(16).empty(), "unpin lost a running window or retained a stale target");
+
+    // Two shortcuts use the very same executable. A path match alone cannot
+    // assign existing windows to either profile. The launched PIDs can.
+    struct Links {
+        fs::path directory;
+        ~Links()
+        {
+            DeleteFileW((directory / L"P.lnk").c_str());
+            DeleteFileW((directory / L"Q.lnk").c_str());
+            RemoveDirectoryW(directory.c_str());
+        }
+    };
+    const auto dir = fs::temp_directory_path() / (name(parent, L'L') + std::to_wstring(GetTickCount64()));
+    require(fs::create_directory(dir), "missing shortcut fixture directory");
+    Links links{dir};
+    const auto shortcut = [&](wchar_t letter) {
+        const auto file = dir / (std::wstring(1, letter) + L".lnk");
+        const auto args = L"--pin-fixture " + std::to_wstring(parent) + L" " + letter;
+        Microsoft::WRL::ComPtr<IShellLinkW> link;
+        Microsoft::WRL::ComPtr<IPersistFile> store;
+        require(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                           IID_PPV_ARGS(link.GetAddressOf()))) &&
+                SUCCEEDED(link->SetPath(module)) && SUCCEEDED(link->SetArguments(args.c_str())) &&
+                SUCCEEDED(link.As(&store)) && SUCCEEDED(store->Save(file.c_str(), TRUE)),
+                "cannot create profile shortcut");
+        const auto app = resolveLaunch(file.native());
+        require(app && app->args == args, "missing shortcut arguments");
+        return *app;
+    };
+    const auto p = shortcut(L'P'), q = shortcut(L'Q');
+    require(catalog.bind({{16, p}}), "profile binding failed");
+    catalog.scan();
+    require(catalog.iconSources(16).size() == 1, "single argument variant claimed a plain process");
+    require(!sameLaunch(p, q) && catalog.bind({{16, p}, {17, q}}), "argument variants merged");
+    catalog.scan();
+    const auto idle = catalog.iconSources(16);
+    require(idle.size() == 1 && idle[0].file == p.target && !idle[0].hwnd &&
+            idle[0].token != fixedIcons.front().token && catalog.iconSources(17).size() == 1,
+            "ambiguous profile claimed an unrelated window or reused old icon data");
+
+    struct Profile {
+        HWND hwnd{};
+        ~Profile() { if (hwnd) PostMessageW(hwnd, WM_APP, 0, 0); }
+    } profiles[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto title = name(parent, wchar_t(L'P' + i));
+        const auto id = 16u + i;
+        require(catalog.launch(id), "profile launch failed");
+        waitFor([&] {
+            profiles[i].hwnd = FindWindowW(L"VitraDockCatalogFixture", title.c_str());
+            const auto rows = catalog.scan();
+            const auto row = std::ranges::find(rows, title, &Window::title);
+            return profiles[i].hwnd && row != rows.end() && row->app == id;
+        }, "shortcut did not claim its new process");
+    }
+    const auto a = catalog.iconSources(16), b = catalog.iconSources(17);
+    require(a.size() == 2 && b.size() == 2 && a[1].hwnd == profiles[0].hwnd &&
+            b[1].hwnd == profiles[1].hwnd && a[1].pid != b[1].pid, "profile windows crossed");
+    Profile another;
+    require(catalog.launch(16), "second launch of the same shortcut failed");
+    waitFor([&] {
+        catalog.scan();
+        const auto group = catalog.iconSources(16);
+        if (group.size() != 3 || group[1].token != a[1].token || group[2].pid == a[1].pid) return false;
+        another.hwnd = group[2].hwnd;
+        return true;
+    }, "new process displaced the original instance");
+    PostMessageW(another.hwnd, WM_APP, 0, 0);
+    waitFor([&] { return !IsWindow(another.hwnd); }, "second instance failed to close");
+    another.hwnd = nullptr;
+    PostMessageW(profiles[0].hwnd, WM_APP, 0, 0);
+    waitFor([&] { return !IsWindow(profiles[0].hwnd); }, "profile failed to close");
+    profiles[0].hwnd = nullptr;
+    catalog.scan();
+    const auto closed = catalog.iconSources(16);
+    require(closed.size() == 1 && closed[0].token == idle[0].token && closed[0].file == p.target &&
+            catalog.pinSource(16).empty() && !catalog.activate(a[1].token) &&
+            catalog.iconSources(17).size() == 2, "closed pin lost its icon or retained a stale window");
+    std::puts("Dock pinning: running, unpinned, profile PID matching and stopped states passed");
 }
 
 void run()
@@ -305,17 +416,20 @@ void run()
     require(std::count_if(both.begin(), both.end(), [&](const Window& w) {
         return w.title == first && w.app == left->app && w.token != left->token;
     }) == 1, "same-title processes did not retain distinct tokens");
+    pinning(catalog, *replacement);
     std::puts("Dock catalog: explicit and hosted IDs, icon sources, modal focus, restore and stale tokens passed");
 }
 } // namespace
 
 int wmain(int argc, wchar_t** argv)
 {
-    if (argc == 3 && std::wcscmp(argv[1], L"--fixture") == 0) {
+    const bool profile = argc == 4 && std::wcscmp(argv[1], L"--pin-fixture") == 0 &&
+                         (std::wcscmp(argv[3], L"P") == 0 || std::wcscmp(argv[3], L"Q") == 0);
+    if (profile || (argc == 3 && std::wcscmp(argv[1], L"--fixture") == 0)) {
         const DWORD parent = std::wcstoul(argv[2], nullptr, 10);
         if (!parent || parent == ASFW_ANY) return 1;
         if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
-        const int result = fixture(parent);
+        const int result = fixture(parent, profile ? argv[3][0] : 0);
         CoUninitialize();
         return result;
     }

@@ -106,7 +106,7 @@ fn run(with_dock: bool) -> Result<(), i32> {
     let solid = std::env::args_os().skip(1).any(|arg| arg == "--solid")
         || dock.as_ref().is_some_and(|d| d.safe_start);
     let mut host = match &dock {
-        Some(model) => sys::Host::create_dock(&model.initial())?,
+        Some(model) => model.start()?,
         None => sys::Host::create()?,
     };
     let result = drive(&mut host, solid, dock);
