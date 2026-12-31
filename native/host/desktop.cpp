@@ -17,6 +17,7 @@ constexpr auto visualClass = L"VitraDesktopSurface";
 constexpr auto title = L"Vitra Glass";
 constexpr UINT_PTR checkState = 1;
 constexpr UINT_PTR refreshWindows = 2;
+constexpr UINT statePeriod = 200;
 
 POINT mouse(LPARAM param) { return {GET_X_LPARAM(param), GET_Y_LPARAM(param)}; }
 LONG width(RECT r) { return r.right - r.left; }
@@ -87,6 +88,7 @@ struct Panel {
     std::unique_ptr<dock::Bar> bar;
     dock::WindowEvents events;
     WPARAM refreshPending{};
+    ULONGLONG nextCheck{};
     std::unique_ptr<DesktopSession> session;
     std::optional<VgCmd> restarting;
     UINT_PTR epoch{1};
@@ -591,6 +593,14 @@ struct Panel {
             bar->sync(true)) layout();
     }
 
+    void check()
+    {
+        nextCheck = GetTickCount64() + statePeriod;
+        dispatch();
+        if (!closing || session) refresh();
+        if (GetTickCount64() >= nextCheck) nextCheck = GetTickCount64() + statePeriod;
+    }
+
     LRESULT handle(UINT msg, WPARAM w, LPARAM l)
     {
         if (bar) {
@@ -686,11 +696,7 @@ struct Panel {
             return 0;
         case WM_TIMER:
             if (w == refreshWindows && refreshPending && !closing) refresh();
-            if (w == checkState) {
-                dispatch();
-                if (closing && !session) return 0;
-                refresh();
-            }
+            if (w == checkState && (!bar || GetTickCount64() >= nextCheck)) check();
             return 0;
         case WM_WTSSESSION_CHANGE:
             if (w == WTS_SESSION_LOCK || w == WTS_SESSION_UNLOCK)
@@ -791,7 +797,7 @@ int run(HINSTANCE instance, VgHost& host)
         if (!panel.bar->create()) return 1;
         panel.listen();
     }
-    if (!panel.layout() || !SetTimer(panel.input, checkState, 200, nullptr)) return 1;
+    if (!panel.layout() || !SetTimer(panel.input, checkState, statePeriod, nullptr)) return 1;
     if (!panel.registered || !panel.visual) panel.status = L"窗口保护不可用";
     if (panel.bar && dock::primaryFullscreen(panel.input, panel.monitor)) {
         panel.full = panel.manual = true;
@@ -802,13 +808,27 @@ int run(HINSTANCE instance, VgHost& host)
     UpdateWindow(panel.input);
     host.attach(panel.input);
     panel.publish();
-    panel.dispatch();
     // Existing windows may predate hook registration. Seed the controller
     // before the first periodic fallback, including a solid-only startup.
-    if (panel.bar && !panel.blocked()) panel.refresh();
+    if (panel.bar) panel.check();
+    else panel.dispatch();
     MSG msg{};
     int result{};
-    while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+    for (;;) {
+        if (panel.bar && !panel.closing) {
+            // WM_TIMER is low priority. Keep the same deadline even during
+            // sustained posted messages. The HWND timer covers modal pumps.
+            const auto now = GetTickCount64();
+            if (now >= panel.nextCheck) {
+                panel.check();
+                continue;
+            }
+            const auto wait = MsgWaitForMultipleObjectsEx(0, nullptr, DWORD(panel.nextCheck - now),
+                                                           QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (wait == WAIT_FAILED) return 1;
+            if (wait == WAIT_TIMEOUT || !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) continue;
+            if (msg.message == WM_QUIT) break;
+        } else if ((result = GetMessageW(&msg, nullptr, 0, 0)) <= 0) break;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

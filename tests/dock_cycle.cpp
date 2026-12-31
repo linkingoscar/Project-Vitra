@@ -217,6 +217,8 @@ void exercise(const wchar_t* executable)
             DWORD_PTR result{};
             const bool pumping = SendMessageTimeoutW(panel, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1000, &result) != 0;
             const auto info = reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestInventory"));
+            std::fprintf(stderr, "cycle: visible=%d iconic=%d foregroundStillTarget=%d\n",
+                         !!IsWindowVisible(panel), !!IsIconic(panel), GetForegroundWindow() == next);
             std::fprintf(stderr, "cycle click=%u foregroundChanged=%d panelActive=%d pumping=%d menu=%d observed=%zu tokenChanged=%d scans=%zu\n",
                 clicks, next != before, next == panel, pumping, !!dock.visible(L"VitraDockMenu"),
                 observed(), token(count) != old, info >> 24);
