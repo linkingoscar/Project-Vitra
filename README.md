@@ -16,7 +16,7 @@ Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目�
 
 ## 云端构建与测试
 
-发往 `main` 的拉取请求和合并后的提交都会触发检查，也可以手动运行工作流。云端使用 Visual Studio 2022、Windows SDK、CMake、Python 和 fxc 构建原生静态库，再由 Cargo 链接桌面版单文件 EXE。MSVC 运行库静态链接。
+发往 `main` 的拉取请求和合并后的提交都会触发检查，也可以手动运行工作流。云端先从当前提交生成源码包，解压到独立目录，再从该目录校验、编译和测试。使用 Visual Studio 2022、Windows SDK、CMake、Python 和 fxc 构建原生静态库，再由 Cargo 链接桌面版单文件 EXE。MSVC 运行库静态链接。
 
 在 **Link Rust controller and run workspace tests** 中查看 [控制策略](crates/vitra-core)、[宿主封装](crates/vitra-sys)和[主程序](crates/vitra-app)的测试结果。[C 与 Rust 接口](abi/) 只传递按值复制的命令和事件。宿主会拒绝过期的恢复请求，允许高优先级撤权抢占材质提交。只有原生线程退出后才能销毁句柄。桌面纹理始终由渲染线程持有。
 

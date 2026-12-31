@@ -10,6 +10,8 @@
 /third-party/atrium/** -text
 /third-party/atrium-dock/** -text
 /third-party/licenses/** -text
+# Upstream intentionally tracks this notice with CRLF line endings.
+/third-party/licenses/Lumedesktop.txt whitespace=cr-at-eol
 /native/modules/atrium/** -text
 /native/modules/lume_island_shape.h -text
 /native/modules/lume_snap_geometry.h -text
