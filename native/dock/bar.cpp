@@ -94,10 +94,12 @@ bool Bar::refreshIcons()
     std::vector<IconSource> sources;
     for (const auto& tile : art.tiles) {
         if (tile.app < 256) continue;
-        if (auto source = catalog.iconSource(tile.app)) {
+        size_t added = 0;
+        for (const auto& source : catalog.iconSources(tile.app)) {
             DWORD owner{};
-            if (GetWindowThreadProcessId(source->hwnd, &owner) && owner == source->pid)
-                sources.push_back(*source);
+            if (!GetWindowThreadProcessId(source.hwnd, &owner) || owner != source.pid) continue;
+            sources.push_back(source);
+            if (++added == IconCache::sourcesPerApp) break;
         }
     }
     icons.update(sources, std::lround(60 * dpi), GetTickCount64());

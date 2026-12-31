@@ -9,6 +9,7 @@
 #include "icons.h"
 
 #include <objbase.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <propsys.h>
@@ -53,6 +54,7 @@ LRESULT CALLBACK fixtureProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         return 0;
     }
     if (msg == WM_APP + 2) return setModel(hwnd, L"Vitra.Fixture.Second");
+    if (msg == WM_APP + 4) return setModel(hwnd, L"Vitra.Fixture.First");
     if (msg == WM_APP + 3) {
         const auto popup = CreateWindowExW(0, L"VitraDockCatalogFixture", L"Vitra test dialog",
             WS_POPUP | WS_CAPTION, 60, 60, 200, 96, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -113,9 +115,16 @@ void run()
                            L"\\\\host\\share\\demo.exe"), "path fallback not normalized");
     require(identity::sharedHost(L"C:\\Windows\\System32\\RUNDLL32.EXE") &&
             !identity::sharedHost(L"C:\\Clients\\myrundll32.exe"), "shared host matching failed");
+    const auto group = [](const wchar_t* file, const wchar_t* package = L"") {
+        return identity::groupKey(file, L"Vitra.Fixture.First", package);
+    };
+    require(!identity::same(group(L"C:\\A.exe"), group(L"C:\\B.exe")) &&
+            !identity::same(group(L"C:\\A.exe", L"P!A"), group(L"C:\\A.exe", L"P!B")) &&
+            identity::same(group(L"C:\\A.exe", L"P!A"), group(L"C:\\B.exe", L"P!A")),
+            "untrusted window ID escaped the package or executable namespace");
     Catalog catalog;
     require(!catalog.launch(0) && !catalog.launch(0xffff) && !catalog.activate(1) &&
-            !catalog.iconSource(1),
+            catalog.iconSources(1).empty(),
             "unexpected action for an unknown ID");
     const DWORD parent = GetCurrentProcessId();
     const auto first = name(parent, L'A'), second = name(parent, L'B');
@@ -148,15 +157,27 @@ void run()
             "scan invalidated a live target");
     DWORD child{};
     GetWindowThreadProcessId(a, &child);
-    const auto icon = catalog.iconSource(left->app);
-    require(icon && icon->app == left->app && icon->pid == child &&
-            ((icon->hwnd == a && icon->token == left->token) ||
-             (icon->hwnd == b && icon->token == right->token)), "incorrect cached icon source");
-    auto image = loadIconPixels(*icon, 48);
+    const auto icons = catalog.iconSources(left->app);
+    require(icons.size() == 2 && icons[0].token < icons[1].token, "missing or unordered icon sources");
+    for (const auto& candidate : icons)
+        require(candidate.app == left->app && candidate.pid == child &&
+                ((candidate.hwnd == a && candidate.token == left->token) ||
+                 (candidate.hwnd == b && candidate.token == right->token)), "incorrect cached icon source");
+    const auto& icon = icons.front();
+    auto image = loadIconPixels(icon, 48);
     require(!image.Empty() && image.ByteSize() == 48 * 48 * 4, "failed to decode fixture icon");
-    auto wrongOwner = *icon;
+    bool opaque = false;
+    for (size_t i = 3; i < image.ByteSize(); i += 4) opaque |= image.Bytes()[i] != 0;
+    require(opaque, "fixture icon was fully transparent");
+    const auto gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    const auto user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    for (int i = 0; i < 16; ++i)
+        require(!loadIconPixels(icon, 48).Empty(), "repeated decode failed");
+    require(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= gdi + 1 &&
+            GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) <= user + 1, "leaked icon or GDI handles");
+    auto wrongOwner = icon;
     wrongOwner.pid = parent;
-    require(loadIconPixels(wrongOwner, 48).Empty() && loadIconPixels(*icon, 257).Empty(),
+    require(loadIconPixels(wrongOwner, 48).Empty() && loadIconPixels(icon, 257).Empty(),
             "accepted stale owner or excessive image size");
 
     const auto frame1 = find(windows, name(parent, L'F')), frame2 = find(windows, name(parent, L'G'));
@@ -167,17 +188,24 @@ void run()
     const auto c = find(windows, name(parent, L'C')), d = find(windows, name(parent, L'D'));
     require(c != windows.end() && d != windows.end() && c->app != d->app &&
             c->app != left->app && d->app != left->app, "per-window app IDs ignored");
-    const auto source = catalog.iconSource(c->app);
-    require(source && source->token == c->token && source->pid == child, "missing per-window source");
+    const auto source = catalog.iconSources(c->app);
+    require(source.size() == 1 && source[0].token == c->token && source[0].pid == child,
+            "missing per-window source");
     DWORD_PTR ok{};
-    require(SendMessageTimeoutW(source->hwnd, WM_APP + 2, 0, 0, SMTO_ABORTIFHUNG, 1500, &ok) && ok,
+    require(SendMessageTimeoutW(source[0].hwnd, WM_APP + 2, 0, 0, SMTO_ABORTIFHUNG, 1500, &ok) && ok,
             "fixture app ID change failed");
     require(!catalog.activate(c->token), "accepted changed identity before refresh");
     const auto changed = catalog.scan();
     const auto updated = find(changed, name(parent, L'C'));
     require(updated != changed.end() && updated->app == d->app && updated->token != c->token &&
-            !catalog.iconSource(c->app) && !catalog.activate(c->token),
+            catalog.iconSources(c->app).empty() && !catalog.activate(c->token),
             "stale app ID, token or icon source survived refresh");
+    require(SendMessageTimeoutW(source[0].hwnd, WM_APP + 4, 0, 0, SMTO_ABORTIFHUNG, 1500, &ok) && ok,
+            "fixture app ID restore failed");
+    const auto restored = catalog.scan();
+    const auto back = find(restored, name(parent, L'C'));
+    require(back != restored.end() && back->app != c->app && back->token != c->token &&
+            !catalog.activate(updated->token), "retired identity revived after an ID change");
 
     const auto switchTo = [&](HWND from, HWND target, std::uint64_t token) {
         SendMessageTimeoutW(from, WM_APP + 1, 0, 0, SMTO_ABORTIFHUNG, 500, nullptr);
@@ -187,17 +215,17 @@ void run()
     };
     switchTo(a, b, right->token);
     const auto reordered = catalog.scan();
-    const auto current = catalog.iconSource(left->app);
-    require(find(reordered, second) != reordered.end() && current && current->token == icon->token,
+    const auto current = catalog.iconSources(left->app);
+    require(find(reordered, second) != reordered.end() && current.size() == 2 && current[0].token == icon.token,
             "foreground change invalidated a live icon source");
     switchTo(b, a, left->token);
     PostMessageW(b, WM_CLOSE, 0, 0);
     waitFor([&] { return !IsWindow(b); }, "fixture window did not close");
     require(!catalog.activate(right->token), "accepted destroyed target before refresh");
     const auto refreshed = catalog.scan();
-    const auto remaining = catalog.iconSource(left->app);
+    const auto remaining = catalog.iconSources(left->app);
     require(find(refreshed, second) == refreshed.end() && !catalog.activate(right->token) &&
-            remaining && remaining->hwnd == a && remaining->token == left->token,
+            remaining.size() == 1 && remaining[0].hwnd == a && remaining[0].token == left->token,
             "retired target survived refresh");
     ok = 0;
     require(SendMessageTimeoutW(a, WM_APP + 3, 0, 0, SMTO_ABORTIFHUNG, 1500, &ok) && ok,

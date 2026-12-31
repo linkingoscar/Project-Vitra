@@ -6,7 +6,6 @@
 #include "geometry.h"
 #include "host.h"
 
-
 namespace vitra::dock {
 
 // Lives on the desktop STA. The transparent, click-through art can lift above

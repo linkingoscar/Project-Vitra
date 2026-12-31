@@ -21,6 +21,8 @@ class IconCache {
 public:
     using Loader = atrium::IconImage (*)(const IconSource&, int);
     static constexpr UINT ready = WM_APP + 36;
+    // Bound failed probes per group, independently of the 40 visible tiles.
+    static constexpr size_t sourcesPerApp = 4;
     explicit IconCache(Loader loader = loadIconPixels) : load(loader) {}
     ~IconCache() { stop(); }
     void start(HWND recipient);

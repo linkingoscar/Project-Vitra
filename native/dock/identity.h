@@ -25,6 +25,15 @@ inline std::wstring imagePath(std::wstring path)
     return std::filesystem::path(path).lexically_normal().native();
 }
 
+// A window can publish any model ID. Scope it to the system-supplied package
+// or normalized executable path. Neither can contain the '|' separator.
+inline std::wstring groupKey(std::wstring_view file, std::wstring_view model, std::wstring_view package)
+{
+    std::wstring key = package.empty() ? L"path:" : L"package:";
+    key.append(package.empty() ? file : package);
+    return key.append(L"|").append(model);
+}
+
 // An executable that hosts unrelated clients cannot identify an application
 // without an explicit model ID. Its anonymous windows get independent groups.
 inline bool sharedHost(std::wstring_view file)

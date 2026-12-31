@@ -144,12 +144,18 @@ void IconCache::update(std::span<const IconSource> sources, int pixels, ULONGLON
 {
     const int size = std::clamp(pixels, 1, maxPixels);
     std::vector<atrium::IconKey> keys;
+    std::map<uint64_t, size_t> groups;
     visible.clear();
     for (auto source : sources) {
-        if (keys.size() == maxSlots) break;
         if (!source.token || source.app < 256) continue;
+        if (groups.size() == maxSlots && !groups.contains(source.app)) continue;
+        auto& count = groups[source.app];
+        if (count == sourcesPerApp) continue;
         atrium::IconKey key{std::to_wstring(source.app) + L"/" + std::to_wstring(source.token), size};
-        if (visible.emplace(key, source).second) keys.push_back(std::move(key));
+        if (visible.emplace(key, source).second) {
+            ++count;
+            keys.push_back(std::move(key));
+        }
     }
     if (cache.SetVisible(0, keys)) {
         // Cancel pending work on a page, scale or identity change. Even if a
@@ -161,12 +167,20 @@ void IconCache::update(std::span<const IconSource> sources, int pixels, ULONGLON
     collect(now);
     cache.Prune(true, true, [](const auto&) { return false; });
     if (!worker.joinable()) return;
+    // Keep a successful or pending source even after an older window's
+    // backoff expires. At most one image or job belongs to each app.
+    std::set<uint64_t> covered;
+    for (const auto& [key, source] : visible) {
+        if (cache.icons.contains(key) || cache.IsRequested(key)) covered.insert(source.app);
+    }
     for (const auto& key : keys) {
-        if (cache.icons.contains(key)) continue;
+        const auto app = visible.at(key).app;
+        if (covered.contains(app)) continue;
         auto fail = cache.failed.find(key);
         if (fail != cache.failed.end() && fail->second.attempts >= 3 && now - fail->second.time >= 30000)
             cache.failed.erase(fail);
-        cache.QueueIcon(key, atrium::IconJobTier::Visible, now);
+        // A failed key is cooling down. Try the next window in token order.
+        if (cache.QueueIcon(key, atrium::IconJobTier::Visible, now)) covered.insert(app);
     }
     atrium::IconKey next;
     if (cache.activeJob || !cache.PopNextJob(next)) return;

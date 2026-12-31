@@ -18,6 +18,7 @@
 #include <array>
 #include <cwchar>
 #include <map>
+#include <set>
 #include <string_view>
 #include <utility>
 
@@ -275,6 +276,7 @@ std::vector<Window> Catalog::scan()
     EnumWindows(collect, reinterpret_cast<LPARAM>(&list));
     std::vector<Target> next;
     std::vector<Window> windows;
+    std::set<Id> live;
     const auto active = GetForegroundWindow();
     for (const HWND hwnd : list) {
         Target item;
@@ -297,18 +299,22 @@ std::vector<Window> Catalog::scan()
                 item.app = state->nextApp++;
             }
             if (!item.app) {
-                const auto key = info.model.empty() ? L"path:" + info.file : L"id:" + info.model;
+                const auto key = identity::groupKey(info.file, info.model, info.package);
                 const auto [it, inserted] = state->ids.try_emplace(key, state->nextApp);
                 if (inserted) ++state->nextApp;
                 item.app = it->second;
             }
         }
+        if (item.app >= 256) live.insert(item.app);
         auto label = info.file.substr(info.file.find_last_of(L"\\/") + 1);
         if (const auto dot = label.find_last_of(L'.'); dot != std::wstring::npos) label.resize(dot);
         windows.push_back({item.app, item.token, std::move(label), title,
                            active == hwnd || GetAncestor(active, GA_ROOTOWNER) == hwnd});
         next.push_back(std::move(item));
     }
+    // Drop historical paths and mutable window IDs. Never recycle an app ID
+    // that could still be referenced by an open menu or an icon job.
+    std::erase_if(state->ids, [&](const auto& pair) { return !live.contains(pair.second); });
     state->targets = std::move(next);
     return windows;
 }
@@ -351,16 +357,15 @@ bool Catalog::launch(Id app)
     return ShellExecuteExW(&action) != FALSE;
 }
 
-std::optional<IconSource> Catalog::iconSource(Id app) const
+std::vector<IconSource> Catalog::iconSources(Id app) const
 {
-    // Foreground changes reorder EnumWindows. Keep the oldest live source
-    // until it disappears so focusing another window doesn't churn the cache.
-    std::optional<IconSource> source;
+    // Foreground changes reorder EnumWindows. Keep the candidates stable.
+    std::vector<IconSource> sources;
     for (const auto& t : state->targets) {
-        if (t.app == app && (!source || t.token < source->token))
-            source = IconSource{app, t.token, t.hwnd, t.identity.owner};
+        if (t.app == app) sources.push_back({app, t.token, t.hwnd, t.identity.owner});
     }
-    return source;
+    std::sort(sources.begin(), sources.end(), [](const auto& a, const auto& b) { return a.token < b.token; });
+    return sources;
 }
 
 } // namespace vitra::dock

@@ -61,6 +61,7 @@ atrium::IconImage load(const IconSource& source, int size)
     }
     if (source.app == 259 && ++attempts == 1) return {};
     if (source.app == 261) throw std::runtime_error("simulated extraction failure");
+    if (source.app == 262 && source.token < 12) return {};
     std::vector<std::uint8_t> pixels(size_t(size) * size * 4, 255);
     pixels.front() = std::uint8_t(source.token);
     if (source.app == 260) pixels.push_back(0); // Legal to IconImage, beyond the cache budget.
@@ -152,6 +153,35 @@ void run()
             calls == before + 40, "pruning discarded a visible item or retained stale bytes");
     poll(cache, {}, 256, 15000);
     require(!cache.busy() && cache.bytes() == 0, "empty page did not release its cache");
+
+    const std::array group{IconSource{262, 10, nullptr, 0}, IconSource{262, 11, nullptr, 0},
+                           IconSource{262, 12, nullptr, 0}, IconSource{262, 13, nullptr, 0}};
+    const unsigned baseline = calls;
+    poll(cache, group, 64, 16000);
+    const auto image = cache.find(262);
+    require(!image.Empty() && image.Bytes()[0] == 12 && cache.bytes() == 64 * 64 * 4 &&
+            calls == baseline + 3, "group did not fall back to its first usable window");
+    poll(cache, group, 64, 50000);
+    require(calls == baseline + 3 && cache.find(262).pixels == image.pixels,
+            "a recovered retry budget displaced a valid group icon");
+    const std::array survivors{group[0], group[1], group[3]};
+    poll(cache, survivors, 64, 50001);
+    const auto replacement = cache.find(262);
+    require(!replacement.Empty() && replacement.Bytes()[0] == 13 &&
+            cache.bytes() == 64 * 64 * 4 && calls == baseline + 6,
+            "closing the selected window did not retire its pixels and fall back");
+
+    std::vector<IconSource> unavailable;
+    for (unsigned i = 0; i < 50; ++i) unavailable.push_back({261, 100 + i, nullptr, 0});
+    unavailable.push_back({263, 200, nullptr, 0});
+    const unsigned probes = calls;
+    poll(cache, unavailable, 64, 51000);
+    poll(cache, unavailable, 64, 52999);
+    require(calls == probes + IconCache::sourcesPerApp + 1 && cache.find(261).Empty() &&
+            !cache.find(263).Empty(), "failed sources escaped backoff or starved another app");
+    poll(cache, unavailable, 64, 53000);
+    require(calls == probes + 2 * IconCache::sourcesPerApp + 1 && cache.bytes() == 64 * 64 * 4,
+            "failed group retry exceeded its budget or duplicated a live icon");
     cache.stop();
 }
 } // namespace
