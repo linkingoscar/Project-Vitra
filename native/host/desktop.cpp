@@ -1429,7 +1429,8 @@ int run(HINSTANCE instance, VgHost& host)
                 panel.check();
                 continue;
             }
-            const auto timeout = panel.bar->motionWait(DWORD(panel.nextCheck - now));
+            const auto timeout = panel.bar->motionWait(DWORD(panel.nextCheck - now),
+                                                       !panel.restricted() && !panel.prompting);
             const auto wait = MsgWaitForMultipleObjectsEx(0, nullptr, timeout,
                                                            QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if (wait == WAIT_FAILED) return 1;

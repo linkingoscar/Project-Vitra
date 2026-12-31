@@ -55,7 +55,7 @@ public:
     bool protect(DWORD affinity);
     bool excluded() const;
     bool sync(bool poll);
-    DWORD motionWait(DWORD idleWait);
+    DWORD motionWait(DWORD idleWait, bool interactive);
     bool setOpacity(BYTE value);
     bool reducedMotion() const { return reduced; }
     void cancelEffects();
@@ -91,7 +91,7 @@ private:
     };
     std::optional<MinimizeFlight> flight;
     uint64_t previewSerial{};
-    uint64_t hoverApp{}, hoverDue{};
+    uint64_t hoverApp{}, hoverDue{}, effectDue{};
     uint32_t behavior{};
     UINT shellHook{};
     std::map<uint64_t, uint64_t> alerts;

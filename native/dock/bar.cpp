@@ -22,7 +22,7 @@ constexpr UINT afterActivation = WM_APP + 43;
 constexpr UINT raiseIcons = WM_APP + 35;
 constexpr UINT indexReady = WM_APP + 37;
 constexpr UINT frameReady = WM_APP + 48;
-constexpr UINT_PTR previewDelay = 7351, effectClock = 7352;
+constexpr UINT_PTR effectClock = 7352;
 double displayPeriod(HMONITOR display)
 {
     MONITORINFOEXW info{};
@@ -543,8 +543,29 @@ int Bar::hit(LPARAM l) const
     return layout::hit({GET_X_LPARAM(l), GET_Y_LPARAM(l)}, art, dpi);
 }
 
-DWORD Bar::motionWait(DWORD idleWait)
+DWORD Bar::motionWait(DWORD idleWait, bool interactive)
 {
+    // WM_TIMER can starve behind a busy queue. Use the same absolute deadline
+    // and wait as the host's state check, even when the animation clock sleeps.
+    if (hoverApp || effects.active()) {
+        const auto now = GetTickCount64();
+        if (!interactive || !effectsAllowed()) cancelEffects();
+        else if (hoverApp) {
+            if (now < hoverDue) idleWait = std::min(idleWait, DWORD(hoverDue - now));
+            else {
+                const auto app = std::exchange(hoverApp, 0);
+                observePreview(input, PreviewStep::Timer, art.hovered);
+                if (tracking && art.hovered >= 0 && art.hovered < count() &&
+                    art.tiles[art.hovered].app == app) previewWindows(art.hovered, false);
+            }
+        }
+        // Retain the HWND watchdog for modal pumps. Both paths consume the
+        // same deadline, and neither schedules work after the popup closes.
+        if (effects.active()) {
+            if (now >= effectDue) tickEffects();
+            if (effects.active()) idleWait = std::min(idleWait, DWORD(std::min<uint64_t>(80, effectDue - now)));
+        }
+    }
     if (stopping || !needsFrames() || !IsWindowVisible(input) || IsIconic(input)) {
         if (clock.Running()) clock.Pause();
         return idleWait;
@@ -1101,7 +1122,7 @@ void Bar::cancelEffects()
     ++previewSerial;
     previewSession = {};
     flight.reset();
-    KillTimer(input, previewDelay);
+    effectDue = 0;
     KillTimer(input, effectClock);
     effects.close();
 }
@@ -1149,6 +1170,7 @@ bool Bar::openPreview(int index, PreviewSnapshot snapshot, bool keyboard)
         return true;
     }
     previewSession = std::move(snapshot);
+    effectDue = GetTickCount64() + 80;
     observePreview(input, PreviewStep::Shown, INT_PTR(previewSession.targets.size()));
     if (keyboard) effects.previewKey(VK_HOME);
     return true;
@@ -1207,6 +1229,7 @@ bool Bar::restoreFlight(int index)
 
 void Bar::tickEffects()
 {
+    effectDue = GetTickCount64() + 80;
     if (!effectsAllowed() || (flight && !sameAnchor(*flight))) return cancelEffects();
     const auto ready = effects.tickMotion();
     if (effects.active()) return;
@@ -1271,18 +1294,9 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         }
         return 0;
     }
-    if (msg == WM_TIMER && (w == previewDelay || w == effectClock)) {
-        if (w == previewDelay)
-            observePreview(input, PreviewStep::Timer, interactive && effectsAllowed() ? art.hovered : -1);
+    if (msg == WM_TIMER && w == effectClock) {
         if (!interactive || !effectsAllowed()) cancelEffects();
-        else if (w == previewDelay) {
-            // A queued timer message can outlive KillTimer or a change of tile.
-            if (!hoverApp || GetTickCount64() < hoverDue) return 0;
-            KillTimer(input, previewDelay);
-            const auto app = std::exchange(hoverApp, 0);
-            if (tracking && art.hovered >= 0 && art.hovered < count() &&
-                art.tiles[art.hovered].app == app) previewWindows(art.hovered, false);
-        } else if (effects.active()) tickEffects();
+        else if (effects.active() && GetTickCount64() >= effectDue) tickEffects();
         return 0;
     }
     // Frame consumption and coalescing adapted from Lume Desktop
@@ -1421,9 +1435,8 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             if (index >= 0 && index < count() && art.tiles[index].count) {
                 const UINT delay = switching ? 130 : 330;
                 hoverDue = GetTickCount64() + delay;
-                const auto armed = SetTimer(input, previewDelay, delay, nullptr);
-                if (armed) hoverApp = art.tiles[index].app;
-                observePreview(input, PreviewStep::Arm, armed ? INT_PTR(art.tiles[index].count) : -1);
+                hoverApp = art.tiles[index].app;
+                observePreview(input, PreviewStep::Arm, INT_PTR(art.tiles[index].count));
             }
         }
         target(index, -1, layout::vertical(art.metrics.edge) ? GET_Y_LPARAM(l) : GET_X_LPARAM(l));
@@ -1432,7 +1445,6 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     case WM_MOUSELEAVE:
         observePreview(input, PreviewStep::Leave, art.hovered);
         hoverApp = hoverDue = 0;
-        KillTimer(input, previewDelay);
         tracking = false;
         pageWheel.Reset();
         target(-1, art.focused);
