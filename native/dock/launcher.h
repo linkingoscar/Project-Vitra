@@ -70,7 +70,7 @@ private:
     IconCache icons{loadDecoratedIcon};
     launcher::Library library;
     std::optional<launcher::Layout> organization;
-    std::optional<size_t> group, moving, member;
+    std::optional<size_t> openGroup, moving, member;
     std::optional<size_t> lifted;
     POINT dragStart{};
     bool dragging{};

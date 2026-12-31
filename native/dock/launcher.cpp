@@ -279,7 +279,7 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
     scale = std::min({dpi, (work.right - work.left) / 440.f, (work.bottom - work.top) / 322.f});
     if (scale < .7f) return false;
     page = next;
-    group.reset();
+    openGroup.reset();
     moving.reset();
     member.reset();
     lifted.reset();
@@ -537,9 +537,9 @@ void Launcher::display(int index)
         InvalidateRect(child, nullptr, FALSE);
     };
     if (arranging()) {
-        button(primaryId, renaming ? L"确认名称" : moving ? L"放在此处" : group ? L"移出" : L"移动");
+        button(primaryId, renaming ? L"确认名称" : moving ? L"放在此处" : openGroup ? L"移出" : L"移动");
         button(secondaryId, renaming ? L"取消" : moving ? (member || groupTile(*moving) ? L"取消" : L"合组") :
-               group ? L"返回上层" : organization->canUndo() ? L"撤销" : nullptr);
+               openGroup ? L"返回上层" : organization->canUndo() ? L"撤销" : nullptr);
     } else if (page == Page::Recent) {
         button(primaryId, library.tracking ? L"停止并清空" : L"开启记录");
         button(secondaryId, library.recent.empty() ? nullptr : L"清空记录");
@@ -587,7 +587,7 @@ void Launcher::paint(HDC dc) const
         if (arranging()) {
             if (renaming) info = L"输入组名，Enter 确认，Esc 取消";
             else if (moving) info = L"方向键或翻页选位置，Enter 放置，Esc 取消";
-            else if (group) info = organization->tiles()[*group].name + L" · Esc 返回上层";
+            else if (openGroup) info = organization->tiles()[*openGroup].name + L" · Esc 返回上层";
             else if (!results.empty() && groupTile(results[current])) info = L"Enter 打开组 · F2 改名 · Ctrl+U 解组";
             else info = L"拖动排序 · Ctrl 拖动合组 · Ctrl+Z 撤销";
         } else if (page == Page::Folders) {
@@ -679,7 +679,7 @@ void Launcher::choose(int index)
             return;
         }
         if (groupTile(record)) {
-            group = record;
+            openGroup = record;
             showTiles(0);
             return;
         }
@@ -724,14 +724,14 @@ bool Launcher::setLayout(std::optional<launcher::Layout> value)
 
 bool Launcher::groupTile(size_t index) const
 {
-    return arranging() && !group && index < organization->tiles().size() && organization->tiles()[index].folder;
+    return arranging() && !openGroup && index < organization->tiles().size() && organization->tiles()[index].folder;
 }
 
 void Launcher::showTiles(size_t focus)
 {
     message.clear();
     serial += items.size() + 1;
-    items = organization->entries(group);
+    items = organization->entries(openGroup);
     results.resize(items.size());
     std::iota(results.begin(), results.end(), size_t{});
     display(int(focus));
@@ -746,7 +746,7 @@ void Launcher::filter()
         lifted.reset();
         moving.reset();
         member.reset();
-        group.reset();
+        openGroup.reset();
         message.clear();
         serial += items.size() + 1;
         items = filtered ? catalog : organization->entries({});
@@ -779,7 +779,7 @@ void Launcher::editGrid(int action)
         if (action == VK_ESCAPE || (action == secondaryId && (member || groupTile(*moving)))) {
             focus = *moving;
             if (member) {
-                group = moving;
+                openGroup = moving;
                 focus = *member;
             }
         } else if (action == secondaryId || action == 'G') {
@@ -793,19 +793,19 @@ void Launcher::editGrid(int action)
         moving.reset();
         member.reset();
     } else if (action == primaryId || action == 'M') {
-        if (group) {
+        if (openGroup) {
             member = at;
-            moving = group;
-            focus = *group;
-            group.reset();
+            moving = openGroup;
+            focus = *openGroup;
+            openGroup.reset();
         } else moving = at;
-    } else if (group && (action == secondaryId || action == VK_ESCAPE)) {
-        focus = *group;
-        group.reset();
+    } else if (openGroup && (action == secondaryId || action == VK_ESCAPE)) {
+        focus = *openGroup;
+        openGroup.reset();
     } else if (action == 'Z' || action == secondaryId) {
         if (!model.canUndo()) return;
         ok = model.undo();
-        if (ok) group.reset();
+        if (ok) openGroup.reset();
     } else if (action == 'U' && groupTile(at)) {
         ok = model.dissolve(at);
     } else if (action == VK_F2 && groupTile(at)) {
@@ -885,7 +885,7 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
             return true;
         }
         if (renaming && w != VK_F4 && w != VK_F6 && w != VK_TAB) return false;
-        if (w == VK_ESCAPE && (moving || group)) {
+        if (w == VK_ESCAPE && (moving || openGroup)) {
             if (!repeat) editGrid(VK_ESCAPE);
             return true;
         }
@@ -937,7 +937,7 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
 bool Launcher::gridMouse(HWND child, UINT msg, WPARAM w, LPARAM l)
 {
     if (msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED) lifted.reset();
-    if (!arranging() || group || moving || composing || renaming || refreshing ||
+    if (!arranging() || openGroup || moving || composing || renaming || refreshing ||
         GetDlgCtrlID(child) < firstTile) return false;
     POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
     MapWindowPoints(child, window, &point, 1);
