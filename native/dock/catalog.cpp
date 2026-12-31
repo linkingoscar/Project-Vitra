@@ -1,14 +1,22 @@
+// Identity lookup and popup selection adapted from Atrium Desktop 8fda9ca:
+// native/core/shell/task_model_windows.cpp:34-52,82-88,95-122,168-194,208-213
+// native/core/shell/task_rules.h:84-98. MIT, see third-party/atrium/LICENSE.
+// Copyright (c) 2026 wynter-yaxley and Atrium Desktop contributors
 #include "catalog.h"
+#include "identity.h"
 
 #include <appmodel.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <propsys.h>
+#include <propkey.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
+#include <cwchar>
 #include <map>
 #include <string_view>
 #include <utility>
@@ -17,11 +25,24 @@ namespace vitra::dock {
 namespace {
 using Id = std::uint64_t;
 using Text = std::wstring_view;
+using identity::same;
 
-bool same(Text a, Text b)
+// Window metadata is untrusted. Read only the bounded app ID, never a relaunch
+// command, display resource or icon path supplied by another window.
+std::wstring windowModel(HWND hwnd)
 {
-    return a.size() == b.size() &&
-           CompareStringOrdinal(a.data(), int(a.size()), b.data(), int(b.size()), TRUE) == CSTR_EQUAL;
+    Microsoft::WRL::ComPtr<IPropertyStore> store;
+    if (FAILED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(store.GetAddressOf()))) || !store)
+        return {};
+    wchar_t model[APPLICATION_USER_MODEL_ID_MAX_LENGTH + 1]{};
+    PROPVARIANT value{};
+    if (SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &value)) &&
+        value.vt == VT_LPWSTR && value.pwszVal) {
+        const auto n = wcsnlen_s(value.pwszVal, ARRAYSIZE(model));
+        if (n < ARRAYSIZE(model)) std::copy_n(value.pwszVal, n, model);
+    }
+    PropVariantClear(&value);
+    return model;
 }
 
 std::wstring knownPath(REFKNOWNFOLDERID folder, const wchar_t* file)
@@ -50,15 +71,21 @@ struct Builtins {
         knownPath(FOLDERID_System, L"\\Taskmgr.exe")
     };
 
-    Id identify(Text file, Text model, Text type) const
+    Id identify(Text file, Text model, Text package, Text type) const
     {
+        // A shared executable (notably Edge hosting a web app) may publish
+        // distinct per-window IDs. A claimed package alone cannot claim a pin.
+        if (!model.empty() && !same(model, package)) {
+            if (same(model, L"MSEdge") && (same(file, path[2]) || same(file, edge64))) return 2;
+            if (!same(model, L"Microsoft.Windows.Explorer") || !same(file, path[1])) return 0;
+        }
         // Explorer also hosts shell UI that is unrelated to folder windows.
         if ((same(type, L"CabinetWClass") || same(type, L"ExploreWClass")) && same(file, path[1])) return 1;
         if (same(file, edge64)) return 2;
         if (same(file, settings)) return 6;
         for (Id i = 2; i < path.size(); ++i)
             if (same(file, path[i])) return i;
-        const auto family = model.substr(0, model.find(L'!'));
+        const auto family = package.substr(0, package.find(L'!'));
         if (same(family, L"Microsoft.WindowsNotepad_8wekyb3d8bbwe")) return 3;
         if (same(family, L"Microsoft.WindowsCalculator_8wekyb3d8bbwe")) return 4;
         if (same(family, L"Microsoft.Paint_8wekyb3d8bbwe")) return 5;
@@ -70,14 +97,15 @@ struct Builtins {
 
 struct Identity {
     DWORD owner{}, process{};
-    FILETIME created{};
-    std::wstring file, model;
+    FILETIME ownerCreated{}, created{};
+    std::wstring file, model, package;
 
     bool matches(const Identity& other) const
     {
         return owner == other.owner && process == other.process &&
+               CompareFileTime(&ownerCreated, &other.ownerCreated) == 0 &&
                CompareFileTime(&created, &other.created) == 0 &&
-               file == other.file && model == other.model;
+               same(file, other.file) && model == other.model && package == other.package;
     }
 };
 
@@ -88,13 +116,49 @@ DWORD pid(HWND hwnd)
     return id;
 }
 
+struct Frame {
+    DWORD owner;
+    HWND core{};
+};
+
 BOOL CALLBACK findCore(HWND child, LPARAM context)
 {
+    auto& frame = *reinterpret_cast<Frame*>(context);
     wchar_t type[64]{};
     GetClassNameW(child, type, ARRAYSIZE(type));
     if (lstrcmpW(type, L"Windows.UI.Core.CoreWindow") != 0) return TRUE;
-    *reinterpret_cast<DWORD*>(context) = pid(child);
+    const auto process = pid(child);
+    if (!process || process == frame.owner) return TRUE;
+    frame.core = child;
     return FALSE;
+}
+
+bool readProcess(Identity& id)
+{
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id.process);
+    if (!handle) return false;
+    wchar_t file[32768], package[APPLICATION_USER_MODEL_ID_MAX_LENGTH + 1]{};
+    DWORD count = ARRAYSIZE(file);
+    UINT32 length = ARRAYSIZE(package);
+    FILETIME exit{}, kernel{}, user{};
+    const bool valid = GetProcessTimes(handle, &id.created, &exit, &kernel, &user) &&
+                       QueryFullProcessImageNameW(handle, 0, file, &count);
+    if (GetApplicationUserModelId(handle, &length, package) != ERROR_SUCCESS) package[0] = 0;
+    CloseHandle(handle);
+    if (!valid || !count) return false;
+    id.file = identity::imagePath(std::wstring(file, count));
+    id.package = package;
+    if (id.model.empty()) id.model = id.package;
+    if (id.owner == id.process) {
+        id.ownerCreated = id.created;
+    } else {
+        handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id.owner);
+        if (!handle) return false;
+        const auto ok = GetProcessTimes(handle, &id.ownerCreated, &exit, &kernel, &user);
+        CloseHandle(handle);
+        if (!ok) return false;
+    }
+    return !id.file.empty();
 }
 
 struct Target {
@@ -124,26 +188,23 @@ bool inspect(HWND hwnd, IVirtualDesktopManager* desktops, Target& target)
     if (desktops && SUCCEEDED(desktops->IsWindowOnCurrentVirtualDesktop(hwnd, &current)) && !current)
         return false;
 
-    // On older packaged apps the top-level process only hosts the app frame.
-    auto process = owner;
+    auto& id = target.identity;
+    id.process = id.owner = owner;
+    id.model = windowModel(hwnd);
+    Frame frame{owner};
     if (same(type, L"ApplicationFrameWindow")) {
-        process = 0;
-        EnumChildWindows(hwnd, findCore, reinterpret_cast<LPARAM>(&process));
-        if (!process || process == GetCurrentProcessId()) return false;
+        // Keep the top-level owner distinct from the hosted app. A minimized
+        // frame can have no attached child and must not merge with other frames.
+        EnumChildWindows(hwnd, findCore, reinterpret_cast<LPARAM>(&frame));
+        if (frame.core) {
+            id.process = pid(frame.core);
+            if (!id.process || id.process == GetCurrentProcessId()) return false;
+            if (id.model.empty()) id.model = windowModel(frame.core);
+        }
     }
-    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process);
-    if (!handle) return false;
-    wchar_t file[32768], model[512]{};
-    DWORD count = ARRAYSIZE(file);
-    UINT32 length = ARRAYSIZE(model);
-    FILETIME created{}, exit{}, kernel{}, user{};
-    const bool valid = GetProcessTimes(handle, &created, &exit, &kernel, &user) &&
-                       QueryFullProcessImageNameW(handle, 0, file, &count);
-    if (GetApplicationUserModelId(handle, &length, model) != ERROR_SUCCESS) model[0] = 0;
-    CloseHandle(handle);
-    if (!valid || !count || pid(hwnd) != owner) return false;
+    if (!readProcess(id) || pid(hwnd) != owner ||
+        (frame.core && (pid(frame.core) != id.process || !IsChild(hwnd, frame.core)))) return false;
     target.hwnd = hwnd;
-    target.identity = {owner, process, created, std::wstring(file, count), model};
     target.type = type;
     return true;
 }
@@ -162,6 +223,24 @@ BOOL CALLBACK collect(HWND hwnd, LPARAM context)
     if (list.size() == list.capacity()) return FALSE;
     list.push_back(hwnd);
     return TRUE;
+}
+
+HWND activationTarget(HWND owner, DWORD process)
+{
+    // Respect visible modal dialogs without redirecting a switch to another
+    // process, an unrelated popup or a cloaked desktop.
+    const auto usable = [=](HWND popup) {
+        if (!popup || popup == owner || !IsWindowVisible(popup) || !IsWindowEnabled(popup) ||
+            pid(popup) != process || GetAncestor(popup, GA_ROOTOWNER) != owner) return false;
+        DWORD cloaked{};
+        return FAILED(DwmGetWindowAttribute(popup, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || !cloaked;
+    };
+    if (!IsWindowEnabled(owner)) {
+        const auto enabled = GetWindow(owner, GW_ENABLEDPOPUP);
+        if (usable(enabled)) return enabled;
+    }
+    const auto last = GetLastActivePopup(owner);
+    return usable(last) ? last : owner;
 }
 
 } // namespace
@@ -203,17 +282,27 @@ std::vector<Window> Catalog::scan()
         wchar_t title[512]{};
         if (GetWindowTextW(hwnd, title, ARRAYSIZE(title)) <= 0) continue;
         const auto& info = item.identity;
-        item.app = state->builtins.identify(info.file, info.model, item.type);
-        if (!item.app) {
-            const auto& key = info.model.empty() ? info.file : info.model;
-            const auto [it, inserted] = state->ids.try_emplace(key, state->nextApp);
-            if (inserted) ++state->nextApp;
-            item.app = it->second;
-        }
         const auto old = std::find_if(state->targets.begin(), state->targets.end(), [&](const Target& t) {
             return t.hwnd == hwnd && t.type == item.type && t.identity.matches(info);
         });
-        item.token = old == state->targets.end() ? state->nextToken++ : old->token;
+        if (old != state->targets.end()) {
+            item.token = old->token;
+            item.app = old->app;
+        } else {
+            item.token = state->nextToken++;
+            item.app = state->builtins.identify(info.file, info.model, info.package, item.type);
+            if (!item.app && info.model.empty() && (identity::sharedHost(info.file) ||
+                (same(item.type, L"ApplicationFrameWindow") && info.owner == info.process))) {
+                // Keep anonymous hosts stable only for the lifetime of this target.
+                item.app = state->nextApp++;
+            }
+            if (!item.app) {
+                const auto key = info.model.empty() ? L"path:" + info.file : L"id:" + info.model;
+                const auto [it, inserted] = state->ids.try_emplace(key, state->nextApp);
+                if (inserted) ++state->nextApp;
+                item.app = it->second;
+            }
+        }
         auto label = info.file.substr(info.file.find_last_of(L"\\/") + 1);
         if (const auto dot = label.find_last_of(L'.'); dot != std::wstring::npos) label.resize(dot);
         windows.push_back({item.app, item.token, std::move(label), title,
@@ -231,9 +320,9 @@ bool Catalog::activate(Id token)
     if (found == state->targets.end() || !state->current(*found)) return false;
     const auto hwnd = found->hwnd;
     if (IsIconic(hwnd) && !ShowWindowAsync(hwnd, SW_RESTORE)) return false;
-    auto target = GetLastActivePopup(hwnd);
-    if (!target || !IsWindowVisible(target) || pid(target) != found->identity.owner) target = hwnd;
-    if (pid(target) != found->identity.owner || !IsWindowEnabled(target)) return false;
+    const auto target = activationTarget(hwnd, found->identity.owner);
+    if (pid(target) != found->identity.owner || !IsWindowEnabled(target) || !IsWindowVisible(target))
+        return false;
     return SetForegroundWindow(target) != FALSE || GetForegroundWindow() == target;
 }
 
@@ -275,6 +364,18 @@ HICON Catalog::icon(Id app, int pixels)
         if (image) return static_cast<HICON>(CopyImage(image, IMAGE_ICON, pixels, pixels, 0));
     }
     return nullptr;
+}
+
+std::optional<IconSource> Catalog::iconSource(Id app) const
+{
+    // Foreground changes reorder EnumWindows. Keep the oldest live source
+    // until it disappears so focusing another window doesn't churn the cache.
+    std::optional<IconSource> source;
+    for (const auto& t : state->targets) {
+        if (t.app == app && (!source || t.token < source->token))
+            source = IconSource{app, t.token, t.hwnd, t.identity.owner};
+    }
+    return source;
 }
 
 } // namespace vitra::dock

@@ -46,7 +46,7 @@ target_include_directories(vitra_desktop PRIVATE native/capture)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
 add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp
     native/dock/bar.cpp native/dock/menu.cpp native/dock/catalog.cpp)
-target_link_libraries(vitra_host PUBLIC vitra_desktop gdiplus shell32 uuid shlwapi comctl32 dwmapi advapi32 ole32)
+target_link_libraries(vitra_host PUBLIC vitra_desktop gdiplus shell32 uuid shlwapi comctl32 dwmapi advapi32 ole32 propsys)
 
 # Cargo links a separate version resource per GUI app, sharing the icon and license.
 get_filename_component(sdk_bin "${VG_FXC}" DIRECTORY)
@@ -92,12 +92,12 @@ if(BUILD_TESTING)
     # Compile the launcher fixture separately so its redirection never enters vitra_host.
     add_executable(vitra_dock_catalog tests/dock_catalog.cpp native/dock/catalog.cpp)
     target_compile_definitions(vitra_dock_catalog PRIVATE VITRA_DOCK_CATALOG_TEST)
-    target_link_libraries(vitra_dock_catalog PRIVATE vitra_scene ole32 shell32 uuid dwmapi user32)
+    target_link_libraries(vitra_dock_catalog PRIVATE vitra_scene ole32 shell32 uuid dwmapi user32 propsys)
     add_test(NAME dock.preview COMMAND vitra_dock_preview)
     add_test(NAME dock.layout COMMAND vitra_dock_layout)
     add_test(NAME dock.catalog COMMAND vitra_dock_catalog)
     add_executable(vitra_dock_profile tests/dock_profile.cpp native/dock/catalog.cpp)
-    target_link_libraries(vitra_dock_profile PRIVATE vitra_scene ole32 shell32 uuid dwmapi user32)
+    target_link_libraries(vitra_dock_profile PRIVATE vitra_scene ole32 shell32 uuid dwmapi user32 propsys)
     add_test(NAME dock.profile COMMAND vitra_dock_profile)
     set_tests_properties(dock.profile PROPERTIES RUN_SERIAL TRUE TIMEOUT 45)
     add_test(NAME dock.window COMMAND vitra_dock_window
