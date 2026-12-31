@@ -10,7 +10,7 @@ import sys
 # Pin each reviewed manifest to its directory. Update only after checking the
 # new commit and its Git tree, including the source IDs of partial adaptations.
 MANIFESTS = {
-    "atrium": "3420403f09f97b5801e38879ff335f0fb05c34be398f9ae31c890ab499cd6635",
+    "atrium": "9e9131d8f669b7894d4a735570f784ce35ea8872ac04ce01c375040b35f393a9",
     "atrium-dock": "4c4685a9a7c74e312ad4c35800206134c616c2246f32ad627ec9948cdf2b261a",
 }
 MODULES_SHA256 = "d763962e45abc6b4f1dadf1744ec8c58ad4ed469f40c09678fe2cdec4c693370"

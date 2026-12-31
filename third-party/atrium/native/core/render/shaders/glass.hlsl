@@ -212,11 +212,12 @@ float3 blurred(float2 px)
 float3 sharpBackdrop(float2 px, float2 off)
 {
     // The interior has no offset. All three channels address the same pixel.
-    [branch] if (DockScale > 0 && (Dispersion == 0 || all(off == 0))) return bg(px + off, 0);
-    float3 sharp;
-    sharp.r = bg(px + off * (1 + Dispersion), 0).r;
-    sharp.g = bg(px + off, 0).g;
-    sharp.b = bg(px + off * (1 - Dispersion), 0).b;
+    float3 sharp = bg(px + off, 0);
+    [branch] if (DockScale <= 0 || (Dispersion != 0 && any(off != 0)))
+    {
+        sharp.r = bg(px + off * (1 + Dispersion), 0).r;
+        sharp.b = bg(px + off * (1 - Dispersion), 0).b;
+    }
     return sharp;
 }
 

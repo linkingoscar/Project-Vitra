@@ -5,7 +5,7 @@
   "adapted_blobs": {
     "native/core/render/glass_renderer.cpp": "6513046b97ba306d6fffc7354a0d4658c9ceb0ec",
     "native/core/render/glass_renderer.h": "7c0e25d8b314918aca8e5391cb1d1db1ec852342",
-    "native/core/render/shaders/glass.hlsl": "956400b452e6fa06667493513114509400d3602a"
+    "native/core/render/shaders/glass.hlsl": "e5d0e060e4f18b27cabcefef4716ba4dff4c590d"
   },
   "blobs": {
     "LICENSE": "17daab204faeafb45e6898bdaea343b18b82d1c3",
