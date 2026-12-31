@@ -162,11 +162,38 @@ static std::wstring ownDock(HWND input)
     return path;
 }
 
-bool confirmIcon(HWND, HICON, const std::wstring&, const std::wstring&) { return false; }
+// Only dock.window opts in. Refuse arbitrary picker paths and reject a
+// confirmation that did not originate from this synthetic instance.
+static std::wstring fixtureIcon(HWND input)
+{
+    wchar_t mode[2]{}, root[1024]{};
+    if (ownDock(input).empty() ||
+        GetEnvironmentVariableW(L"VITRA_TEST_ICON_FIXTURE", mode, ARRAYSIZE(mode)) != 1 ||
+        mode[0] != L'1') return {};
+    const auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", root, ARRAYSIZE(root));
+    if (!length || length >= ARRAYSIZE(root)) return {};
+    const std::wstring profile(root, length);
+    if (profile.find(L"\\dock-test-") == std::wstring::npos || !profile.ends_with(L"-synthetic")) return {};
+    return profile + L"\\fixture.png";
+}
+
+bool confirmIcon(HWND input, HICON icon, const std::wstring& label, const std::wstring& path)
+{
+    if (!icon || path.empty() || path != fixtureIcon(input) || label != L"文件资源管理器" ||
+        RemovePropW(input, L"TestIconPicker") != input) return false;
+    const auto choice = RemovePropW(input, L"TestIconChoice");
+    if (!choice || !SetPropW(input, L"TestIconReviewed", choice)) return false;
+    return reinterpret_cast<UINT_PTR>(choice) == 2;
+}
 
 std::wstring pickProgram(HWND input, bool icon)
 {
-    if (icon) return {};
+    if (icon) {
+        auto file = fixtureIcon(input);
+        if (file.empty() || !GetPropW(input, L"TestIconChoice") ||
+            !SetPropW(input, L"TestIconPicker", input)) return {};
+        return file;
+    }
     auto path = ownDock(input);
     if (!path.empty()) SetPropW(input, L"TestPicker", input);
     return path;

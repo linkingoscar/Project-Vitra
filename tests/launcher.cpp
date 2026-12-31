@@ -223,8 +223,33 @@ void organize(Launcher& panel)
 
     const auto from = GetDlgItem(hwnd, 110);
     const auto to = GetDlgItem(hwnd, 111);
+    const auto wheelNext = [&] {
+        SendMessageW(from, WM_MOUSEWHEEL, MAKEWPARAM(MK_LBUTTON, -WHEEL_DELTA), 0);
+    };
+    for (bool wheel : {true, false}) {
+        SendMessageW(from, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, 12));
+        require(GetCapture() == from, "tile press must capture");
+        if (wheel) wheelNext();
+        else SendMessageW(from, WM_KEYDOWN, VK_NEXT, 0);
+        require(first() != L"工具0" && GetCapture() != from, "page change cancels pending click");
+        SendMessageW(from, WM_LBUTTONUP, 0, MAKELPARAM(12, 12));
+        require(panel.visible() && saved.empty(), "release must not launch or move the replacement");
+        key(VK_PRIOR);
+        require(first() == L"工具0", "return after cancelled click");
+    }
     POINT pt{12, 12};
     MapWindowPoints(to, from, &pt, 1);
+    SendMessageW(from, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, 12));
+    SendMessageW(from, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(pt.x, pt.y));
+    wheelNext();
+    require(first() != L"工具0" && GetCapture() == from, "cross-page drag keeps capture");
+    SendMessageW(from, WM_LBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
+    require(panel.visible() && saved.size() == 1 && saved.front().tile.id == apps.front().source &&
+            saved.front().position > 1, "cross-page drop moves the original source");
+    key(VK_PRIOR);
+    button(104);
+    require(first() == L"工具0" && saved.empty(), "undo cross-page drop");
+
     SendMessageW(from, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, 12));
     SendMessageW(from, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(pt.x, pt.y));
     SendMessageW(from, WM_LBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
@@ -236,11 +261,12 @@ void organize(Launcher& panel)
 struct Owner {
     Launcher panel;
     std::optional<AppEntry> result;
+    std::optional<AppEntry> icon;
     static LRESULT CALLBACK proc(HWND window, UINT msg, WPARAM w, LPARAM l)
     {
-        if (msg == Launcher::selected) {
+        if (msg == Launcher::selected || msg == Launcher::customizeIcon) {
             auto owner = reinterpret_cast<Owner*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-            owner->result = owner->panel.take();
+            (msg == Launcher::selected ? owner->result : owner->icon) = owner->panel.take();
             return 0;
         }
         return DefWindowProcW(window, msg, w, l);
@@ -342,6 +368,12 @@ void controls(const fs::path& root)
     SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
     require(!panel.visible() && owner.result && owner.result->source == apps.back().source, "pending search preserved");
     owner.result.reset();
+    require(panel.show(Launcher::Page::Search, 1.f, apps, false), "show icon selection");
+    SetWindowTextW(search, L"calc");
+    SendMessageW(search, WM_KEYDOWN, VK_F8, 0);
+    require(!panel.visible() && owner.icon && owner.icon->source == apps.back().source && !owner.result,
+            "customizing a search result never requests launch");
+    owner.icon.reset();
     const std::vector<AppEntry> old{{L"微信工具", launcher::builtin(1)}, {L"微信工具", launcher::builtin(2)}};
     const std::vector<AppEntry> fresh{{L"微信", launcher::builtin(3)}, old[0], old[1]};
     for (bool tile : {false, true}) {

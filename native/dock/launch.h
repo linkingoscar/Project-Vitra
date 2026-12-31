@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -19,6 +20,8 @@ bool localProgramFolder(std::wstring& path);
 std::optional<Launch> resolveLaunch(const std::wstring& source);
 bool sameLaunch(const Launch& a, const Launch& b);
 bool validLaunch(const Launch& launch);
-bool startLaunch(const Launch& launch, DWORD* processId = nullptr, FILETIME* created = nullptr);
+using LaunchApproval = std::function<bool()>;
+bool startLaunch(const Launch& launch, DWORD* processId = nullptr, FILETIME* created = nullptr,
+                 const LaunchApproval& approve = {});
 
 } // namespace vitra::dock

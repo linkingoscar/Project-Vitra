@@ -60,6 +60,7 @@ public:
     bool reducedMotion() const { return reduced; }
     void cancelEffects();
     void cancelActions();
+    void isolateProfile(bool value) { profileBlocked = value; }
     void visibilityFrames(bool active) { fading = active; }
     void windowsChanged() { nextScan = 0; }
     void windowDestroyed(HWND window) noexcept { catalog.retire(window); }
@@ -101,6 +102,8 @@ private:
     int previewIndex() const;
     bool sameAnchor(const MinimizeFlight& motion) const;
     bool restoreFlight(int index);
+    void activateWindow(uint64_t token, const PreviewSnapshot* preview = nullptr,
+                        const MinimizeFlight* restore = nullptr);
     void tickEffects();
     VgDockScene scene{};
     VgDockInventory last{sizeof(VgDockInventory), VG_DOCK_VERSION};
@@ -111,12 +114,12 @@ private:
     uint64_t actionEpoch{}, toolEpoch{};
     void runTool(std::function<ToolReply()> task);
     void finishTool();
+    bool actionCurrent(uint64_t generation) const;
     bool toolAllowed(uint64_t generation) const;
     void repairPin(uint64_t id, std::wstring source = {});
     void reviewRepair(uint64_t id, const Launch& before, const Launch& after, const wchar_t* evidence);
     void editIcon(uint64_t id, Action action);
     void commitIcon(IconPack next);
-    void forgetIcon(const std::wstring& source);
     std::wstring iconKey(uint64_t id) const;
     static bool packPin(uint64_t id, const Launch& app, VgDockPin& data);
     uint64_t adding{};
@@ -124,6 +127,7 @@ private:
     std::atomic<bool> stopping{}, indexed{};
     std::vector<AppEntry> entries;
     bool listing{}, dialog{}, deferredLayout{};
+    bool profileBlocked{};
     Art art;
     int start{}, slots{1}, requestedPage{-1};
     float dpi{1.f};

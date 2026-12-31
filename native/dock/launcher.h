@@ -65,6 +65,7 @@ std::wstring builtin(uint64_t id);
 class Launcher {
 public:
     static constexpr UINT selected = WM_APP + 58;
+    static constexpr UINT customizeIcon = WM_APP + 62;
     using Page = launcher::Page;
     ~Launcher();
     bool create(HWND parent, std::filesystem::path profile);
@@ -133,7 +134,7 @@ private:
     void command(int id);
     void draw(const DRAWITEMSTRUCT& item) const;
     void paint(HDC dc) const;
-    void choose(int index);
+    void choose(int index, bool customize = false);
     void enterStack(const AppEntry& item, bool folder);
     void pageBy(int delta);
     bool key(HWND child, WPARAM w, LPARAM l);

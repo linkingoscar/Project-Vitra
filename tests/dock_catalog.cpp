@@ -243,6 +243,9 @@ void pinning(Catalog& catalog, const Window& running)
     for (unsigned i = 0; i < 2; ++i) {
         const auto title = name(parent, wchar_t(L'P' + i));
         const auto id = 16u + i;
+        bool checked = false;
+        require(!catalog.launch(id, [&] { checked = true; return false; }) && checked,
+                "cancelled launch bypassed final approval");
         require(catalog.launch(id), "profile launch failed");
         waitFor([&] {
             profiles[i].hwnd = FindWindowW(L"VitraDockCatalogFixture", title.c_str());
@@ -352,6 +355,14 @@ void run()
             "scan invalidated a live target");
     DWORD child{};
     GetWindowThreadProcessId(a, &child);
+    // Simulate cancellation during the final STA resolution. Even a valid
+    // token must stay minimized until there is a new explicit switch.
+    bool checked = false;
+    require(!catalog.activate(right->token, [&](const IconSource& resolved) {
+        checked = resolved.hwnd == b && resolved.pid == child && resolved.app == right->app &&
+                  resolved.token == right->token;
+        return false;
+    }) && checked && IsIconic(b), "cancelled activation reached the minimized window");
     const auto icons = catalog.iconSources(left->app);
     require(icons.size() == 2 && icons[0].token < icons[1].token, "missing or unordered icon sources");
     for (const auto& candidate : icons)
@@ -408,6 +419,7 @@ void run()
         waitFor([&] { return GetForegroundWindow() == target && !IsIconic(target); },
                 "activation did not restore and foreground the selected window");
     };
+    require(IsIconic(b), "cancelled activation queued a delayed restore");
     switchTo(a, b, right->token);
     const auto reordered = catalog.scan();
     const auto current = catalog.iconSources(left->app);

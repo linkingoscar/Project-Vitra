@@ -4,6 +4,7 @@
 #include "launch.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -39,10 +40,12 @@ public:
     ~Catalog();
     std::vector<Window> scan(HWND priorForeground = nullptr);
     void retire(HWND window) noexcept;
-    bool activate(std::uint64_t token);
+    // The STA can process cancellation while resolving a window. Check the
+    // caller's session against the resolved identity before restoring it.
+    bool activate(std::uint64_t token, const std::function<bool(const IconSource&)>& approve = {});
     std::optional<IconSource> resolve(std::uint64_t token) const;
     std::optional<IconSource> resolve(HWND window) const;
-    bool launch(std::uint64_t app);
+    bool launch(std::uint64_t app, const std::function<bool()>& approve = {});
     bool bind(std::map<std::uint64_t, Launch> pins);
     std::uint64_t builtin(const Launch& pin) const;
     std::wstring pinSource(std::uint64_t app, std::wstring* model = nullptr) const;

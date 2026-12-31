@@ -72,6 +72,7 @@ struct Profile {
         DeleteFileW((settings / L"dock-materials.json").c_str());
         DeleteFileW((settings / L"dock-materials.json.bak").c_str());
         DeleteFileW((settings / L"dock-materials.json.lock").c_str());
+        DeleteFileW((settings / L"display-links.v1.lock").c_str());
         RemoveDirectoryW(settings.c_str());
         RemoveDirectoryW(folder.c_str());
     }
@@ -301,6 +302,12 @@ void exercise(const wchar_t* executable, bool grouped)
     }
     if (grouped) {
         using Editor = vitra::MaterialEditor;
+        const auto send = [](HWND target, UINT id, WPARAM w, LPARAM l) {
+            DWORD_PTR result{};
+            require(SendMessageTimeoutW(target, id, w, l, SMTO_ABORTIFHUNG, 3000, &result) != 0,
+                    "Dock control message timed out");
+            return result;
+        };
         HWND editor{};
         post(panel, WM_KEYDOWN, VK_F2, 0);
         dock.wait([&] {
@@ -324,9 +331,16 @@ void exercise(const wchar_t* executable, bool grouped)
             editor = dock.visible(Editor::className);
             return editor && IsWindowVisible(GetDlgItem(editor, Editor::Thumbnails));
         }, "missing thumbnail preference");
-        post(GetDlgItem(editor, Editor::Thumbnails), BM_CLICK, 0, 0);
+        const auto thumbnails = GetDlgItem(editor, Editor::Thumbnails);
+        send(thumbnails, BM_CLICK, 0, 0);
+        require(send(thumbnails, BM_GETCHECK, 0, 0) == BST_CHECKED, "thumbnail preference not selected");
         post(GetDlgItem(editor, Editor::Apply), BM_CLICK, 0, 0);
         dock.wait([&] { return !IsWindowVisible(editor); }, "thumbnail preference not saved");
+        {
+            std::ifstream settings(directory / L"Vitra" / L"dock-materials.json", std::ios::binary);
+            const std::string saved{std::istreambuf_iterator<char>(settings), std::istreambuf_iterator<char>()};
+            require(saved.find("\"window_behavior\": 2") != saved.npos, "thumbnail preference not committed");
+        }
 
         // Wait for each boundary so the fifth and last fixture have known
         // token order even though titles repeat and foreground order changes.
@@ -336,16 +350,33 @@ void exercise(const wchar_t* executable, bool grouped)
         };
         append(3, 4);
         append(5, 5);
+        unsigned popups{}, captions{};
         const auto position = [&](const wchar_t* value) {
             wchar_t name[96]{};
             const auto current = popup();
-            return current && GetWindowTextW(current, name, ARRAYSIZE(name)) && std::wstring_view(name).ends_with(value);
+            if (!current) return false;
+            ++popups;
+            // This is a captionless WS_POPUP in another process. Request its
+            // accessible name directly. A refresh can retire it mid-read.
+            DWORD_PTR length{};
+            if (!SendMessageTimeoutW(current, WM_GETTEXT, ARRAYSIZE(name), reinterpret_cast<LPARAM>(name),
+                                     SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 500, &length) || !length) return false;
+            ++captions;
+            return std::wstring_view(name).ends_with(value);
         };
-        // Deliver hover and leave only to the synthetic owner, without
-        // changing the runner's physical cursor position.
+        // A click can leave the first tile hot while the title chooser and
+        // settings are open. A move inside that same tile is not an entry.
+        // Deliver an actual leave -> enter pair without moving the OS cursor.
         require(SetPropW(panel, L"TestPerfEnabled", panel) != FALSE, "enable hover fixture");
-        post(panel, WM_MOUSEMOVE, 0, point);
-        dock.wait([&] { return position(L"1/5"); }, "hover did not open the full group");
+        send(panel, WM_MOUSELEAVE, 0, 0);
+        send(panel, WM_MOUSEMOVE, 0, point);
+        try {
+            dock.wait([&] { return position(L"1/5"); }, "hover did not open the full group");
+        } catch (...) {
+            std::fprintf(stderr, "hover: visible=%d group=%zu menu=%d popupReads=%u captionReads=%u\n",
+                         !!IsWindowVisible(panel), observed(), !!IsWindowVisible(menu), popups, captions);
+            throw;
+        }
         post(panel, WM_MOUSELEAVE, 0, 0);
         key(VK_ESCAPE);
         dock.wait([&] { return !popup(); }, "hover dismissal");
@@ -406,12 +437,6 @@ void exercise(const wchar_t* executable, bool grouped)
             launcher = dock.visible(L"VitraDockLauncher");
             return launcher && (query = GetDlgItem(launcher, 101)) && IsWindowVisible(query);
         }, "F6 did not open the launcher");
-        const auto send = [](HWND target, UINT id, WPARAM w, LPARAM l) {
-            DWORD_PTR result{};
-            require(SendMessageTimeoutW(target, id, w, l, SMTO_ABORTIFHUNG, 3000, &result) != 0,
-                    "launcher message timed out");
-            return result;
-        };
         const auto set = [&](const wchar_t* text) {
             require(send(query, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text)) != 0, "query input failed");
         };

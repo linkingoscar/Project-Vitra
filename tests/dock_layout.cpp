@@ -95,6 +95,9 @@ void paging()
               !IsRectEmpty(&r), "narrow work area");
     }
     const auto empty = layout::place({}, 1, 6, 0);
+    const auto isolated = layout::place(work, 1, 0, 42);
+    check(isolated.count == 0 && isolated.start == 0 && isolated.panel.right - isolated.panel.left == layout::ends &&
+          layout::hit({52, 30}, Art{}, 1) == 0, "isolated profile lost the recovery menu");
     check(IsRectEmpty(&empty.panel) && empty.count == 0 && empty.slots == 1 && empty.dpi > 0 &&
           layout::place({0, 0, 9, -1}, 1, 6, 0).count == 0 && layout::place(work, 1, 0, 0).count == 0,
           "empty work area or scene");

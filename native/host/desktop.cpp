@@ -110,7 +110,7 @@ struct Panel {
     LONG groupRound{};
     std::wstring groupStatus;
     bool refreshGroupCaption{};
-    ULONGLONG rescanAt{};
+    ULONGLONG rescanAt{}, profileCheckAt{};
     bool choosingBinding{};
     WPARAM refreshPending{};
     ULONGLONG nextCheck{};
@@ -472,7 +472,7 @@ struct Panel {
     {
         if (bar) {
             bar->cancelActions();
-            if (displays.isolated() || choosingBinding) {
+            if (choosingBinding || !verifyDisplayScope()) {
                 host.complete(cmd.seq, VG_REJECTED, VG_DENIED);
                 bar->notice(L"屏幕配置已隔离 · 请在主 Dock 按 F7 核对");
                 return;
@@ -510,6 +510,13 @@ struct Panel {
 
     void openSource(const VgCmd& cmd)
     {
+        // A modal permission prompt or a deferred device restart can outlive
+        // the profile that requested capture. Check again before arming it.
+        if (!verifyDisplayScope()) {
+            restoreAffinity();
+            if (awaiting) pause(L"屏幕配置已变化 · 请重启 Dock 重新核对");
+            return;
+        }
         const bool base = SetWindowDisplayAffinity(input, WDA_EXCLUDEFROMCAPTURE) &&
             SetWindowDisplayAffinity(visual, WDA_EXCLUDEFROMCAPTURE) && excluded(input) && excluded(visual);
         if (!base || (bar && (!bar->protect(WDA_EXCLUDEFROMCAPTURE) || !bar->excluded()))) {
@@ -966,7 +973,7 @@ struct Panel {
         // outside its footprint. Never consume the taskbar's own pixels.
         const bool edge = tucked && known &&
             lume_dock::DockSummonEdge::AtEdge(local, display, side);
-        const bool nearby = demo || (!live && session && !session->cancelled()) ||
+        const bool nearby = demo || choosingBinding || displays.isolated() || (!live && session && !session->cancelled()) ||
             !known || edge || PtInRect(&zone, local) ||
             GetTickCount64() < keepVisibleUntil || bar->interacting() || editor.visible() || finishing;
         const bool retract = host.activity((nearby ? VG_DOCK_NEAR : 0) |
@@ -988,10 +995,26 @@ struct Panel {
     {
         const auto previous = displays.identityEpoch();
         displays.refresh(spawn);
+        profileCheckAt = GetTickCount64() + 1000;
         if (previous == displays.identityEpoch() && monitor == displays.screen()) return;
+        bar->isolateProfile(displays.isolated());
         pause(displays.isolated() ? L"屏幕配置已隔离 · 主 Dock 按 F7 核对" :
                                    L"显示器已变化 · 按 F5 重新授权", VG_REVOKED, S_OK, Stop::Revoke);
         if (displays.connected() && !closing) layout();
+    }
+
+    bool verifyDisplayScope()
+    {
+        if (!bar) return true;
+        if (displays.isolated()) return false;
+        // A different coordinator can change the map without WM_DISPLAYCHANGE.
+        // Only reread the small map here. Run a full topology scan on failure.
+        profileCheckAt = GetTickCount64() + 1000;
+        uint64_t key{};
+        if (vg_profile_scope(&key) >= 0) return true;
+        refreshDisplays(false);
+        rescanAt = GetTickCount64() + 750;
+        return false;
     }
 
     void rebindDisplay()
@@ -1007,8 +1030,11 @@ struct Panel {
         for (size_t option = 0; ; ++option) {
             const auto request = displays.rebinding(option);
             if (!request) {
-                bar->notice(displays.isolated() ? L"未找到唯一屏幕 · 检查扩展模式后重试" :
-                                                L"当前没有需要重新绑定的屏幕");
+                // An isolated startup used defaults. Never publish those
+                // defaults into a recovered profile during the same process.
+                bar->notice(!displays.isolated() ? L"当前没有需要重新绑定的屏幕" :
+                    displays.topology().resolve(0, 0) ? L"配置已隔离 · 请重启 Dock 重新载入" :
+                    L"请恢复扩展显示并重启 Dock 重新核对");
                 return;
             }
             const bool more = option + 1 < request->count;
@@ -1022,9 +1048,13 @@ struct Panel {
             if (result != IDYES) return;
             // Revoke before publishing a new route, even if its final CAS fails.
             pause(L"正在核对屏幕 · 已停止采集", VG_REVOKED, S_OK, Stop::Revoke);
-            if (!closing && !blocked() && !demo)
-                bar->notice(displays.commitBinding(*request) ? L"已保存绑定 · 请重启 Dock 后重新授权" :
+            if (!closing && !blocked() && !demo) {
+                const bool saved = displays.commitBinding(*request);
+                bar->isolateProfile(displays.isolated());
+                if (displays.connected()) layout();
+                bar->notice(saved ? L"已保存绑定 · 请重启 Dock 后重新授权" :
                             L"屏幕或配置已变化 · 未保存，请按 F7 重试");
+            }
             return;
         }
     }
@@ -1032,11 +1062,14 @@ struct Panel {
     void refresh()
     {
         if (bar && !closing) {
-            if (!choosingBinding && rescanAt && GetTickCount64() >= rescanAt) {
+            const auto now = GetTickCount64();
+            if (!choosingBinding && rescanAt && now >= rescanAt) {
                 rescanAt = 0;
                 refreshDisplays(!suspended());
                 if (displays.enabled() || displays.satellite() || displays.isolated())
                     rescanAt = GetTickCount64() + 5000;
+            } else if (!displays.isolated() && !choosingBinding && now >= profileCheckAt) {
+                verifyDisplayScope();
             }
             if (!displays.connected()) {
                 SendMessageW(input, WM_CLOSE, 0, 0);
@@ -1099,6 +1132,7 @@ struct Panel {
                     bar->notice(L"未保存 · 请检查配置或其他实例的修改");
                 else {
                     if (displays.screen() != monitor || previous != displays.identityEpoch()) {
+                        bar->isolateProfile(displays.isolated());
                         pause(L"已切换显示器 · 请重新授权");
                         layout();
                     }
@@ -1138,6 +1172,7 @@ struct Panel {
             return 0;
         }
         if (msg == WM_KEYDOWN && (w == VK_F2 || w == VK_F3)) {
+            if (bar && displays.isolated()) { bar->notice(L"配置已隔离 · 按 F7 核对屏幕"); return 0; }
             if (!(l & (1LL << 30))) {
                 if (bar) bar->cancelActions();
                 editKey(w);
@@ -1273,6 +1308,7 @@ struct Panel {
                 pause(L"显示设置已变更");
                 if (bar && msg == WM_DISPLAYCHANGE) {
                     displays.refresh(false);
+                    bar->isolateProfile(displays.isolated());
                     rescanAt = GetTickCount64() + 750;
                     if (!displays.connected()) {
                         PostMessageW(input, WM_CLOSE, 0, 0);
@@ -1359,6 +1395,7 @@ int run(HINSTANCE instance, VgHost& host)
         SetWindowPos(panel.input, nullptr, info.rcMonitor.left, info.rcMonitor.top, 1, 1,
                      SWP_NOACTIVATE | SWP_NOZORDER);
         panel.bar = std::make_unique<dock::Bar>(host, panel.input, panel.editor);
+        panel.bar->isolateProfile(panel.displays.isolated());
         if (!panel.bar->create()) return 1;
         panel.listen();
         panel.rescanAt = GetTickCount64() + 750;

@@ -26,7 +26,7 @@ std::optional<FolderItems> folderEntries(std::wstring directory);
 // item for pinning and again on activation. All calls require COM on the caller.
 std::vector<AppEntry> indexApps(const std::atomic<bool>& stopping);
 std::optional<Launch> packagedLaunch(const std::wstring& source);
-bool startPackaged(const Launch& app);
+bool startPackaged(const Launch& app, const LaunchApproval& approve = {});
 atrium::IconImage fileIcon(const std::wstring& source, int pixels);
 
 namespace detail {

@@ -214,14 +214,20 @@ void Bar::bindPins()
                                 readText(data.args), readText(data.workdir), readText(data.model)});
     }
     if (catalog.bind(next)) nextScan = 0;
+    // Removing a pin is reversible and says nothing about installation state.
+    // Retire outstanding drafts without deleting the user's per-source override.
     for (const auto& [id, old] : pins)
-        if (!next.contains(id) || next.at(id).source != old.source) forgetIcon(old.source);
+        if (!next.contains(id) || next.at(id).source != old.source) {
+            launcherPanel.pack().invalidate();
+            break;
+        }
     pins = std::move(next);
 }
 
 bool Bar::sync(bool poll)
 {
     if (poll && tool.valid()) finishTool();
+    if (profileBlocked) return false;
     const auto defer = [&] { return dialog || art.pressed >= 0 || IsWindowVisible(menu.window) || launcherPanel.visible(); };
     if (defer()) return false;
     if (poll) {
@@ -269,7 +275,10 @@ bool Bar::sync(bool poll)
         for (uint64_t id = 1; id <= ARRAYSIZE(apps); ++id) {
             if (pinned(id) && std::none_of(next->items, next->items + next->count, [id](const auto& i) {
                 return i.app == id && (i.flags & 1);
-            })) forgetIcon(launcher::builtin(id));
+            })) {
+                launcherPanel.pack().invalidate();
+                break;
+            }
         }
     }
     scene = *next;
@@ -326,7 +335,9 @@ void Bar::layout(Geometry& g, RECT work, float scale)
     deferredLayout = false;
     menu.close();
     const float oldDpi = dpi;
-    const auto placement = layout::place(work, scale, int(scene.count),
+    // When an output is ambiguous, retain only the recovery menu. A previous
+    // screen's pin labels and icons must not follow the fallback monitor.
+    const auto placement = layout::place(work, scale, profileBlocked ? 0 : int(scene.count),
                                          requestedPage < 0 ? start : requestedPage, art.metrics);
     requestedPage = -1;
     dpi = placement.dpi;
@@ -362,6 +373,7 @@ void Bar::layout(Geometry& g, RECT work, float scale)
 
 void Bar::observe() const
 {
+    if (profileBlocked || !scene.count) return;
     const auto& item = scene.items[start];
     observeDock(input, item.app, item.count, (item.flags & 2) != 0, item.cycle_token);
 }
@@ -621,6 +633,7 @@ bool Bar::pinned(uint64_t app) const
 
 void Bar::edit(uint32_t code)
 {
+    if (profileBlocked) return;
     if (code < 0x200 && pinned(code - 0x100) &&
         std::count_if(scene.items, scene.items + scene.count, [](auto& i) { return i.flags & 1; }) == 1) {
         notice(L"至少保留一个固定应用");
@@ -667,6 +680,11 @@ void Bar::settings(std::optional<POINT> at)
     const Row presentationRow{presenting ? L"✓ 退出演示模式     F4" : L"演示模式 · 停止采集     F4",
                               Action::Presentation};
     const Row retryRow{L"再试玻璃     F5", Action::RetryGlass};
+    if (profileBlocked) {
+        popup({{L"核对屏幕绑定…     F7", Action::RebindDisplay}, presentationRow,
+               {L"退出 Vitra Dock", Action::Quit}}, count(), at);
+        return;
+    }
     if (at) {
         auto shortcuts = organizer.quick();
         shortcuts.push_back({L"琉境设置…", Action::MaterialEditor});
@@ -744,7 +762,7 @@ std::vector<AppEntry> Bar::launcherItems() const
 
 void Bar::openLauncher(Launcher::Page page)
 {
-    if (dialog || stopping || !IsWindowVisible(input)) return;
+    if (profileBlocked || dialog || stopping || !IsWindowVisible(input)) return;
     cancelEffects();
     pending.reset();
     listing = false;
@@ -775,6 +793,8 @@ void Bar::recordLaunch(const std::wstring& source)
 
 void Bar::launchSelection(AppEntry selected)
 {
+    const auto approve = [this, serial = actionEpoch] { return actionCurrent(serial); };
+    if (!approve()) return;
     // The query is never interpreted as a path or command. Built-ins and
     // pinned apps go through Catalog, including shortcut revalidation.
     for (uint64_t i = 1; i <= ARRAYSIZE(apps); ++i)
@@ -786,6 +806,7 @@ void Bar::launchSelection(AppEntry selected)
         })) return;
     const bool package = selected.source.starts_with(L"shell:AppsFolder\\");
     const auto app = package ? packagedLaunch(selected.source) : resolveLaunch(selected.source);
+    if (!approve()) return;
     if (!app) { notice(L"应用已失效或快捷方式不安全"); return; }
     if (!package) {
         auto review = L"启动「" + app->label + L"」？\n\n程序　" + app->target + L"\n来源　" + app->source;
@@ -795,9 +816,11 @@ void Bar::launchSelection(AppEntry selected)
         const auto action = MessageBoxW(input, review.c_str(), L"琉境 · 确认启动",
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST);
         dialog = false;
-        if (action != IDYES || stopping || !IsWindowVisible(input)) return;
+        if (action != IDYES || !approve()) return;
     }
-    if (package ? startPackaged(*app) : startLaunch(*app)) recordLaunch(selected.source);
+    const bool launched = package ? startPackaged(*app, approve) : startLaunch(*app, nullptr, nullptr, approve);
+    if (!approve()) return;
+    if (launched) recordLaunch(selected.source);
     else notice(L"无法启动，目标可能已更改");
     nextScan = 0;
 }
@@ -821,10 +844,11 @@ void Bar::appList()
 
 void Bar::browse()
 {
+    const auto serial = actionEpoch;
     dialog = true;
     const auto source = pickProgram(input);
     dialog = false;
-    if (!source.empty() && !stopping && IsWindowVisible(input)) addPin(source);
+    if (!source.empty() && actionCurrent(serial)) addPin(source);
 }
 
 bool Bar::packPin(uint64_t id, const Launch& app, VgDockPin& data)
@@ -838,8 +862,10 @@ bool Bar::packPin(uint64_t id, const Launch& app, VgDockPin& data)
 
 void Bar::addPin(const std::wstring& source, const std::wstring& windowModel)
 {
+    const auto serial = actionEpoch;
     if (adding) { notice(L"正在保存，请稍后重试"); return; }
     auto app = source.starts_with(L"shell:AppsFolder\\") ? packagedLaunch(source) : resolveLaunch(source);
+    if (!actionCurrent(serial)) return;
     if (!app) { notice(L"无法解析，请选择本地程序或有效快捷方式"); return; }
     // A window ID is only a grouping hint for its process image. It cannot
     // provide command-line arguments, a file path or a packaged launch.
@@ -876,27 +902,51 @@ void Bar::addPin(const std::wstring& source, const std::wstring& windowModel)
     dialog = true;
     const bool agreed = confirmPin(input, review);
     dialog = false;
-    if (!agreed || stopping || !IsWindowVisible(input)) return;
+    if (!agreed || !actionCurrent(serial)) return;
     if (builtin) { edit(0x100 + uint32_t(builtin)); return; }
     if (host.propose(data)) adding = data.app;
     else notice(L"暂时无法固定应用");
 }
 
+void Bar::activateWindow(uint64_t token, const PreviewSnapshot* preview, const MinimizeFlight* restore)
+{
+    // Resolve once. The final guard runs after shell/desktop COM queries,
+    // before SW_RESTORE or activation can replay a cancelled selection.
+    const auto serial = previewSerial;
+    const bool activated = catalog.activate(token, [&](const IconSource& source) {
+        if (serial != previewSerial || profileBlocked || stopping || !IsWindowVisible(input)) return false;
+        if (preview) return effectsAllowed() && behavior == 2 && preview->accepts(serial, token, source);
+        if (!restore) return true;
+        const auto& target = restore->target;
+        return effectsAllowed() && sameAnchor(*restore) && target.app == source.app &&
+               target.token == source.token && target.hwnd == source.hwnd && target.pid == source.pid &&
+               IsIconic(source.hwnd);
+    });
+    if (serial != previewSerial) return;
+    nextScan = 0;
+    if (activated) PostMessageW(input, afterActivation, 0, 0);
+    else if (!restore) notice(preview ? L"窗口已变化，请重新选择" : L"无法切换，窗口可能已关闭");
+}
+
 void Bar::perform(Row row)
 {
+    if (profileBlocked && row.action != Action::RebindDisplay && row.action != Action::Presentation &&
+        row.action != Action::Focus && row.action != Action::Quit) return;
     switch (row.action) {
     case Action::Window:
-        if (!catalog.activate(row.value)) notice(L"无法切换，窗口可能已关闭");
-        else PostMessageW(input, afterActivation, 0, 0);
-        nextScan = 0;
+        activateWindow(row.value);
         break;
-    case Action::New:
-        if (!catalog.launch(row.value)) notice(pins.contains(row.value) ?
+    case Action::New: {
+        const auto approve = [this, serial = actionEpoch] { return actionCurrent(serial); };
+        const auto launched = catalog.launch(row.value, approve);
+        if (!approve()) return;
+        if (!launched) notice(pins.contains(row.value) ?
             L"无法启动 · 右键选择“检查并修复绑定”" : L"暂时无法启动应用");
         else if (row.value <= ARRAYSIZE(apps)) recordLaunch(launcher::builtin(row.value));
         else if (pins.contains(row.value)) recordLaunch(pins.at(row.value).source);
         nextScan = 0;
         break;
+    }
     case Action::Launchpad: openLauncher(Launcher::Page::Grid); break;
     case Action::Spotlight: openLauncher(Launcher::Page::Search); break;
     case Action::Folders: openLauncher(Launcher::Page::Folders); break;
@@ -968,16 +1018,18 @@ void Bar::choose(int index, bool context, bool retry)
 {
     pending.reset();
     if (!context && !retry && restoreFlight(index)) return;
-    if (effects.active()) cancelEffects();
-    if (index < 0 || index >= count()) { settings(); return; }
+    cancelEffects();
+    if (profileBlocked || index < 0 || index >= count()) { settings(); return; }
+    const auto serial = previewSerial;
     const auto app = art.tiles[index].app;
     std::vector<Row> rows;
-    const auto& item = scene.items[start + index];
+    const auto item = scene.items[start + index];
     bool eligible = false;
     for (auto& window : scan()) {
         if (window.app == app && window.token == item.cycle_token && !window.active) eligible = true;
         if (window.app == app) rows.push_back({std::move(window.title), Action::Window, window.token});
     }
+    if (serial != previewSerial || profileBlocked || stopping || !IsWindowVisible(input)) return;
     if (context) {
         const size_t windows = rows.size();
         for (size_t i = 0; i < windows; ++i)
@@ -991,11 +1043,15 @@ void Bar::choose(int index, bool context, bool retry)
             return;
         }
         if (scene.revision == last.revision && eligible && item.app == app &&
-            rows.size() == item.count && catalog.activate(item.cycle_token)) {
+            rows.size() == item.count && catalog.activate(item.cycle_token, [&](const IconSource& source) {
+                return serial == previewSerial && !profileBlocked && !stopping &&
+                       IsWindowVisible(input) && source.app == app;
+            })) {
             nextScan = 0;
             PostMessageW(input, afterActivation, 0, 0);
             return;
         }
+        if (serial != previewSerial) return;
         // Stale, ambiguous or denied activation keeps the explicit chooser.
     }
     if (retry && rows.empty()) { notice(L"窗口已关闭"); return; }
@@ -1045,7 +1101,7 @@ void Bar::cancelEffects()
 
 bool Bar::effectsAllowed() const
 {
-    return !stopping && !presenting && !dialog && IsWindowVisible(input) && !IsIconic(input) &&
+    return !profileBlocked && !stopping && !presenting && !dialog && IsWindowVisible(input) && !IsIconic(input) &&
            !IsWindowVisible(menu.window) && !launcherPanel.visible() && !settingsCenter.visible();
 }
 
@@ -1132,8 +1188,9 @@ bool Bar::restoreFlight(int index)
         flight->reversing = true;
     } else {
         // The user still selected this exact window, but DWM is unavailable.
+        const auto intent = *flight;
         cancelEffects();
-        perform({L"", Action::Window, target.token});
+        activateWindow(target.token, nullptr, &intent);
     }
     return true;
 }
@@ -1148,17 +1205,14 @@ void Bar::tickEffects()
     if (!ready || !intent || !intent->reversing || ready->session != intent->target.session ||
         ready->app != intent->target.app || ready->token != intent->target.token ||
         ready->hwnd != intent->target.hwnd || ready->pid != intent->target.pid) return;
-    // A COM query may dispatch F4, a topology change or a newer command.
-    const auto generation = previewSerial;
-    const auto source = catalog.resolve(ready->token);
-    if (generation == previewSerial && source && source->hwnd == ready->hwnd && source->pid == ready->pid &&
-        source->app == ready->app && effectsAllowed() && sameAnchor(*intent) && IsIconic(source->hwnd))
-        perform({L"", Action::Window, ready->token});
+    activateWindow(ready->token, nullptr, &*intent);
 }
 
 void Bar::minimize(uint64_t token, int index)
 {
+    const auto serial = previewSerial;
     const auto source = catalog.resolve(token);
+    if (serial != previewSerial || profileBlocked) return;
     if (!source || index < 0 || index >= count() || art.tiles[index].app != source->app) {
         notice(L"窗口已变化，请重新选择");
         return;
@@ -1175,7 +1229,9 @@ void Bar::minimize(uint64_t token, int index)
         return;
     }
     cancelEffects();
+    const auto fallback = previewSerial;
     const auto current = catalog.resolve(token);
+    if (fallback != previewSerial || profileBlocked) return;
     if (!current || current->hwnd != source->hwnd || current->pid != source->pid ||
         IsIconic(source->hwnd) || !IsWindowEnabled(source->hwnd) ||
         !(GetWindowLongPtrW(source->hwnd, GWL_STYLE) & WS_MINIMIZEBOX) ||
@@ -1243,7 +1299,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     }
     if (msg == PinDrop::ready) {
         const auto path = drop.take();
-        if (path && interactive && !dialog && !stopping && IsWindowVisible(input) && !IsIconic(input)) {
+        if (path && !profileBlocked && interactive && !dialog && !stopping && IsWindowVisible(input) && !IsIconic(input)) {
             menu.close();
             if (path->empty()) notice(L"请拖入一个本地程序或快捷方式");
             else addPin(*path);
@@ -1271,10 +1327,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             !effectsAllowed() || behavior != 2 || !effects.consumeSelection(w, l)) return 0;
         auto selected = std::exchange(previewSession, {});
         KillTimer(input, effectClock);
-        const auto current = catalog.resolve(w);
-        if (serial != previewSerial || !effectsAllowed()) return 0;
-        if (selected.accepts(serial, w, current)) perform({L"", Action::Window, w});
-        else { nextScan = 0; notice(L"窗口已变化，请重新选择"); }
+        activateWindow(w, &selected);
         return 0;
     }
     case afterActivation:
@@ -1460,8 +1513,20 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         }
         if (indexed && listing && IsWindowVisible(menu.window)) appList();
         return 0;
+    case Launcher::customizeIcon:
+        if (auto item = launcherPanel.take(); item && !profileBlocked && !dialog && !stopping) {
+            for (uint32_t i = 0; i < scene.count; ++i) {
+                const auto app = scene.items[i].app;
+                if (!item->source.empty() && iconKey(app) == item->source) {
+                    editIcon(app, Action::ChooseIcon);
+                    return 0;
+                }
+            }
+            notice(L"请先将这个应用固定到 Dock");
+        }
+        return 0;
     case Launcher::selected:
-        if (auto selected = launcherPanel.take(); selected && !dialog && !stopping)
+        if (auto selected = launcherPanel.take(); selected && !profileBlocked && !dialog && !stopping)
             launchSelection(std::move(*selected));
         return 0;
     case Menu::selected:

@@ -40,10 +40,15 @@ std::wstring describe(const Launch& a)
 
 // A worker returns owned values only. A dialog can run another message loop,
 // so check both the action and the pin again after every confirmation.
+bool Bar::actionCurrent(uint64_t generation) const
+{
+    return generation == actionEpoch && !profileBlocked && !stopping && !host.closing() &&
+        IsWindowVisible(input) && !IsIconic(input);
+}
+
 bool Bar::toolAllowed(uint64_t generation) const
 {
-    return generation == actionEpoch && !adding && !stopping && !presenting && !host.closing() &&
-        IsWindowVisible(input) && !IsIconic(input) && !launcherPanel.visible() &&
+    return actionCurrent(generation) && !adding && !presenting && !launcherPanel.visible() &&
         !IsWindowVisible(menu.window) && !settingsCenter.visible();
 }
 
@@ -174,15 +179,6 @@ void Bar::commitIcon(IconPack next)
     }
     refreshIcons();
     notice(L"图标已更新");
-}
-
-void Bar::forgetIcon(const std::wstring& source)
-{
-    auto& pack = launcherPanel.pack();
-    if (!pack.overrides().contains(source)) { pack.forget(source); return; }
-    auto next = pack;
-    next.forget(source);
-    if (!pack.commitOverrides(std::move(next))) notice(L"旧图标配置清理失败，请重启后核对");
 }
 
 void Bar::editIcon(uint64_t id, Action action)

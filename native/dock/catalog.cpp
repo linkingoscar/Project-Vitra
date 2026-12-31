@@ -403,17 +403,32 @@ struct Catalog::State {
         return best;
     }
 
-    bool current(const Target& target) const
+    const Target* lookup(Id token) const
     {
-        if (target.retired) return false;
-        if (target.hint && target.policyRevision != policyRevision) return false;
-        if (target.bindingGeneration) {
-            const auto binding = pins.find(target.app);
-            if (binding == pins.end() || binding->second.generation != target.bindingGeneration) return false;
+        const auto found = std::find_if(targets.begin(), targets.end(),
+                                        [=](const Target& t) { return t.token == token; });
+        if (found == targets.end() || found->retired) return nullptr;
+        if (found->hint && found->policyRevision != policyRevision) return nullptr;
+        if (found->bindingGeneration) {
+            const auto binding = pins.find(found->app);
+            if (binding == pins.end() || binding->second.generation != found->bindingGeneration) return nullptr;
         }
+        return &*found;
+    }
+
+    const Target* current(Id token) const
+    {
+        const auto* target = lookup(token);
+        if (!target) return nullptr;
+        const auto hwnd = target->hwnd;
         Target now;
-        return inspect(target.hwnd, desktops.Get(), now) && now.type == target.type &&
-               now.identity.matches(target.identity) && !target.retired;
+        if (!inspect(hwnd, desktops.Get(), now)) return nullptr;
+        // COM may have pumped retirement, rebinding or a full rescan. Keep
+        // only the non-recycled token and HWND across that call.
+        target = lookup(token);
+        if (!target || target->hwnd != hwnd || now.type != target->type ||
+            !now.identity.matches(target->identity)) return nullptr;
+        return target;
     }
 };
 
@@ -451,13 +466,18 @@ Id Catalog::builtin(const Launch& pin) const
 
 std::wstring Catalog::pinSource(Id app, std::wstring* model) const
 {
-    for (const auto& t : state->targets) {
-        // A helper is a switchable window, never a replacement launch target.
-        if (t.app != app || t.hint || !state->current(t)) continue;
-        if (!t.identity.package.empty()) return L"shell:AppsFolder\\" + t.identity.package;
-        if (!identity::sharedHost(t.identity.file)) {
-            if (model) *model = t.identity.model;
-            return t.identity.file;
+    // A helper is a switchable window, never a replacement launch target.
+    std::vector<Id> candidates;
+    for (const auto& t : state->targets)
+        if (t.app == app && !t.hint && !t.retired) candidates.push_back(t.token);
+    for (const auto token : candidates) {
+        const auto* target = state->current(token);
+        if (!target || target->app != app || target->hint) continue;
+        const auto& id = target->identity;
+        if (!id.package.empty()) return L"shell:AppsFolder\\" + id.package;
+        if (!identity::sharedHost(id.file)) {
+            if (model) *model = id.model;
+            return id.file;
         }
     }
     return {};
@@ -548,9 +568,8 @@ std::vector<Window> Catalog::scan(HWND priorForeground)
 
 std::optional<IconSource> Catalog::resolve(Id token) const
 {
-    for (const auto& t : state->targets)
-        if (t.token == token && state->current(t))
-            return IconSource{t.app, t.token, t.hwnd, t.identity.owner};
+    if (const auto* t = state->current(token))
+        return IconSource{t->app, t->token, t->hwnd, t->identity.owner};
     return {};
 }
 
@@ -561,33 +580,36 @@ std::optional<IconSource> Catalog::resolve(HWND window) const
     return {};
 }
 
-bool Catalog::activate(Id token)
+bool Catalog::activate(Id token, const std::function<bool(const IconSource&)>& approve)
 {
-    const auto found = std::find_if(state->targets.begin(), state->targets.end(),
-                                    [=](const Target& t) { return t.token == token; });
-    if (found == state->targets.end() || !state->current(*found)) return false;
-    const auto hwnd = found->hwnd;
+    const auto source = resolve(token);
+    if (!source || (approve && !approve(*source)) || !state->lookup(token)) return false;
+    const auto hwnd = source->hwnd;
     if (IsIconic(hwnd) && !ShowWindowAsync(hwnd, SW_RESTORE)) return false;
-    const auto target = activationTarget(hwnd, found->identity.owner);
-    if (pid(target) != found->identity.owner || !IsWindowEnabled(target) || !IsWindowVisible(target) ||
-        found->retired)
+    const auto target = activationTarget(hwnd, source->pid);
+    if (pid(target) != source->pid || !IsWindowEnabled(target) || !IsWindowVisible(target) ||
+        !state->lookup(token))
         return false;
     return SetForegroundWindow(target) != FALSE || GetForegroundWindow() == target;
 }
 
-bool Catalog::launch(Id app)
+bool Catalog::launch(Id app, const std::function<bool()>& approve)
 {
     if (auto it = state->pins.find(app); it != state->pins.end()) {
-        auto& binding = it->second;
-        if (binding.pin.target.empty()) return startPackaged(binding.pin);
+        // Shortcut/package resolution may dispatch messages and replace pins.
+        const auto pin = it->second.pin;
+        const auto revision = state->policyRevision;
+        const auto current = [&] { return (!approve || approve()) && revision == state->policyRevision; };
+        if (pin.target.empty()) return startPackaged(pin, current);
         DWORD pid{};
         FILETIME birth{};
-        if (!startLaunch(binding.pin, &pid, &birth)) return false;
-        binding.remember(pid, birth);
+        if (!startLaunch(pin, &pid, &birth, current)) return false;
+        if (revision != state->policyRevision) return true;
+        state->pins.at(app).remember(pid, birth);
         ++state->policyRevision;
         return true;
     }
-    if (!app || app >= state->builtins.path.size()) return false;
+    if (!app || app >= state->builtins.path.size() || (approve && !approve())) return false;
     auto path = state->builtins.path[app];
     if (app == 2 && (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES))
         path = state->builtins.edge64;

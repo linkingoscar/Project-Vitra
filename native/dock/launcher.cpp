@@ -203,6 +203,13 @@ constexpr int queryId = 101, closeId = 102, primaryId = 103, secondaryId = 104;
 constexpr int prevId = 105, nextId = 106, firstTile = 110, maxTiles = 24;
 constexpr int top = 113, bottom = 62;
 
+void cancelTilePress(HWND window)
+{
+    const auto pressed = GetCapture();
+    if (pressed && IsChild(window, pressed) && GetDlgCtrlID(pressed) >= firstTile)
+        SendMessageW(pressed, WM_CANCELMODE, 0, 0);
+}
+
 std::wstring pickFolder(HWND owner, const wchar_t* title)
 {
     using Microsoft::WRL::ComPtr;
@@ -464,9 +471,7 @@ void Launcher::update(std::vector<AppEntry> entries)
     if (!visible() || !loading || page == Page::Folders) return;
     // A newly indexed prefix match can reorder the results under a pressed
     // tile. Cancel its pending click and keep keyboard focus on the same app.
-    const auto pressed = GetCapture();
-    if (pressed && IsChild(window, pressed) && GetDlgCtrlID(pressed) >= firstTile)
-        SendMessageW(pressed, WM_CANCELMODE, 0, 0);
+    cancelTilePress(window);
     const auto focused = GetFocus();
     const bool tile = focused && IsChild(window, focused) && GetDlgCtrlID(focused) >= firstTile;
     const bool keep = !results.empty();
@@ -562,6 +567,9 @@ void Launcher::filterItems()
 
 void Launcher::display(int index)
 {
+    // Buttons are reused across pages. A mouse-up must not select the new
+    // occupant of a pressed slot. A real drag keeps its original source.
+    if (!lifted || !dragging) cancelTilePress(window);
     const int count = int(results.size());
     current = std::clamp(index, 0, std::max(0, count - 1));
 #if defined(VITRA_L_STACKS)
@@ -667,7 +675,7 @@ void Launcher::paint(HDC dc) const
             else if (moving) info = L"方向键或翻页选位置，Enter 放置，Esc 取消";
             else if (openGroup) info = organization->tiles()[*openGroup].name + L" · Esc 返回上层";
             else if (!results.empty() && groupTile(results[current])) info = L"Enter 打开组 · F2 改名 · Ctrl+U 解组";
-            else info = L"拖动排序 · Ctrl 拖动合组 · Ctrl+Z 撤销";
+            else info = L"拖动排序 · Ctrl 拖动合组 · Ctrl+Z 撤销 · F8 改固定项图标";
         } else if (page == Page::Folders) {
             if (trail.empty()) info = results.empty() ? L"仅保存在本机" : items[results[current]].source;
 #if defined(VITRA_L_STACKS)
@@ -678,7 +686,7 @@ void Launcher::paint(HDC dc) const
             else info = L"文件在资源管理器定位  ·  " + trail.back();
         } else if (loading) info = L"正在读取本机应用…";
         else if (page == Page::Recent) info = L"仅记录从琉境启动的应用，最多 16 条";
-        else info = std::to_wstring(results.size()) + L" 个应用  ·  方向键选择  ·  Enter 启动";
+        else info = std::to_wstring(results.size()) + L" 个应用 · 方向键选择 · Enter 启动 · F8 改固定项图标";
     }
     text(info, {px(119), px(12), width - px(87), px(47)}, message.empty() ? c.secondary : c.destructive);
     if (results.empty()) {
@@ -792,10 +800,12 @@ void Launcher::draw(const DRAWITEMSTRUCT& item) const
     RestoreDC(dc, saved);
 }
 
-void Launcher::choose(int index)
+void Launcher::choose(int index, bool customize)
 {
     if (composing || index < 0 || index >= int(results.size())) return;
     const auto record = results[index];
+    if (customize && (page == Page::Folders || reselect || moving || refreshing ||
+                      renaming || lifted || groupTile(record))) return;
     const auto item = items[record];
     if (arranging()) {
         if (renaming) return;
@@ -813,7 +823,7 @@ void Launcher::choose(int index)
     if (page != Page::Folders) {
         close(true);
         choice = item;
-        SendMessageW(owner, selected, 0, 0);
+        SendMessageW(owner, customize ? customizeIcon : selected, 0, 0);
         choice.reset();
 #if defined(VITRA_L_STACKS)
     } else if (!trail.empty()) {
@@ -855,8 +865,7 @@ void Launcher::readStack()
             const auto previous = results.empty() ? std::wstring{} : items[results[current]].source;
             const auto focus = GetFocus();
             const bool tile = focus && IsChild(window, focus) && GetDlgCtrlID(focus) >= firstTile;
-            if (auto pressed = GetCapture(); pressed && IsChild(window, pressed) && GetDlgCtrlID(pressed) >= firstTile)
-                SendMessageW(pressed, WM_CANCELMODE, 0, 0);
+            cancelTilePress(window);
             const auto result = state.view.accept(std::move(*batch), stack::Reader::batchSize, items);
             if (result == Result::Stale) return;
             if (result == Result::Failed || result == Result::Invalid || result == Result::Limited) {
@@ -909,7 +918,7 @@ void Launcher::pageBy(int delta)
     reselect = false;
     const bool focused = GetDlgCtrlID(GetFocus()) >= firstTile;
     display(next * grid.capacity());
-    if (focused) SetFocus(GetDlgItem(window, firstTile));
+    if (focused && !(lifted && dragging)) SetFocus(GetDlgItem(window, firstTile));
 }
 
 bool Launcher::setLayout(std::optional<launcher::Layout> value)
@@ -1076,6 +1085,12 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
     if (composing || modal) return false;
     const int id = GetDlgCtrlID(child);
     const bool repeat = (l & (1LL << 30)) != 0;
+    if (w == VK_F8) {
+        if (!repeat && child == search) choose(current, true);
+        else if (!repeat && id >= firstTile && id < firstTile + grid.capacity())
+            choose(current / grid.capacity() * grid.capacity() + id - firstTile, true);
+        return true;
+    }
     if (arranging() && !results.empty()) {
         if (renaming && (w == VK_RETURN || w == VK_ESCAPE)) {
             if (!repeat) editGrid(w == VK_RETURN && id != secondaryId ? primaryId : secondaryId);

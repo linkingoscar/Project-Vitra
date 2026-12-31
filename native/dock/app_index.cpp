@@ -286,7 +286,7 @@ std::optional<Launch> packagedLaunch(const std::wstring& source)
     return result;
 }
 
-bool startPackaged(const Launch& app)
+bool startPackaged(const Launch& app, const LaunchApproval& approve)
 {
     if (!app.target.empty() || !app.args.empty() || !app.workdir.empty() ||
         app.source != appsFolder + app.model || !packageItem(app.source)) return false;
@@ -294,7 +294,7 @@ bool startPackaged(const Launch& app)
     if (FAILED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_LOCAL_SERVER,
                                 IID_PPV_ARGS(activation.GetAddressOf()))) || !activation) return false;
     DWORD pid{};
-    return SUCCEEDED(activation->ActivateApplication(app.model.c_str(), nullptr, AO_NONE, &pid));
+    return (!approve || approve()) && SUCCEEDED(activation->ActivateApplication(app.model.c_str(), nullptr, AO_NONE, &pid));
 }
 
 IconImage fileIcon(const std::wstring& source, int pixels)
