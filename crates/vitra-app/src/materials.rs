@@ -274,15 +274,8 @@ impl Store {
         let directory = path.parent().ok_or(ErrorKind::InvalidInput)?;
         fs::create_dir_all(directory)?;
         regular_path(directory, true)?;
-        let lock = path.with_extension("json.lock");
-        if let Err(e) = regular_path(&lock, false) {
-            if e.kind() != ErrorKind::NotFound {
-                return Err(e);
-            }
-        }
         // One writer per profile, held across the asynchronous renderer reply.
-        let writer = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(lock)?;
-        writer.try_lock().map_err(Error::from)?;
+        let writer = crate::dock::profile_writer(&path.with_extension("json.lock"))?;
         check_current(path, self.dock, previous)?;
         Ok(Draft {
             path: path.clone(),

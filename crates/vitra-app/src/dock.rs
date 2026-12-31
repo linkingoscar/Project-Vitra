@@ -245,8 +245,24 @@ fn read(path: &Path) -> io::Result<Profile> {
     Profile::new(ids, vec![]).ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
+// A leftover temp file cannot tell us whether a transaction is still live.
+// Both profile stores hold an OS lock until commit or rollback.
+pub(crate) fn profile_writer(lock: &Path) -> io::Result<File> {
+    if let Err(e) = regular_path(lock, false) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
+        }
+    }
+    let writer = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(lock)?;
+    writer.try_lock().map_err(io::Error::from)?;
+    Ok(writer)
+}
+
 // A temporary file belongs to this edit only. Never clean up a preexisting file.
-pub(crate) struct Staged(PathBuf);
+pub(crate) struct Staged {
+    temp: PathBuf,
+    _writer: Option<File>,
+}
 
 impl Staged {
     fn write(path: &Path, profile: &Profile) -> io::Result<Self> {
@@ -269,7 +285,7 @@ impl Staged {
                 Err(e) => return Err(e),
             }
         };
-        let staged = Self(temp);
+        let staged = Self { temp, _writer: None };
         let result = (|| {
             file.write_all(bytes)?;
             file.sync_all()
@@ -280,16 +296,16 @@ impl Staged {
     }
 
     pub(crate) fn commit(mut self, destination: &Path) -> io::Result<()> {
-        fs::rename(&self.0, destination)?;
-        self.0.clear();
+        fs::rename(&self.temp, destination)?;
+        self.temp.clear();
         Ok(())
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.0);
+        if !self.temp.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.temp);
         }
     }
 }
@@ -331,7 +347,12 @@ impl Dock {
                 }
             }
         }
-        let draft = Staged::write(&path, profile)?;
+        let writer = profile_writer(&path.with_extension("txt.lock"))?;
+        if Self::restore(directory).0 != self.profile {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let mut draft = Staged::write(&path, profile)?;
+        draft._writer = Some(writer);
         Staged::write(&backup, &self.profile)?.commit(&backup)?;
         Ok((draft, path))
     }
@@ -516,6 +537,7 @@ mod tests {
         assert!(Dock::restore(&dir) == (Profile::default(), false));
         fs::remove_file(&path).unwrap();
         fs::remove_file(dir.join(BACKUP)).unwrap();
+        fs::remove_file(dir.join("dock-v1.txt.lock")).unwrap();
         fs::remove_dir(&dir).unwrap();
     }
 
@@ -542,10 +564,16 @@ mod tests {
             safe_start: false,
         };
         let next = model.profile.edited(0x108, |_| None).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let orphan = dir.join(format!("{ORDER}.{}.tmp", std::process::id()));
+        fs::write(&orphan, b"uncommitted").unwrap();
         let (draft, path) = model.stage(&next).unwrap();
         assert!(!path.exists());
         assert!(model.stage(&next).is_err());
         draft.commit(&path).unwrap();
+        assert!(model.stage(&next).is_err(), "stale model overwrote another commit");
+        assert_eq!(fs::read(&orphan).unwrap(), b"uncommitted");
+        fs::remove_file(orphan).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "1\n2\n3\n4\n5\n6\n8\n");
         assert!(Dock::restore(&dir) == (next.clone(), false));
         fs::write(&path, r"C:\invalid.exe").unwrap();
@@ -558,6 +586,7 @@ mod tests {
         assert!(model.stage(&next).is_err());
         fs::remove_dir(&path).unwrap();
         fs::remove_file(&backup).unwrap();
+        fs::remove_file(dir.join("dock-v1.txt.lock")).unwrap();
         fs::remove_dir(&dir).unwrap();
         fs::remove_dir(&root).unwrap();
     }

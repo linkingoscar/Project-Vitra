@@ -312,7 +312,7 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
             require(app.layout(true) && saved.find("\"version\": 3") != std::string::npos &&
                     saved.find("\"theme\": 1") != std::string::npos &&
                     saved.find("\"intensity\": 68") != std::string::npos &&
-                    saved.find("\"visibility\": 0") != std::string::npos, "Dock settings missing in v2");
+                    saved.find("\"visibility\": 0") != std::string::npos, "Dock settings missing in v3");
         }
 
         editor = app.open(first);

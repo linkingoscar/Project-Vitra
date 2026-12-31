@@ -426,6 +426,7 @@ void run(const wchar_t* path, bool synthetic)
     const auto settings = profile / L"Vitra";
     DeleteFileW((settings / L"dock-v1.txt").c_str());
     DeleteFileW((settings / L"dock-v1.bak").c_str());
+    DeleteFileW((settings / L"dock-v1.txt.lock").c_str());
     DeleteFileW((settings / L"dock-visibility.txt").c_str());
     DeleteFileW((settings / L"dock-materials.json").c_str());
     DeleteFileW((settings / L"dock-materials.json.bak").c_str());
