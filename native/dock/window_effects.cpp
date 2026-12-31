@@ -3,6 +3,7 @@
 // registration, sizing and lifetime). MIT, see third-party/atrium-dock/LICENSE.
 // Copyright (c) 2026 wynter-yaxley and Atrium Desktop contributors.
 #include "window_effects.h"
+#include "windows/flight.h"
 #include "windows/preview.h"
 #include "preview_snapshot.h"
 #include "layout.h"
@@ -87,7 +88,7 @@ bool update(HTHUMBNAIL thumb, RECT rect, const RECT* crop = nullptr)
 // neither pay for 48 thumbnails nor split a pixel between multiple rows.
 int genie::sliceCount(RECT source, unsigned edge)
 {
-    if (IsRectEmpty(&source)) return 0;
+    if (!bounded(source) || edge > 3) return 0;
     const int span = layout::vertical(edge) ? source.right - source.left : source.bottom - source.top;
     return std::min(span, std::clamp(1 + (span - 1) / 36, 12, rows));
 }
@@ -97,7 +98,9 @@ int genie::sliceCount(RECT source, unsigned edge)
 genie::Strips genie::strips(RECT window, RECT tile, unsigned edge, float progress, int slices)
 {
     Strips result{};
-    if (IsRectEmpty(&window) || IsRectEmpty(&tile) || !std::isfinite(progress) || progress >= 1 ||
+    RECT extent{};
+    if (edge > 3 || IsRectEmpty(&window) || IsRectEmpty(&tile) || !UnionRect(&extent, &window, &tile) ||
+        !bounded(extent) || !std::isfinite(progress) || progress >= 1 ||
         slices < 1 || slices > rows) return result;
     const atrium::EdgeFrame frame(layout::barEdge(edge), window);
     const auto icon = frame.FromArea(tile);
@@ -170,7 +173,10 @@ struct WindowEffects::State {
         bool unavailable{};
     };
     HWND input{}, popup{};
-    RECT tile{}, area{}, from{};
+    RECT tile{}, area{}, from{}, anchor{};
+    HMONITOR display{};
+    genie::Flight motion;
+    bool landed{}, shown{};
     unsigned edge{};
     bool flight{}, dismissed{}, entering{}, tracking{}, rendered{};
     bool keyboard{}, confirmMove{};
@@ -182,7 +188,7 @@ struct WindowEffects::State {
     preview::Cursor cursor;
     preview::Selection selection;
     HFONT font{};
-    double start{}, leftAt{}, lastCheck{}, flyingSince{}, lastRefresh{}, lastRender{};
+    double start{}, leftAt{}, lastCheck{}, lastRefresh{};
     BYTE opacity{255};
     std::array<Card, preview::capacity> cards{};
     std::array<HTHUMBNAIL, genie::rows> thumbs{};
@@ -231,9 +237,10 @@ struct WindowEffects::State {
     bool show()
     {
         start = lastRefresh = AnimationSeconds();
-        return excluded(popup) && IsWindowVisible(input) &&
-               SetWindowPos(popup, HWND_TOPMOST, area.left, area.top, area.right - area.left,
-                            area.bottom - area.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        shown = excluded(popup) && IsWindowVisible(input) &&
+                SetWindowPos(popup, HWND_TOPMOST, area.left, area.top, area.right - area.left,
+                             area.bottom - area.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        return shown && !dismissed;
     }
 
     bool fade(BYTE value)
@@ -326,9 +333,11 @@ struct WindowEffects::State {
     {
         cards[0].source = source;
         count = 1;
+        anchor = tile;
+        display = MonitorFromRect(&anchor, MONITOR_DEFAULTTONULL);
         if (!GetWindowRect(source.hwnd, &from) || IsRectEmpty(&from) ||
-            MonitorFromWindow(source.hwnd, MONITOR_DEFAULTTONULL) != MonitorFromRect(&tile, MONITOR_DEFAULTTONEAREST) ||
-            !UnionRect(&area, &from, &tile) || area.right - area.left > 16384 || area.bottom - area.top > 16384)
+            !display || MonitorFromWindow(source.hwnd, MONITOR_DEFAULTTONULL) != display ||
+            !UnionRect(&area, &from, &tile) || !genie::bounded(area))
             return false;
         if (FAILED(DwmRegisterThumbnail(popup, source.hwnd, &thumbs.front()))) return false;
         SIZE size{};
@@ -339,7 +348,7 @@ struct WindowEffects::State {
         if (slices < 12) return false;
         for (int i = 1; i < slices; ++i)
             if (FAILED(DwmRegisterThumbnail(popup, source.hwnd, &thumbs[i]))) return false;
-        crops = genie::strips(sourceBox, tile, edge, 0, slices);
+        crops = genie::strips(sourceBox, sourceBox, edge, 0, slices);
         OffsetRect(&from, -area.left, -area.top);
         OffsetRect(&tile, -area.left, -area.top);
         return render(0) && show();
@@ -358,6 +367,12 @@ struct WindowEffects::State {
             changed = true;
         }
         if (changed) {
+            // A rounded tail can have no pixels before the clock reaches 1.
+            // Keep the hidden strips reversible through that interval.
+            if (std::all_of(strips.begin(), strips.end(), [](const RECT& r) { return IsRectEmpty(&r); })) {
+                previous = strips;
+                return fade(0);
+            }
             auto mask = genie::silhouette(strips, edge);
             if (!mask) return false;
             if (!SetWindowRgn(popup, mask, FALSE)) { DeleteObject(mask); return false; }
@@ -405,10 +420,16 @@ struct WindowEffects::State {
         return true;
     }
 
-    bool advance()
+    bool sameDisplay() const
+    {
+        return display && display == MonitorFromRect(&anchor, MONITOR_DEFAULTTONULL) &&
+               display == MonitorFromWindow(input, MONITOR_DEFAULTTONULL) &&
+               display == MonitorFromWindow(cards[0].source.hwnd, MONITOR_DEFAULTTONULL);
+    }
+
+    bool advance(double now)
     {
         if (!visible()) return false;
-        const double now = AnimationSeconds();
         // A watchdog may run before the posted click. Keep it briefly and
         // revalidate the identity, even if the source has no live image.
         if (dismissed && (!selection.pending(now) || !currentWindow(input, cards[hot].source))) return false;
@@ -416,7 +437,7 @@ struct WindowEffects::State {
             lastCheck = now;
             if (!excluded(popup)) return false;
             if (flight) {
-                if (!usable(input, cards[0].source)) return false;
+                if (!usable(input, cards[0].source) || !sameDisplay() || theme::colors().contrast) return false;
             } else {
                 for (int i = 0; i < count; ++i) {
                     auto& card = cards[i];
@@ -430,16 +451,14 @@ struct WindowEffects::State {
         }
         if (dismissed) return true;
         if (flight) {
-            // An app can veto SC_MINIMIZE or restore itself. Never hold a
-            // cover over it indefinitely or issue the command a second time.
-            if (!IsIconic(cards[0].source.hwnd)) return !flyingSince && now - start < .180;
-            if (now - start >= .65 || theme::colors().contrast) return false;
-            if (!flyingSince) flyingSince = now;
-            // A fallback timer can coincide with the display's frame message.
-            // Always measure from the original QPC timestamp, never count ticks.
-            if (now - lastRender < .002) return true;
-            lastRender = now;
-            return render(float((now - flyingSince) / genie::flightSeconds));
+            // Check cancellation even on coincident watchdog and frame ticks.
+            switch (motion.advance(now, IsIconic(cards[0].source.hwnd) != FALSE)) {
+            case genie::Step::wait: return true;
+            case genie::Step::stop: return false;
+            case genie::Step::landed: landed = true; return false;
+            case genie::Step::draw: break;
+            }
+            return render(motion.position());
         }
         if (entering) {
             const auto t = theme::colors().contrast ? 1.f : float((now - start) / .115);
@@ -550,7 +569,9 @@ struct WindowEffects::State {
         auto* s = reinterpret_cast<State*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!s) return DefWindowProcW(hwnd, msg, w, l);
         if (msg == WM_NCDESTROY) s->popup = nullptr;
-        if (msg == WM_CLOSE) {
+        // The initial move from (0,0) to a scaled secondary monitor can
+        // change DPI before the popup has even been shown.
+        if (msg == WM_CLOSE || msg == WM_DISPLAYCHANGE || (msg == WM_DPICHANGED && s->shown)) {
             s->selection = {};
             s->dismissed = true;
             ShowWindow(hwnd, SW_HIDE);
@@ -611,7 +632,8 @@ struct WindowEffects::State {
     }
 };
 
-WindowEffects::WindowEffects() = default;
+WindowEffects::WindowEffects() : WindowEffects(AnimationSeconds) {}
+WindowEffects::WindowEffects(double (*clock)()) : motionTime(clock ? clock : AnimationSeconds) {}
 WindowEffects::~WindowEffects() = default;
 void WindowEffects::close() { state.reset(); }
 bool WindowEffects::animating() const { return state && (state->flight || state->entering); }
@@ -711,6 +733,10 @@ bool WindowEffects::preview(HWND input, const PreviewSnapshot& snapshot, RECT ti
 
 bool WindowEffects::minimize(HWND input, IconSource source, RECT tile, unsigned edge, float dpi)
 {
+    // A repeated click while SC_MINIMIZE is still queued must not post it twice.
+    if (flightSession() && input == state->input && genie::sameTarget(state->cards[0].source, source) &&
+        state->visible() && currentWindow(input, source) && !IsIconic(source.hwnd) && state->motion.awaitingMinimize())
+        return true;
     close();
     const auto valid = [&] {
         return IsWindowVisible(input) && usable(input, source) && !IsIconic(source.hwnd) &&
@@ -718,19 +744,54 @@ bool WindowEffects::minimize(HWND input, IconSource source, RECT tile, unsigned 
     };
     if (!valid()) return false;
     BOOL animate{};
-    if (dpi > 0 && std::isfinite(dpi) && !IsRectEmpty(&tile) && !theme::colors().contrast &&
+    if (dpi > 0 && dpi <= 8 && edge <= 3 && genie::bounded(tile) && !theme::colors().contrast &&
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0) && animate) {
         auto next = std::make_unique<State>();
-        if (next->create(input, tile, edge, true) && next->prepare(source)) state = std::move(next);
+        if (next->create(input, tile, edge, true) && next->prepare(source)) {
+            next->motion.begin(motionTime());
+            ++flightSerial;
+            state = std::move(next);
+        }
     }
     if (valid() && PostMessageW(source.hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0)) return true;
     close();
     return false;
 }
 
-void WindowEffects::tick()
+uint64_t WindowEffects::flightSession() const
 {
-    if (state && !state->advance()) close();
+    return state && state->flight && !state->dismissed ? flightSerial : 0;
 }
+
+bool WindowEffects::turnBack(uint64_t session, const IconSource& current, RECT tile, unsigned edge)
+{
+    // A delayed request cannot interrupt a newer flight, even for the same HWND.
+    if (!session || session != flightSession() || !genie::sameTarget(state->cards[0].source, current))
+        return false;
+    if (!state->visible() || !excluded(state->popup) || !usable(state->input, current) ||
+        !IsWindowEnabled(current.hwnd) || !state->sameDisplay() || theme::colors().contrast ||
+        !EqualRect(&tile, &state->anchor) || edge != state->edge) {
+        close();
+        return false;
+    }
+    state->motion.turnBack(motionTime());
+    return true;
+}
+
+std::optional<WindowEffects::Restore> WindowEffects::tickMotion()
+{
+    if (!state || state->advance(state->flight ? motionTime() : AnimationSeconds())) return {};
+    std::optional<Restore> ready;
+    if (state->landed && flightSession()) {
+        const auto& source = state->cards[0].source;
+        if (IsWindowEnabled(source.hwnd))
+            ready = Restore{flightSerial, source.app, source.token, source.hwnd, source.pid};
+    }
+    // Only the owner can activate. No callback survives teardown or F4.
+    close();
+    return ready;
+}
+
+void WindowEffects::tick() { tickMotion(); }
 
 } // namespace vitra::dock

@@ -218,6 +218,92 @@ void pages(HWND input, const WNDCLASSW& wc, RECT tile)
     std::puts("DWM pages 1/4/5/12/32, fallback captions, token focus and stale-session rejection passed");
 }
 
+// Exercise the real popup, owned source and SC_MINIMIZE at deterministic
+// QPC samples. The fixture plays the owner and alone can restore the source.
+double motionNow{};
+void interruptions(HWND input, const WNDCLASSW& wc, RECT tile)
+{
+    BOOL enabled{};
+    if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled ||
+        vitra::theme::colors().contrast) {
+        std::puts("System animations disabled; DWM turn-back matrix unavailable");
+        return;
+    }
+    WindowEffects effects([] { return motionNow; });
+    uint64_t previous{};
+    enum class Interrupt { restore, revoke, destroy, display, external, moved };
+    for (double at : {.020, .220, .380}) {
+        for (auto action : {Interrupt::restore, Interrupt::revoke, Interrupt::destroy, Interrupt::display,
+                            Interrupt::external, Interrupt::moved}) {
+            Fixture app{CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"Motion", WS_OVERLAPPEDWINDOW,
+                                        90, 80, 350, 260, nullptr, nullptr, wc.hInstance, nullptr)};
+            const auto hwnd = app.window;
+            require(hwnd != nullptr, "create motion fixture");
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+            const IconSource source{16, 77, hwnd, GetCurrentProcessId()};
+            const auto calls = minimized;
+            motionNow = 10.;
+            require(effects.minimize(input, source, tile, 0, 1) && effects.animating(), "missing minimize flight");
+            const auto session = effects.flightSession();
+            require(session > previous && !effects.turnBack(previous, source, tile, 0), "reused flight session");
+            previous = session;
+            require(effects.minimize(input, source, tile, 0, 1) && effects.flightSession() == session,
+                    "repeated minimize restarted flight");
+            MSG msg{};
+            require(PeekMessageW(&msg, hwnd, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE), "missing command");
+            DispatchMessageW(&msg);
+            require(minimized == calls + 1 && IsIconic(hwnd) &&
+                    !PeekMessageW(&msg, hwnd, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE), "duplicate minimize");
+            effects.tick();
+            motionNow += at;
+            require(!effects.tickMotion() && effects.animating(), "flight terminated before interruption");
+            HWND popup{};
+            while ((popup = FindWindowExW(nullptr, popup, L"VitraWindowEffects", nullptr)))
+                if (GetWindow(popup, GW_OWNER) == input) break;
+            require(popup && IsWindowVisible(popup), "missing cover");
+            auto stale = source;
+            ++stale.pid;
+            require(!effects.turnBack(session, stale, tile, 0), "wrong PID reversed flight");
+            stale = source;
+            ++stale.token;
+            require(!effects.turnBack(session, stale, tile, 0), "wrong token reversed flight");
+            if (action == Interrupt::moved) {
+                auto shifted = tile;
+                OffsetRect(&shifted, 25, 0);
+                require(!effects.turnBack(session, source, shifted, 0), "followed stale icon");
+            } else {
+                require(effects.turnBack(session, source, tile, 0) && effects.turnBack(session, source, tile, 0),
+                        "turn in flight");
+                motionNow += at / 2;
+                require(!effects.tickMotion() && effects.animating(), "early landing");
+                if (action == Interrupt::revoke) effects.close(); // I's F4 and lock path
+                if (action == Interrupt::destroy) {
+                    DestroyWindow(hwnd);
+                    app.window = nullptr;
+                }
+                if (action == Interrupt::display) {
+                    SendMessageW(popup, WM_DISPLAYCHANGE, 32, MAKELPARAM(1280, 720));
+                    require(!IsWindowVisible(popup), "display change left a cover");
+                }
+                if (action == Interrupt::external) ShowWindow(hwnd, SW_RESTORE);
+            }
+            motionNow += at / 2 + .005;
+            const auto ready = effects.tickMotion();
+            require(!effects.active() && !IsWindow(popup) && !effects.tickMotion() &&
+                    !effects.turnBack(session, source, tile, 0), "residual flight or request");
+            if (action == Interrupt::restore) {
+                require(ready && ready->session == session && ready->app == source.app && ready->token == source.token &&
+                        ready->pid == source.pid && ready->hwnd == hwnd && IsIconic(hwnd), "invalid landing");
+                ShowWindow(hwnd, SW_RESTORE);
+                require(!IsIconic(hwnd) && IsWindowVisible(hwnd), "owner could not restore");
+            } else require(!ready, "cancellation emitted a stale restore");
+            require(minimized == calls + 1, "second minimize after reversal");
+        }
+    }
+    std::puts("DWM reversals at 20/220/380 ms: owner restore, close, revoke, display, external restore and moved tile passed");
+}
+
 void windows()
 {
     WNDCLASSW wc{};
@@ -328,6 +414,7 @@ void windows()
     ShowWindow(target, SW_RESTORE);
     effect.tick();
     require(!effect.active() && minimized == 1, "restore did not cancel the flight");
+    interruptions(input, wc, tile);
     std::puts("DWM thumbnail, stale identities, activation, minimize and restore passed");
 }
 }

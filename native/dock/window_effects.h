@@ -27,6 +27,7 @@ class WindowEffects {
 public:
     static constexpr UINT selected = WM_APP + 61; // WPARAM = Catalog token, LPARAM = session (legacy 0)
     WindowEffects();
+    explicit WindowEffects(double (*motionTime)()); // UI thread, monotonic seconds
     ~WindowEffects();
     void close();
     bool preview(HWND input, const std::vector<IconSource>& sources, RECT tile, unsigned edge, float dpi,
@@ -37,6 +38,16 @@ public:
                  bool reduced = false);
     bool previewKey(WPARAM key);
     bool minimize(HWND input, IconSource source, RECT tile, unsigned edge, float dpi);
+    // A restore can reverse a minimize while its DWM relationships exist.
+    // The owner re-resolves the target before turning and again on landing.
+    struct Restore {
+        uint64_t session, app, token;
+        HWND hwnd;
+        DWORD pid;
+    };
+    uint64_t flightSession() const;
+    bool turnBack(uint64_t session, const IconSource& current, RECT tile, unsigned edge);
+    std::optional<Restore> tickMotion(); // use in place of tick when handling restore
     bool consumeSelection(WPARAM token);
     bool consumeSelection(WPARAM token, LPARAM session);
     void tick();
@@ -49,6 +60,8 @@ private:
     struct State;
     std::unique_ptr<State> state;
     uint64_t lastSession{};
+    uint64_t flightSerial{};
+    double (*motionTime)();
 };
 
 } // namespace vitra::dock
