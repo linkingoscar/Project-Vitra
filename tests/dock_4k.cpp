@@ -170,9 +170,11 @@ struct Times {
 };
 
 enum class Mode { FullControl, Strip, Local, Outside };
+using Samples = std::array<Pixels, 3>;
 
-Pixels exercise(Lens& lens, const Source& source, const Pixels& desktopImage, Mode mode, const char* name)
+Samples exercise(Lens& lens, const Source& source, const Pixels& desktopImage, Mode mode, const char* name)
 {
+    Samples samples;
     Art art;
     art.live = true;
     art.tiles = {{1,L"Files",3},{2,L"Browser",2},{3,L"Notes",1},{4,L"Calculator"},
@@ -254,31 +256,105 @@ Pixels exercise(Lens& lens, const Source& source, const Pixels& desktopImage, Mo
             painted += area(dirty);
             ++paints;
         }
+        if (i == 0 || i == hz / 2 || i == hz - 1) {
+            auto& glass = samples[i == 0 ? 0 : i == hz / 2 ? 1 : 2];
+            glass = readback(lens);
+            require((glass == original) == (i == 0 || mode == Mode::Outside), "unexpected glass at checkpoint");
+        }
         if (!i && mode == Mode::Local) {
             // Frame zero is the unshifted desktop. Preview generation is
             // outside the measured interval and consumes no user's pixels.
-            const auto glass = readback(lens);
-            require(glass == original, "scroll wrap retained stale glass");
             Pixels preview(desktopImage);
-            over(preview, surfaceBounds(g), glass);
+            over(preview, surfaceBounds(g), samples.front());
             over(preview, overlay, layer);
             save(preview);
         }
     }
     const uint64_t expected = mode == Mode::Local ? area(silk) : mode == Mode::Outside ? 0 : area(storage);
-    const auto final = readback(lens);
     require(cache.get() == allocation && copied == expected*hz && paints > hz/2 &&
-            redraws == (mode == Mode::Outside ? 0u : unsigned(hz)) && (final == original) == (mode == Mode::Outside),
+            redraws == (mode == Mode::Outside ? 0u : unsigned(hz)),
             "damage, animation, or cache reuse invariant failed");
     std::printf("Dock 4K %s frames=%d glass=%u paints=%u copy_bytes/frame=%llu cache_bytes=%llu "
                 "overlay_redraw_pct=%.2f icon_p95_ms=%.3f p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f "
                 "over_6.25ms_pct=%.2f dock_completed_per_s=%.2f with_source_per_s=%.2f "
-                "source_p50_ms=%.3f submit_p50_ms=%.3f wait_p50_ms=%.3f wait_p95_ms=%.3f\n",
+                "source_p50_ms=%.3f submit_p50_ms=%.3f wait_p50_ms=%.3f wait_p95_ms=%.3f "
+                "source_p95_ms=%.3f submit_p95_ms=%.3f with_source_p95_ms=%.3f with_source_over_pct=%.2f\n",
                 name, hz, redraws, paints, copied*4/hz, area(storage)*4, 100.*painted/(area(overlay)*hz),
                 icons.percentile(95), total.percentile(50), total.percentile(95), total.percentile(99),
                 total.overBudget(), total.rate(), producer.rate(), generation.percentile(50),
-                submission.percentile(50), wait.percentile(50), wait.percentile(95));
-    return final;
+                submission.percentile(50), wait.percentile(50), wait.percentile(95),
+                generation.percentile(95), submission.percentile(95), producer.percentile(95), producer.overBudget());
+    return samples;
+}
+
+// Deliberately outside the timing trace. Compare each transition with a
+// fresh, full-screen snapshot of exactly the same mutable producer frame.
+void invalidation(Lens& lens, const Source& source)
+{
+    const auto& gpu = lens.gpu();
+    gpu.context->CopyResource(source.frame.get(), source.still.get());
+    Geometry g;
+    g.area = {0, 0, width, height - taskbar};
+    g.dock = true;
+    g.workScale = g.scale = dpi;
+    DockMetrics metrics;
+    g.panel = layout::place(g.area, dpi, 8, 0, metrics).panel;
+    LastFrame cache;
+    VgCopyPlan skip{};
+    skip.valid = 1;
+    const auto compare = [&](Material material) {
+        const auto draw = [&](const LastFrame& frame) {
+            require(frame.covers(captureArea(g, {width, height}).view), "filter guard outside snapshot");
+            require(lens.drawDesktop(g, material, frame.get(), {}, frame.origin()), "transition draw failed");
+            source.submit();
+            source.wait();
+            return readback(lens);
+        };
+        LastFrame full;
+        full.copy(gpu, source.frame.get());
+        const auto actual = draw(cache);
+        require(actual == draw(full), "transition diverged from full-screen pixels");
+        return actual;
+    };
+    const auto bottom = captureArea(g, {width, height}).storage;
+    cache.copy(gpu, source.frame.get(), bottom);
+    const auto clear = compare(Material::Clear);
+    require(video.bottom <= bottom.top, "video intersects bottom strip");
+    source.scroll(video, 213, false);
+    const auto outside = cache.copy(gpu, source.frame.get(), bottom, skip);
+    require(!outside.redraw && !outside.pixels && compare(Material::Frost) != clear,
+            "material change lost after outside damage");
+    g.panel = layout::place(g.area, dpi, 16, 0, metrics).panel;
+    compare(Material::Frost);
+
+    // A changed edge requires a fresh seed even with an empty damage list.
+    for (unsigned edge : {1u, 2u, 3u, 0u}) {
+        g.dockEdge = metrics.edge = edge;
+        g.panel = layout::place(g.area, dpi, 8, 0, metrics).panel;
+        const auto storage = captureArea(g, {width, height}).storage;
+        const auto update = cache.copy(gpu, source.frame.get(), storage, skip);
+        require(update.redraw && update.pixels == area(storage), "old strip reused across edges");
+        compare(Material::Clear);
+    }
+    source.scroll(silk, 117, false);
+    auto bad = skip;
+    bad.local.count = 1;
+    bad.local.areas[0] = {-1, 0, 10, 10};
+    require(cache.copy(gpu, source.frame.get(), bottom, bad).pixels == area(bottom), "invalid damage did not reseed");
+    require(compare(Material::Clear) != clear, "invalid damage retained old pixels");
+
+    // A dropped source must release the session-local texture and its origin.
+    bool rejected{};
+    try { cache.copy(gpu, nullptr, bottom); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected && !cache.get() && !cache.covers(bottom) && !cache.origin().x && !cache.origin().y,
+            "lost source retained cache");
+    gpu.context->CopyResource(source.frame.get(), source.still.get());
+    require(cache.copy(gpu, source.frame.get(), bottom, skip).pixels == area(bottom) &&
+            compare(Material::Clear) == clear, "fresh session inherited stale pixels");
+    cache.clear();
+    require(!cache.get() && !cache.covers(bottom), "retired snapshot still accessible");
+    std::puts("Dock 4K full-frame parity: outside video, frost, 8->16 tiles, four edges, bad damage, loss and reseed");
 }
 
 void run()
@@ -293,7 +369,8 @@ void run()
     require(full == exercise(lens, source, scene, Mode::Strip, "strip"), "strip mismatch");
     require(full == exercise(lens, source, scene, Mode::Local, "local"), "damage mismatch");
     exercise(lens, source, scene, Mode::Outside, "outside");
-    std::puts("Dock 4K identical final glass pixels, no stale frames and outside damage bypass passed");
+    std::puts("Dock 4K glass parity at frames 0/80/159, outside damage bypass passed. Physical presentation unverified.");
+    invalidation(lens, source);
 }
 } // namespace
 

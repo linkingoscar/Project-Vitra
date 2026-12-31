@@ -28,7 +28,7 @@ void require(bool ok, const char* reason)
     if (!ok) throw std::runtime_error(reason);
 }
 
-void environment()
+DWORD environment()
 {
     wchar_t system[MAX_PATH]{};
     const auto len = GetSystemDirectoryW(system, MAX_PATH);
@@ -66,6 +66,7 @@ void environment()
         adapter->Release();
     }
     factory->Release();
+    return screen.dmDisplayFrequency > 1 ? screen.dmDisplayFrequency : 0;
 }
 
 struct MachineCpuSample {
@@ -197,6 +198,14 @@ struct Child {
         DWORD code{};
         require(WaitForSingleObject(process, 5000) == WAIT_OBJECT_0 &&
                 GetExitCodeProcess(process, &code) && !code, "unclean synthetic exit");
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION final{};
+        require(QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &final, sizeof(final), nullptr) &&
+                final.ActiveProcesses == 0 && final.TotalProcesses == 1, "synthetic job still active");
+        for (const auto window : {panel, surface, overlay}) {
+            DWORD owner{};
+            require(!GetWindowThreadProcessId(window, &owner) || owner != pid, "owned window survived exit");
+        }
+        std::puts("Perf teardown active_processes=0 surviving_dock_windows=0");
     }
     LONGLONG cpu() const
     {
@@ -222,14 +231,62 @@ struct Child {
         require(exclusive != 0, "private page counter missing");
         return double(exclusive) * machine.dwPageSize / 1048576.;
     }
-    void resources() const
+    struct Resources {
+        DWORD handles{}, gdi{}, user{};
+    };
+    Resources resources() const
     {
-        DWORD handles{};
-        require(GetProcessHandleCount(process, &handles) != FALSE, "handle count unavailable");
-        std::printf("Perf handles=%lu gdi=%lu user=%lu\n", handles, GetGuiResources(process, GR_GDIOBJECTS),
-                    GetGuiResources(process, GR_USEROBJECTS));
+        Resources r{};
+        r.gdi = GetGuiResources(process, GR_GDIOBJECTS);
+        r.user = GetGuiResources(process, GR_USEROBJECTS);
+        require(GetProcessHandleCount(process, &r.handles) && r.gdi && r.user, "resource counters unavailable");
+        std::printf("Perf handles=%lu gdi=%lu user=%lu frame_reads=%zu sources=%zu\n",
+                    r.handles, r.gdi, r.user, read(L"TestFrameReads"), read(L"TestStaticSources"));
+        return r;
     }
 };
+
+// Measure after the host's own retirement receipt, before the next F5.
+// A static synthetic source delivers exactly one frame per explicit grant.
+void retirement(Child& dock)
+{
+    const auto wait = [&](auto ready, const char* error) {
+        const auto end = Clock::now() + 4s;
+        while (!ready()) require(Clock::now() < end && WaitForSingleObject(dock.process, 10) == WAIT_TIMEOUT, error);
+    };
+    const auto stopped = [&] {
+        wchar_t caption[128]{};
+        return !visible(dock.pid, L"VitraDockSurface") &&
+               GetWindowTextW(dock.panel, caption, ARRAYSIZE(caption)) && wcsstr(caption, L"已停采 1/1");
+    };
+    Child::Resources warm{}, last{};
+    double worst{};
+    for (UINT_PTR cycle = 1; cycle <= 6; ++cycle) {
+        const auto started = Clock::now();
+        dock.post(WM_KEYDOWN, VK_F4);
+        wait(stopped, "missing F4 retirement receipt");
+        worst = std::max(worst, std::chrono::duration<double, std::milli>(Clock::now() - started).count());
+        require(worst <= 2000, "F4 retirement exceeded two seconds");
+        dock.post(WM_KEYDOWN, VK_F5);
+        std::this_thread::sleep_for(100ms);
+        require(stopped() && dock.read(L"TestConsentRequests") == cycle &&
+                dock.read(L"TestFrameReads") == cycle && dock.read(L"TestStaticSources") == cycle,
+                "stale frame or grant during F4");
+        last = dock.resources();
+        if (cycle == 2) warm = last;
+        if (cycle == 6) break;
+        dock.post(WM_KEYDOWN, VK_F4);
+        dock.post(WM_KEYDOWN, VK_F5);
+        wait([&] {
+            dock.surface = visible(dock.pid, L"VitraDockSurface");
+            return dock.surface && dock.read(L"TestFrameReads") == cycle + 1 &&
+                   dock.read(L"TestConsentRequests") == cycle + 1;
+        }, "no fresh synthetic frame after explicit F5");
+    }
+    std::printf("Perf retirement cycles=6 worst_ms=%.2f stopped_delta_since_cycle2 handles=%ld gdi=%ld user=%ld\n",
+                worst, LONG(last.handles) - LONG(warm.handles), LONG(last.gdi) - LONG(warm.gdi),
+                LONG(last.user) - LONG(warm.user));
+}
 
 bool idle(Child& dock, int seconds)
 {
@@ -316,6 +373,13 @@ bool animate(Child& dock, int rounds, int seconds)
                     dock.read(L"TestHoverP95") / 1000., dock.read(L"TestDragP95") / 1000.);
         std::printf("Perf animation round=%d seconds=%.2f hover=%zu drag=%zu overlay_submit_p95_ms=%.3f target=%s\n",
                     round, elapsed, hovers, drags, p95, p95 <= 20 ? "met" : "missed");
+        if (const auto hz = dock.read(L"TestPerfHz")) {
+            const auto late = dock.read(L"TestPerfLatePlusOne");
+            const auto intervals = hovers + drags - 1;
+            require(late && late <= intervals + 1, "missing submission budget counters");
+            std::printf("Perf animation mode_hz=%zu submit_budget_ms=%.4f late=%zu intervals=%zu over_budget_pct=%.2f\n",
+                        hz, 1000. / hz, late - 1, intervals, 100. * (late - 1) / intervals);
+        } else std::puts("Perf animation mode_hz=unknown over_budget_pct=unverified");
         if (soak && round % 60 == 0) {
             const auto& hour = hours[round / 60 - 1];
             require(hour.n >= 600, "insufficient hourly sample coverage");
@@ -350,7 +414,10 @@ int wmain(int argc, wchar_t** argv) try
     require(length && length < ARRAYSIZE(self) && path.filename() == L"VitraDockSynthetic.exe" &&
             fs::equivalent(path.parent_path(), fs::path(self).parent_path()), "unexpected synthetic target");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    environment();
+    const auto hz = environment();
+    std::puts("Perf overlay submissions only. GPU completion, physical presentation and real WGC unverified.");
+    require(SetEnvironmentVariableW(L"VITRA_SYNTHETIC_RECOVERY", L"1") &&
+            SetEnvironmentVariableW(L"VITRA_TEST_STATIC_EDGE", L"1"), "cannot select counted static source");
     bool met = true;
     for (int i = 1; i <= (smoke || soak || single ? 1 : 3); ++i) {
         if (!soak) {
@@ -360,9 +427,12 @@ int wmain(int argc, wchar_t** argv) try
         }
         Child dock;
         dock.start(path);
+        if (hz) dock.mark(L"TestPerfHz", hz);
         std::this_thread::sleep_for(smoke ? 2s : 120s);
         if (!soak) met &= idle(dock, smoke ? 6 : 600);
         met &= animate(dock, soak ? 480 : 1, smoke ? 8 : 60);
+        dock.resources();
+        if (smoke) retirement(dock);
         dock.stop();
     }
     // Hosted runners can detect regressions in the measurement path. They
