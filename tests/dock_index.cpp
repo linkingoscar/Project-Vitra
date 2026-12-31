@@ -66,6 +66,12 @@ void repairs(const fs::path& root)
             found.original.source == original && !fs::exists(original), "numeric upgrade diff");
     install(L"编辑器\\app-1.010.0\\bin\\Edit.exe");
     require(inspect(*pin).status == Status::Ambiguous, "equal releases");
+    for (int i = 0; i < 513; ++i)
+        require(fs::create_directory(root / L"编辑器" / (L"extra-" + std::to_wstring(i))), "version scan fixture");
+    const auto capped = inspect(*pin);
+    require(capped.status == Status::Incomplete &&
+            (capped.coverage == Coverage::Truncated || capped.coverage == Coverage::TimedOut),
+            "partial version directory misclassified");
     require(rules::appPathMatches(L"C:\\Edit\\bin\\Edit.exe", L"D:\\Programs\\Edit\\bin\\Edit.exe") &&
             !rules::appPathMatches(L"C:\\Edit\\bin\\Edit.exe", L"D:\\Wrong\\bin\\Edit.exe") &&
             !rules::appPathMatches(L"C:\\Edit\\bin\\Edit.exe", L"D:\\Edit\\Edit.exe"), "App Paths suffix");
@@ -98,6 +104,17 @@ void repairs(const fs::path& root)
             inspect(*known, {links, Coverage::Truncated}).status == Status::Incomplete, "partial catalog");
     links.back().source = (root / L"第二个.lnk").native();
     require(inspect(*known, {links, Coverage::Complete}).status == Status::Ambiguous, "two sources");
+    for (int i = 0; i < 63; ++i) {
+        links.push_back(*current);
+        links.back().source = (root / (L"alt-" + std::to_wstring(i) + L".lnk")).native();
+    }
+    const auto limited = inspect(*known, {links, Coverage::Complete});
+    require(limited.candidates.size() == 64 && limited.status == Status::Incomplete &&
+            limited.coverage == Coverage::Truncated &&
+            inspect(*known, {links, Coverage::Denied}).status == Status::Denied &&
+            inspect(*known, {links, Coverage::TimedOut}).coverage == Coverage::TimedOut,
+            "candidate cap masked an access failure or timeout");
+    links.resize(1);
     links.resize(4097, links.front());
     require(inspect(*known, {links, Coverage::Complete}).status == Status::Incomplete, "catalog budget");
     links.resize(1);

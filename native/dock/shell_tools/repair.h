@@ -81,7 +81,9 @@ inline void offer(Report& out, const Launch& item, Evidence evidence)
             prior.binding.model == item.model) return;
     }
     if (out.candidates.size() == 64) {
-        out.coverage = Coverage::Truncated;
+        // Preserve an earlier access failure or timeout. The display cap
+        // must not change which recovery action the owner offers.
+        if (out.coverage == Coverage::Complete) out.coverage = Coverage::Truncated;
         return;
     }
     out.candidates.push_back({item, evidence, changes(out.original, item)});
@@ -177,7 +179,8 @@ inline DWORD probe(const fs::path& file, bool directory)
         current /= part;
         const DWORD attrs = GetFileAttributesW(current.c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES) return GetLastError();
-        if (attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT) ||
+        if (attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT |
+                     FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) ||
             bool(attrs & FILE_ATTRIBUTE_DIRECTORY) != (current != file || directory)) return ERROR_INVALID_NAME;
     }
     return ERROR_SUCCESS;
