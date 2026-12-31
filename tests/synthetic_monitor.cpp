@@ -19,6 +19,8 @@ bool dockPointer(HWND input, POINT& point)
 // snapshot after each click without sleeping or reading any window titles.
 void observeDock(HWND input, uint64_t firstApp, uint32_t windows, bool active, uint64_t cycleToken)
 {
+    if (firstApp == 16) SetPropW(input, L"TestCyclePin", reinterpret_cast<HANDLE>(UINT_PTR(windows) + 1));
+    else RemovePropW(input, L"TestCyclePin");
     if (firstApp == 16 && active && (windows == 2 || windows == 3) && cycleToken &&
         cycleToken <= (UINTPTR_MAX >> 8)) {
         SetPropW(input, L"TestCycleReady", reinterpret_cast<HANDLE>((cycleToken << 8) | windows));

@@ -69,10 +69,14 @@ impl AutoHide {
             sys::DOCK_AVOID => Mode::AvoidMaximized,
             _ => Mode::Floating,
         };
+        // Neither thread polls at frame rate. A brief interaction can change the
+        // generation twice between ticks. Give a fresh away sample the full
+        // grace period even if we missed its preceding near sample.
+        let changed = self.reply.is_none_or(|(previous, _)| previous != sample);
         let activity = Activity {
             blocked: sample & sys::DOCK_BLOCKED != 0,
             maximized_here: sample & sys::DOCK_MAXIMIZED != 0,
-            near_or_interacting: sample & sys::DOCK_NEAR != 0,
+            near_or_interacting: changed || sample & sys::DOCK_NEAR != 0,
             ..Activity::default()
         };
         let now = self.since.elapsed();

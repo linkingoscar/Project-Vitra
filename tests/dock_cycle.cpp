@@ -27,9 +27,9 @@ void require(bool value, const char* what)
 std::string profileBytes()
 {
     wchar_t module[1024]{};
-    const auto n = GetModuleFileNameW(nullptr, module, ARRAYSIZE(module));
-    require(n && n < ARRAYSIZE(module), "missing fixture path");
-    const auto bytes = fs::path(module).u8string();
+    DWORD size = ARRAYSIZE(module);
+    require(QueryFullProcessImageNameW(GetCurrentProcess(), 0, module, &size) && size, "missing fixture path");
+    const auto bytes = fs::path(module).lexically_normal().u8string();
     const std::string_view exe(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     std::string record;
     for (const auto field : std::array<std::string_view, 7>{"16", "Cycle", exe, exe, "", "", ""}) {
@@ -133,8 +133,13 @@ void exercise(const wchar_t* executable)
         window = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW,
             40 + i * 42, 50 + i * 36, 260, 150, nullptr, nullptr, wc.hInstance, nullptr);
         require(window != nullptr, "fixture window");
-        ShowWindow(window, i == 0 ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE);
+        // CTest may pass SW_HIDE in STARTUPINFO, overriding the first
+        // ShowWindow call. Explicitly show each controlled top-level window.
+        require(SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
+                             SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) &&
+                IsWindowVisible(window), "fixture window hidden");
     }
+    SetForegroundWindow(windows[0]);
 
     Child dock;
     STARTUPINFOW start{sizeof(start)};
@@ -153,7 +158,11 @@ void exercise(const wchar_t* executable)
     };
     const auto first = windows[0];
     SetForegroundWindow(first);
-    dock.wait([&] { return GetForegroundWindow() == first && token(3); }, "three-window pin never became active");
+    dock.wait([&] { return GetForegroundWindow() == first; }, "fixture did not obtain foreground");
+    dock.wait([&] { return GetPropW(panel, L"TestCyclePin") != nullptr; }, "fixture pin was not restored");
+    dock.wait([&] { return reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestCyclePin")) == 4; },
+              "fixture pin did not match three windows");
+    dock.wait([&] { return GetForegroundWindow() == first && token(3); }, "no active three-window cycle token");
     RECT bounds{};
     require(GetClientRect(panel, &bounds) && bounds.bottom > 0, "invalid Dock geometry");
     const auto point = MAKELPARAM(MulDiv(47, bounds.bottom, 80), bounds.bottom / 2);

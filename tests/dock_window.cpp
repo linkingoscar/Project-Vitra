@@ -151,14 +151,17 @@ void exerciseAutoHide(const PROCESS_INFORMATION& child, HWND panel, HWND art, HW
 {
     const auto mode = profile / L"Vitra" / L"dock-visibility.txt";
     require(!std::filesystem::exists(mode), "wrote visibility preference without an edit");
+    require(IsWindowVisible(surface), "auto-hide must begin with live synthetic glass");
     constexpr int autoHide = 8;
     chooseSetting(child, panel, autoHide);
     send(panel, WM_KEYDOWN, VK_ESCAPE, 0); // Release keyboard navigation.
     waitFor(child.hProcess, [&] { return prefix(mode) == "auto\n"; }, "auto-hide was not saved");
     waitFor(child.hProcess, [&] {
+        DWORD affinity{};
         return !IsWindowVisible(panel) && !IsWindowVisible(art) && !IsWindowVisible(surface) &&
-               !visible(child.dwProcessId, L"VitraDockMenu");
-    }, "idle Dock did not retract");
+               !visible(child.dwProcessId, L"VitraDockMenu") &&
+               (!GetWindowDisplayAffinity(panel, &affinity) || affinity == WDA_NONE);
+    }, "idle Dock did not retract and retire the glass session");
 
     // Only the synthetic binary interprets this property. Keep the pointer
     // at the bottom edge until floating mode is committed.
@@ -175,6 +178,14 @@ void exerciseAutoHide(const PROCESS_INFORMATION& child, HWND panel, HWND art, HW
     require(RemovePropW(panel, L"TestDockEdge") == edge, "could not release simulated pointer");
     require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 1u,
             "auto-hide or reveal requested capture without user intent");
+    send(panel, WM_KEYDOWN, '1', 0);
+    waitFor(child.hProcess, [&] {
+        return IsWindowVisible(surface) && IsWindowVisible(art) &&
+               reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 2u;
+    }, "explicit authorization did not restore synthetic glass");
+    excluded(panel);
+    excluded(surface);
+    excluded(art);
     std::puts("Synthetic Dock auto-hide, solid edge reveal and mode persistence passed");
 }
 
@@ -306,6 +317,8 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
             require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 1u,
                     "unlock requested capture without user intent");
             std::puts("Synthetic Dock lock, menu dismissal and solid recovery passed");
+        } else {
+            exerciseAutoHide(child, panel, art, surface, profile);
         }
         send(panel, WM_KEYDOWN, '3', 0);
         waitFor(child.hProcess, [&] {
@@ -315,9 +328,8 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
                    IsWindowVisible(panel) && GetLayeredWindowAttributes(panel, nullptr, &alpha, nullptr) &&
                    alpha == 255 && (!GetWindowDisplayAffinity(panel, &affinity) || affinity == WDA_NONE);
         }, "pause did not retire glass and restore solid Dock");
-        require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 1u,
+        require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == (restart ? 1u : 2u),
                 "pausing prompted for consent again");
-        if (restart) exerciseAutoHide(child, panel, art, surface, profile);
     }
 
     require(PostMessageW(panel, WM_CLOSE, 0, 0) != FALSE, "WM_CLOSE failed");

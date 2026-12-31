@@ -212,7 +212,7 @@ bool Bar::sync(bool poll)
     bindPins();
     if (adding && pinned(adding)) {
         for (uint32_t i = 0; i < scene.count; ++i)
-            if (scene.items[i].app == adding) start = int(i);
+            if (scene.items[i].app == adding) requestedPage = int(i);
         adding = 0;
     }
     return true;
@@ -222,7 +222,8 @@ void Bar::layout(Geometry& g, RECT work, float scale)
 {
     menu.close();
     const float oldDpi = dpi;
-    const auto placement = layout::place(work, scale, int(scene.count), start);
+    const auto placement = layout::place(work, scale, int(scene.count), requestedPage < 0 ? start : requestedPage);
+    requestedPage = -1;
     dpi = placement.dpi;
     slots = placement.slots;
     start = placement.start;
@@ -410,9 +411,11 @@ void Bar::edit(uint32_t code)
 
 void Bar::page(int direction)
 {
-    const int next = layout::pageStart(start, slots, int(scene.count), direction);
-    if (next == start || art.pressed >= 0) return;
-    start = next;
+    const int current = requestedPage < 0 ? start : requestedPage;
+    const int next = layout::pageStart(current, slots, int(scene.count), direction);
+    if (next == current || art.pressed >= 0) return;
+    // Keep start aligned with the displayed row until relayout consumes it.
+    requestedPage = next;
     PostMessageW(input, relayout, 0, 0);
 }
 

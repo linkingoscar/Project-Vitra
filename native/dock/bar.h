@@ -52,7 +52,7 @@ private:
     std::vector<AppEntry> entries;
     bool listing{}, dialog{};
     Art art;
-    int start{}, slots{1};
+    int start{}, slots{1}, requestedPage{-1};
     float dpi{1.f};
     ULONG_PTR gdiplus{};
     HDC dc{};
