@@ -65,6 +65,26 @@ void send(HWND window, UINT message, WPARAM w, LPARAM l)
             "Dock message timed out");
 }
 
+void queueSettings(HWND panel)
+{
+    // The controller posts its scene before committing the profile. Seeing
+    // the file does not mean that the UI has applied the posted layout yet.
+    // Synchronous cross-process sends can run *inside* that layout. Queue
+    // both keys behind it, as normal keyboard input would be delivered.
+    // Apps also avoids launching a tile if focus is unexpectedly redirected.
+    require(PostMessageW(panel, WM_KEYDOWN, VK_END, 0) &&
+            PostMessageW(panel, WM_KEYDOWN, VK_APPS, 0), "could not queue settings keys");
+}
+
+bool readyMenu(HWND popup, HWND panel)
+{
+    if (!popup || GetWindow(popup, GW_OWNER) != panel) return false;
+    // Menu::show sets capture after making the popup visible and taking focus.
+    const auto thread = GetWindowThreadProcessId(popup, nullptr);
+    GUITHREADINFO info{sizeof(info)};
+    return thread && GetGUIThreadInfo(thread, &info) && info.hwndCapture == popup;
+}
+
 // Allow the controller to atomically replace settings during polling.
 std::string prefix(const std::filesystem::path& path)
 {
@@ -90,12 +110,11 @@ void editSyntheticPin(const PROCESS_INFORMATION& child, HWND panel, const std::f
         require(prefix(order).starts_with(magic), "encrypted profile not retained on restart");
     }
 
-    send(panel, WM_KEYDOWN, VK_END, 0);
-    send(panel, WM_KEYDOWN, VK_RETURN, 0);
+    queueSettings(panel);
     HWND menu{};
     const auto menuOpen = [&] {
         menu = visible(child.dwProcessId, L"VitraDockMenu");
-        return menu && GetWindow(menu, GW_OWNER) == panel;
+        return readyMenu(menu, panel);
     };
     waitFor(child.hProcess, menuOpen, "settings menu did not open");
     // Optional page navigation precedes the fixed entries. Count from Quit.
@@ -226,10 +245,10 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
         if (restart) {
             // Exercise the real Dock blocker path without locking the machine.
             // The child uses a synthetic source and has no access to WGC.
-            send(panel, WM_KEYDOWN, VK_END, 0);
-            send(panel, WM_KEYDOWN, VK_RETURN, 0);
-            waitFor(child.hProcess, [&] { return visible(pid, L"VitraDockMenu") != nullptr; },
-                    "settings missing before simulated lock");
+            queueSettings(panel);
+            waitFor(child.hProcess, [&] {
+                return readyMenu(visible(pid, L"VitraDockMenu"), panel);
+            }, "settings missing before simulated lock");
             send(panel, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, 0);
             waitFor(child.hProcess, [&] {
                 return !IsWindowVisible(panel) && !IsWindowVisible(art) && !IsWindowVisible(surface) &&
