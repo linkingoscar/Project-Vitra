@@ -54,7 +54,7 @@ fn mode(event: sys::VgEvent) -> Mode {
 fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Result<(), i32> {
     let mut editor = editing::Editor::open(host, dock.is_some())?;
     let mut controller = Controller::with_preset(solid || editor.safe_start(), editor.saved.selected);
-    let mut visibility = dock.as_ref().map(|d| dock::autohide::AutoHide::start(d, host)).transpose()?;
+    let mut visibility = editor.saved.dock.map(|s| dock::autohide::AutoHide::start(s.visibility));
     let mut retry = false;
     loop {
         // The native host wakes this wait for state, input, responses and
@@ -100,17 +100,14 @@ fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Res
                     }
                 }
                 sys::VG_CLOSED => {
-                    if let (Some(policy), Some(d)) = (&mut visibility, &dock) {
-                        policy.tick(d, host)?;
-                    }
                     controller.close();
                     return if event.hr < 0 { Err(event.hr) } else { Ok(()) };
                 }
                 _ => return Err(sys::VG_VERSION),
             }
         }
-        if let (Some(policy), Some(d)) = (&mut visibility, &dock) {
-            policy.tick(d, host)?;
+        if let Some(policy) = &mut visibility {
+            policy.tick(host)?;
         }
         if editor.busy() {
             continue;

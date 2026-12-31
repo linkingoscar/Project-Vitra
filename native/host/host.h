@@ -18,6 +18,7 @@
 struct VgHost {
     struct Dock {
         DockVisibility visibility;
+        std::optional<VgDockStyle> savedStyle;
         VgDockInventory inventory{sizeof(VgDockInventory), VG_DOCK_VERSION};
         std::optional<VgDockScene> scene;
         std::array<uint32_t, 16> edits{};
@@ -43,16 +44,18 @@ struct VgHost {
     void intent(uint32_t reason);
     int defaults(const VgCmd& clear, const VgCmd& frost);
     std::optional<VgCmd> defaults(uint32_t preset);
-    bool editMaterial(uint32_t reason, const VgCmd& values);
-    int readMaterial(uint64_t ticket, VgCmd& values);
+    bool editMaterial(uint32_t reason, const VgCmd& values, const VgDockStyle* style = nullptr);
+    int readMaterial(uint64_t ticket, VgCmd& values, VgDockStyle* style = nullptr);
+    int saveStyle(const VgDockStyle& style);
+    std::optional<VgDockStyle> takeStyle();
     int finishMaterial(uint64_t ticket, bool success);
     std::optional<bool> takeMaterialResult();
     void complete(uint64_t seq, uint32_t kind, uint32_t reason = 0, HRESULT hr = S_OK);
-    std::optional<VgCmd> next();
+    std::optional<VgCmd> next(std::optional<VgDockStyle>* style = nullptr);
     bool closing();
     std::shared_ptr<winrt::handle> arm(uint64_t seq);
 
-    int submit(const VgCmd& cmd);
+    int submit(const VgCmd& cmd, const VgDockStyle* style = nullptr);
     int poll(uint32_t timeout, VgEvent& out);
     int stop(uint32_t timeout);
     bool stopped() const { return !ui.joinable(); }
@@ -70,9 +73,10 @@ private:
     uint64_t lastSeq{};
     VgEvent snapshot{sizeof(VgEvent), VG_STATE};
     std::optional<VgCmd> control, preview;
+    std::optional<VgDockStyle> controlStyle, previewStyle;
     std::optional<VgEvent> action;
     std::array<VgCmd, 2> presets{};
-    struct Edit { uint64_t ticket; uint32_t reason; VgCmd values; };
+    struct Edit { uint64_t ticket; uint32_t reason; VgCmd values; VgDockStyle style; };
     std::optional<Edit> editing, delivered;
     std::optional<bool> editResult;
     uint64_t nextEdit{}, finalEdit{};

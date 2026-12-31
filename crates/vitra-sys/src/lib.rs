@@ -23,6 +23,7 @@ pub use ffi::{
     VG_STALE, VG_STARTING, VG_STATE, VG_STOPPING, VG_SYNC, VG_TIMEOUT, VG_VERSION, VG_WANT_CLEAR,
     VG_WANT_FROST,
     VG_MATERIAL, VG_EDIT_PREVIEW, VG_EDIT_APPLY, VG_EDIT_CANCEL, VG_EDIT_UNDO,
+    VG_EDIT_VISIBILITY, VgDockStyle,
     VG_DOCK_ACTIVE, VG_DOCK_ACTIVITY, VG_DOCK_CHANGED, VG_DOCK_EDIT, VG_DOCK_ITEMS, VG_DOCK_PINNED,
     VgDockItem, VgDockPin, VgDockWindow,
 };
@@ -153,6 +154,26 @@ impl Host {
         // SAFETY: exclusive access to an initialized, checked output buffer.
         check(unsafe { ffi::vg_material_read(self.raw.as_ptr(), ticket, &mut cmd) })?;
         Ok(cmd)
+    }
+
+    pub fn settings_read(&mut self, ticket: u64) -> Result<(VgCmd, VgDockStyle), i32> {
+        let mut cmd = VgCmd { size: size_of::<VgCmd>() as u32, ..VgCmd::default() };
+        let mut style = VgDockStyle::default();
+        // SAFETY: the exclusive owner passes two initialized fixed-size outputs.
+        check(unsafe { ffi::vg_settings_read(self.raw.as_ptr(), ticket, &mut cmd, &mut style) })?;
+        Ok((cmd, style))
+    }
+
+    pub fn submit_settings(&mut self, mut cmd: VgCmd, style: Option<VgDockStyle>) -> Result<(), i32> {
+        let Some(style) = style else { return self.submit(cmd) };
+        cmd.size = size_of::<VgCmd>() as u32;
+        // SAFETY: both value objects are copied in one queue operation.
+        check(unsafe { ffi::vg_settings_submit(self.raw.as_ptr(), &cmd, &style) })
+    }
+
+    pub fn saved_style(&mut self, style: VgDockStyle) -> Result<(), i32> {
+        // SAFETY: the host copies a validated, pointer-free style before returning.
+        check(unsafe { ffi::vg_dock_style(self.raw.as_ptr(), &style) })
     }
 
     pub fn material_finish(&mut self, ticket: u64, success: bool) -> Result<(), i32> {

@@ -96,6 +96,15 @@ bounded JSON reader, writer lock and backup in crates/vitra-app/src/materials.rs
 Vitra stages changes until the renderer acknowledges them. The revisions
 above and third-party/modules.json identify the original sources.
 
+## E9 changes
+
+The settings center adapts Lume Desktop's Dock page, navigation, rows and
+canvas from native-rebuild/apps/settings-shell. Vitra uses its own Win32
+controls and the drawing helpers shared with its Dock. MacDock's
+src/config/codec.rs, src/dock/layout.rs and src/dock/preferences.rs inform
+the profile migration, geometry and deferred icon resizing during preview.
+The paths and pinned blobs are listed in third-party/modules.json.
+
 ## Rust dependencies
 
 These license texts accompany the versions locked in Cargo.lock.

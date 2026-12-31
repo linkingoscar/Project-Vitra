@@ -116,7 +116,7 @@ std::string prefix(const std::filesystem::path& path)
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return {};
-    char bytes[64]{};
+    char bytes[2048]{};
     DWORD n{};
     const auto ok = ReadFile(file, bytes, sizeof(bytes), &n, nullptr);
     CloseHandle(file);
@@ -160,13 +160,14 @@ void editSyntheticPin(const PROCESS_INFORMATION& child, HWND panel, const std::f
 void exerciseAutoHide(const PROCESS_INFORMATION& child, HWND panel, HWND art, HWND surface,
                       const std::filesystem::path& profile)
 {
-    const auto mode = profile / L"Vitra" / L"dock-visibility.txt";
+    const auto mode = profile / L"Vitra" / L"dock-materials.json";
     require(!std::filesystem::exists(mode), "wrote visibility preference without an edit");
     require(IsWindowVisible(surface), "auto-hide must begin with live synthetic glass");
     constexpr int autoHide = 8;
     chooseSetting(child, panel, autoHide);
     send(panel, WM_KEYDOWN, VK_ESCAPE, 0); // Release keyboard navigation.
-    waitFor(child.hProcess, [&] { return prefix(mode) == "auto\n"; }, "auto-hide was not saved");
+    waitFor(child.hProcess, [&] { return prefix(mode).find("\"visibility\": 1") != std::string::npos; },
+            "auto-hide was not saved");
     waitFor(child.hProcess, [&] {
         DWORD affinity{};
         return !IsWindowVisible(panel) && !IsWindowVisible(art) && !IsWindowVisible(surface) &&
@@ -185,7 +186,10 @@ void exerciseAutoHide(const PROCESS_INFORMATION& child, HWND panel, HWND art, HW
                GetLayeredWindowAttributes(panel, nullptr, &alpha, nullptr) && alpha == 255;
     }, "edge did not reveal the solid Dock");
     chooseSetting(child, panel, autoHide);
-    waitFor(child.hProcess, [&] { return prefix(mode) == "floating\n"; }, "floating mode was not saved");
+    waitFor(child.hProcess, [&] { return prefix(mode).find("\"visibility\": 0") != std::string::npos; },
+            "floating mode was not saved");
+    require(!std::filesystem::exists(profile / L"Vitra" / L"dock-visibility.txt"),
+            "quick menu wrote a second visibility configuration");
     require(RemovePropW(panel, L"TestDockEdge") == edge, "could not release simulated pointer");
     require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 1u,
             "auto-hide or reveal requested capture without user intent");
@@ -400,6 +404,9 @@ void run(const wchar_t* path, bool synthetic)
     DeleteFileW((settings / L"dock-v1.txt").c_str());
     DeleteFileW((settings / L"dock-v1.bak").c_str());
     DeleteFileW((settings / L"dock-visibility.txt").c_str());
+    DeleteFileW((settings / L"dock-materials.json").c_str());
+    DeleteFileW((settings / L"dock-materials.json.bak").c_str());
+    DeleteFileW((settings / L"dock-materials.json.lock").c_str());
     RemoveDirectoryW(settings.c_str());
     RemoveDirectoryW(profile.c_str());
 }

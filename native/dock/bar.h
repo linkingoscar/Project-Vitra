@@ -20,9 +20,11 @@ class Bar {
 public:
     static constexpr UINT relayout = WM_APP + 32;
     static constexpr UINT reveal = WM_APP + 41;
+    static constexpr UINT changeVisibility = WM_APP + 52;
     Bar(VgHost& controller, HWND owner) : host(controller), input(owner) {}
     ~Bar();
     bool create();
+    bool setStyle(const VgDockStyle& style, bool preview = false);
     void layout(Geometry& g, RECT work, float scale);
     bool show();
     void hide(bool keepIcons = false);
@@ -59,6 +61,7 @@ private:
     Art art;
     int start{}, slots{1}, requestedPage{-1};
     float dpi{1.f};
+    float decodeSize{DockMetrics{}.peak()};
     ULONG_PTR gdiplus{};
     HDC dc{};
     HBITMAP bitmap{};

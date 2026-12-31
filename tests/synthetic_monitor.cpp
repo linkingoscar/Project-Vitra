@@ -11,7 +11,7 @@ namespace vitra {
 
 // The desktop and other processes are never used as image sources. Render
 // the editor's own controls on its UI thread, keeping WDA exclusion active.
-static void printEditor(HWND input)
+static void printEditor(HWND input, bool dockPage)
 {
     HWND editor{};
     while ((editor = FindWindowExW(nullptr, editor, MaterialEditor::className, nullptr))) {
@@ -31,17 +31,8 @@ static void printEditor(HWND input)
     auto previous = bitmap ? SelectObject(dc, bitmap) : nullptr;
     if (previous && bits) {
         FillRect(dc, &r, GetSysColorBrush(COLOR_BTNFACE));
-        for (auto child = GetWindow(editor, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
-            if (!IsWindowVisible(child)) continue;
-            RECT box{};
-            GetWindowRect(child, &box);
-            MapWindowPoints(nullptr, editor, reinterpret_cast<POINT*>(&box), 2);
-            const auto saved = SaveDC(dc);
-            IntersectClipRect(dc, box.left, box.top, box.right, box.bottom);
-            SetViewportOrgEx(dc, box.left, box.top, nullptr);
-            SendMessageW(child, WM_PRINT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT | PRF_ERASEBKGND);
-            RestoreDC(dc, saved);
-        }
+        SendMessageW(editor, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc),
+                     PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND);
         GdiFlush();
         std::copy_n(static_cast<const uint32_t*>(bits), pixels.size(), pixels.begin());
         for (auto& pixel : pixels) pixel |= 0xff000000u;
@@ -53,7 +44,7 @@ static void printEditor(HWND input)
     wchar_t directory[1024]{};
     auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", directory, ARRAYSIZE(directory));
     if (!length || length >= ARRAYSIZE(directory)) return;
-    const auto path = std::wstring(directory) + L"\\editor.bmp";
+    const auto path = std::wstring(directory) + (dockPage ? L"\\dock-settings.bmp" : L"\\editor.bmp");
     const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                   FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return;
@@ -73,9 +64,19 @@ void observeMaterial(HWND input, float transparency)
     const auto ticks = UINT_PTR(std::lround(transparency * 1000.f)) + 1;
     if (reinterpret_cast<UINT_PTR>(GetPropW(input, L"TestPrintEditor")) == ticks) {
         RemovePropW(input, L"TestPrintEditor");
-        printEditor(input);
+        printEditor(input, false);
     }
     SetPropW(input, L"TestMaterialTransparency", reinterpret_cast<HANDLE>(ticks));
+}
+
+void observeStyle(HWND input, uint32_t iconDip)
+{
+    const auto ticks = UINT_PTR(iconDip) + 1;
+    if (reinterpret_cast<UINT_PTR>(GetPropW(input, L"TestPrintDockSettings")) == ticks) {
+        RemovePropW(input, L"TestPrintDockSettings");
+        printEditor(input, true);
+    }
+    SetPropW(input, L"TestDockIconSize", reinterpret_cast<HANDLE>(ticks));
 }
 
 bool dockPointer(HWND input, POINT& point)

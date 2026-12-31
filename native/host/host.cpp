@@ -9,6 +9,14 @@
 namespace {
 std::atomic_flag inUse{};
 
+static_assert(sizeof(VgDockStyle) == 24);
+bool validStyle(const VgDockStyle& s)
+{
+    return s.alignment <= 2 && s.icon_dip >= 32 && s.icon_dip <= 64 &&
+           s.spacing >= 8 && s.spacing <= 28 && s.margin >= 4 && s.margin <= 48 &&
+           s.intensity <= 100 && s.visibility <= VG_DOCK_AVOID;
+}
+
 bool valid(const VgCmd& cmd)
 {
     constexpr auto flags = VG_ALLOW | VG_PAUSE | VG_DEMO | VG_HIDE | VG_REDUCED | VG_RESUME;
@@ -96,23 +104,47 @@ std::optional<VgCmd> VgHost::defaults(uint32_t preset)
     return presets[preset];
 }
 
-bool VgHost::editMaterial(uint32_t reason, const VgCmd& values)
+int VgHost::saveStyle(const VgDockStyle& style)
+{
+    if (!dock || !validStyle(style)) return VG_INVALID;
+    {
+        std::lock_guard guard(mutex);
+        if (stopping) return VG_CLOSING;
+        dock->savedStyle = style;
+        dock->visibility.select(style.visibility);
+    }
+    wake();
+    return VG_OK;
+}
+
+std::optional<VgDockStyle> VgHost::takeStyle()
 {
     std::lock_guard guard(mutex);
-    if (stopping || snapshot.state != VG_LIVE || snapshot.blockers || finalEdit ||
-        reason < VG_EDIT_PREVIEW || reason > VG_EDIT_UNDO || !valid(values)) return false;
+    if (!dock) return {};
+    return std::exchange(dock->savedStyle, std::nullopt);
+}
+
+bool VgHost::editMaterial(uint32_t reason, const VgCmd& values, const VgDockStyle* style)
+{
+    std::lock_guard guard(mutex);
+    if (style && (!dock || !validStyle(*style))) return false;
+    const bool solid = style && snapshot.state == VG_SOLID && !(snapshot.blockers & ~VG_MANUAL);
+    if (stopping || (!solid && (snapshot.state != VG_LIVE || snapshot.blockers)) || finalEdit ||
+        reason < VG_EDIT_PREVIEW || reason > (style ? VG_EDIT_VISIBILITY : VG_EDIT_UNDO) ||
+        !valid(values)) return false;
     // There is one replaceable preview. A terminal action supersedes it
     // and bars further updates until the matching result is consumed.
-    editing = Edit{++nextEdit, reason, values};
+    editing = Edit{++nextEdit, reason, values, style ? *style : VgDockStyle{}};
     if (reason != VG_EDIT_PREVIEW) finalEdit = nextEdit;
     changed.notify_one();
     return true;
 }
 
-int VgHost::readMaterial(uint64_t ticket, VgCmd& values)
+int VgHost::readMaterial(uint64_t ticket, VgCmd& values, VgDockStyle* style)
 {
     std::lock_guard guard(mutex);
     if (!delivered || ticket != delivered->ticket) return VG_EXPIRED;
+    if (style) *style = delivered->style;
     values = delivered->values;
     delivered.reset();
     return VG_OK;
@@ -157,9 +189,11 @@ void VgHost::rejectPending()
     dispatched = false;
 }
 
-int VgHost::submit(const VgCmd& cmd)
+int VgHost::submit(const VgCmd& cmd, const VgDockStyle* style)
 {
     if (!valid(cmd)) return VG_INVALID;
+    if (style && (!dock || !validStyle(*style) || (cmd.op != VG_APPLY && cmd.op != VG_PREVIEW)))
+        return VG_INVALID;
     std::shared_ptr<winrt::handle> cancel;
     bool notify = true;
     {
@@ -182,6 +216,11 @@ int VgHost::submit(const VgCmd& cmd)
             preview.reset();
             control = cmd;
         }
+        // Bind both copies under the queue lock. Replacing a preview cannot
+        // pair an older material with a newer layout, or vice versa.
+        auto& target = cmd.op == VG_PREVIEW ? previewStyle : controlStyle;
+        if (style) target = *style;
+        else target.reset();
         lastSeq = cmd.seq;
     }
     if (cancel) SetEvent(cancel->get());
@@ -189,14 +228,16 @@ int VgHost::submit(const VgCmd& cmd)
     return VG_OK;
 }
 
-std::optional<VgCmd> VgHost::next()
+std::optional<VgCmd> VgHost::next(std::optional<VgDockStyle>* style)
 {
     std::lock_guard guard(mutex);
     if (stopping || dispatched) return {};
     if (control) {
+        if (style) *style = controlStyle;
         dispatched = true;
         return control;
     }
+    if (style) *style = preview ? previewStyle : std::nullopt;
     return std::exchange(preview, std::nullopt);
 }
 
@@ -578,6 +619,24 @@ extern "C" int32_t __cdecl vg_material_finish(VgHost* host, uint64_t ticket, uin
 {
     if (!host || success > 1) return VG_INVALID;
     return boundary([&] { return host->finishMaterial(ticket, success != 0); });
+}
+
+extern "C" int32_t __cdecl vg_settings_read(VgHost* host, uint64_t ticket, VgCmd* out, VgDockStyle* style)
+{
+    if (!host || !out || !style || out->size != sizeof(VgCmd)) return VG_INVALID;
+    return boundary([&] { return host->readMaterial(ticket, *out, style); });
+}
+
+extern "C" int32_t __cdecl vg_settings_submit(VgHost* host, const VgCmd* cmd, const VgDockStyle* style)
+{
+    if (!host || !cmd || !style || cmd->size != sizeof(VgCmd)) return VG_INVALID;
+    return boundary([&] { return host->submit(*cmd, style); });
+}
+
+extern "C" int32_t __cdecl vg_dock_style(VgHost* host, const VgDockStyle* saved)
+{
+    if (!host || !saved) return VG_INVALID;
+    return boundary([&] { return host->saveStyle(*saved); });
 }
 
 extern "C" int32_t __cdecl vg_submit(VgHost* host, const VgCmd* cmd)

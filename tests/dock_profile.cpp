@@ -25,8 +25,9 @@ double micros(Clock::time_point start)
     return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 }
 
-bool reducedFeedback(Art art)
+bool reducedFeedback(Art art, bool systemReduced)
 {
+    if (!systemReduced) art.metrics.strength = 0;
     constexpr int split = width * (height / 2); // Tooltip above, icons and running marks below.
     const auto render = [&] {
         std::vector<uint32_t> pixels(width * height);
@@ -40,19 +41,19 @@ bool reducedFeedback(Art art)
     for (int i : {0, apps}) {
         art.hovered = i;
         art.focused = -1;
-        if (layout::advance(art, 1.25f, {}, 16, true)) return false;
+        if (layout::advance(art, 1.25f, {}, 16, systemReduced)) return false;
         const auto hover = render();
         if (hover == idle || !bodyMatches(hover, idle)) return false;
         art.focused = i;
         art.hovered = -1;
-        if (layout::advance(art, 1.25f, {}, 16, true) || !art.motionChanged) return false;
+        if (layout::advance(art, 1.25f, {}, 16, systemReduced) || !art.motionChanged) return false;
         const auto focus = render();
         if (bodyMatches(hover, focus) || !std::equal(hover.begin(), hover.begin() + split, focus.begin()))
             return false;
-        layout::setPressed(art, i, true);
+        layout::setPressed(art, i, systemReduced);
         if (bodyMatches(render(), focus)) return false;
-        layout::setPressed(art, -1, true);
-        if (layout::advance(art, 1.25f, {}, 16, true) || render() != focus) return false;
+        layout::setPressed(art, -1, systemReduced);
+        if (layout::advance(art, 1.25f, {}, 16, systemReduced) || render() != focus) return false;
     }
     art.focused = -1;
     art.tiles.front().active = true;
@@ -135,7 +136,7 @@ int exercise()
     if (paints < 4 || decodes != apps || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) > handles + 1)
         return 1;
     std::printf("Dock profile menu and press paints=%d idle paints=0\n", paints);
-    if (!reducedFeedback(art)) {
+    if (!reducedFeedback(art, true) || !reducedFeedback(art, false)) {
         std::fputs("Reduced motion lost label, focus, press or running-state feedback\n", stderr);
         return 1;
     }

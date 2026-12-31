@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -33,6 +34,21 @@ DWORD_PTR send(HWND window, UINT msg, WPARAM w = 0, LPARAM l = 0)
     require(window && SendMessageTimeoutW(window, msg, w, l, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2500, &result),
             "editor message timed out");
     return result;
+}
+
+void slide(HWND editor, int id, int value)
+{
+    auto slider = GetDlgItem(editor, id);
+    require(IsWindowVisible(slider) && IsWindowEnabled(slider), "slider unavailable");
+    send(slider, TBM_SETPOS, TRUE, value);
+    send(editor, WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, value), reinterpret_cast<LPARAM>(slider));
+}
+
+void savePreview(const fs::path& bmp, const fs::path& output)
+{
+    require(fs::is_regular_file(bmp) && fs::file_size(bmp) > 1000, "settings client print empty");
+    fs::copy_file(bmp, output, fs::copy_options::overwrite_existing);
+    fs::remove(bmp);
 }
 
 // Allow atomic replacement by the controller while polling for a commit.
@@ -113,7 +129,7 @@ struct Host {
                 "startup did not ask for fresh consent");
     }
 
-    HWND open(UINT_PTR expected) const
+    HWND open(UINT_PTR expected, bool solid = false) const
     {
         HWND editor{};
         ULONGLONG nextAttempt{};
@@ -127,6 +143,13 @@ struct Host {
             }
             return editor && GetWindow(editor, GW_OWNER) == panel && IsWindowVisible(GetDlgItem(editor, Editor::Apply));
         }, "missing owned editor");
+        if (solid) {
+            require(!IsWindowEnabled(GetDlgItem(editor, Editor::MaterialPage)), "solid mode enabled optics");
+            send(GetDlgItem(editor, Editor::MaterialPage), BM_CLICK);
+            require(IsWindowVisible(GetDlgItem(editor, Editor::IconSize)) &&
+                    !IsWindowVisible(GetDlgItem(editor, Editor::Transparency)), "solid mode opened optics");
+            return editor;
+        }
         DWORD affinity{};
         require(GetWindowDisplayAffinity(editor, &affinity) && affinity == WDA_EXCLUDEFROMCAPTURE,
                 "editor not excluded from capture");
@@ -139,10 +162,52 @@ struct Host {
 
     void preview(HWND editor, int value) const
     {
-        auto slider = GetDlgItem(editor, Editor::Transparency);
-        send(slider, TBM_SETPOS, TRUE, value);
-        post(editor, WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, value), reinterpret_cast<LPARAM>(slider));
+        slide(editor, Editor::Transparency, value);
         wait([&] { return showing(value); }, "slider did not preview on the live panel");
+    }
+
+    bool layout(bool customized) const
+    {
+        // Verify actual placement in addition to the presented icon size. The
+        // inventory can vary across restarts, so infer the number of slots.
+        const int size = customized ? 50 : 44, pitch = size + (customized ? 20 : 18);
+        RECT rect{};
+        MONITORINFO info{sizeof(info)};
+        const int dpi = int(GetDpiForWindow(panel));
+        if (reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestDockIconSize")) != UINT_PTR(size + 1) ||
+            !dpi || !GetWindowRect(panel, &rect) ||
+            !GetMonitorInfoW(MonitorFromWindow(panel, MONITOR_DEFAULTTONEAREST), &info)) return false;
+        const auto px = [dpi](int dip) { return MulDiv(dip, dpi, 96); };
+        const int width = rect.right - rect.left;
+        const int count = (MulDiv(width, 96, dpi) - 92 + pitch / 2) / pitch;
+        const auto work = info.rcWork;
+        return count > 0 && std::abs(width - px(92 + count * pitch)) <= 1 &&
+               std::abs(work.bottom - rect.bottom - px(customized ? 20 : 12)) <= 1 &&
+               (customized ? std::abs(work.right - rect.right - px(12)) <= 1 :
+                             std::abs(rect.left + rect.right - work.left - work.right) <= 2);
+    }
+
+    void customize(HWND editor, bool print) const
+    {
+        send(GetDlgItem(editor, Editor::DockPage), BM_CLICK);
+        send(GetDlgItem(editor, Editor::AlignRight), BM_CLICK);
+        slide(editor, Editor::Spacing, 20);
+        slide(editor, Editor::Margin, 20);
+        slide(editor, Editor::Intensity, 68);
+        if (print) {
+            send(GetDlgItem(editor, Editor::AutoHide), BM_CLICK);
+            require(SetPropW(panel, L"TestPrintDockSettings", reinterpret_cast<HANDLE>(UINT_PTR(50 + 1))),
+                    "could not request Dock settings print");
+        }
+        slide(editor, Editor::IconSize, 50);
+        wait([&] { return layout(true); }, "Dock size, spacing, bottom gap or right alignment did not preview");
+    }
+
+    void resetDock(HWND editor) const
+    {
+        if (!IsWindowVisible(GetDlgItem(editor, Editor::IconSize))) send(GetDlgItem(editor, Editor::DockPage), BM_CLICK);
+        send(GetDlgItem(editor, Editor::Reset), BM_CLICK);
+        wait([&] { return layout(false); }, "reset did not restore default Dock geometry");
     }
 
     void close() const
@@ -179,7 +244,8 @@ void checkFailedSave(const Host& app, HWND editor, const fs::path& profile,
              "could not dismiss editor after failed save");
 }
 
-void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path& image)
+void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path& image,
+         const fs::path& dockImage = {})
 {
     const auto profile = settings / (dock ? L"dock-materials.json" : L"glass-materials.json");
     constexpr int initial = 895, first = 625, second = 750;
@@ -192,27 +258,32 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
                           "could not request a synthetic client print");
         app.preview(editor, first);
         if (dock) {
-            const auto bmp = settings.parent_path() / L"editor.bmp";
-            require(fs::is_regular_file(bmp) && fs::file_size(bmp) > 1000, "editor client print empty");
-            fs::copy_file(bmp, image, fs::copy_options::overwrite_existing);
-            fs::remove(bmp);
+            savePreview(settings.parent_path() / L"editor.bmp", image);
+            app.customize(editor, true);
+            savePreview(settings.parent_path() / L"dock-settings.bmp", dockImage);
+            send(GetDlgItem(editor, Editor::MaterialPage), BM_CLICK);
+            require(IsWindowVisible(GetDlgItem(editor, Editor::Transparency)) &&
+                    !IsWindowVisible(GetDlgItem(editor, Editor::IconSize)), "Dock navigation lost material page");
         }
         const auto compare = GetDlgItem(editor, Editor::Compare);
         post(compare, BM_CLICK, 0);
-        app.wait([&] { return app.showing(initial); }, "compare did not reveal the original");
+        app.wait([&] { return app.showing(initial) && (!dock || app.layout(false)); },
+                 "compare did not reveal the original");
         post(compare, BM_CLICK, 0);
-        app.wait([&] { return app.showing(first); }, "compare discarded the pending preview");
+        app.wait([&] { return app.showing(first) && (!dock || app.layout(true)); },
+                 "compare discarded the pending preview");
         require(!fs::exists(profile), "preview wrote the profile");
         // The first close asks whether to discard. It must leave the draft active.
         send(editor, WM_CLOSE);
         require(IsWindowVisible(editor) && app.showing(first), "dirty close skipped confirmation");
         post(editor, WM_KEYDOWN, VK_ESCAPE);
-        app.wait([&] { return !app.visible(Editor::className) && app.showing(initial); },
+        app.wait([&] { return !app.visible(Editor::className) && app.showing(initial) && (!dock || app.layout(false)); },
                  "Escape failed to restore the original");
         require(!fs::exists(profile), "cancel wrote the profile");
 
         editor = app.open(initial);
         app.preview(editor, first);
+        if (dock) app.customize(editor, false);
         post(GetDlgItem(editor, Editor::Apply), BM_CLICK, 0);
         app.wait([&] {
             if (app.visible(Editor::className) || !app.showing(first)) return false;
@@ -220,29 +291,46 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
             return saved.find("\"profiles\"") != std::string::npos &&
                    saved.find("\"transparency\": 0.625") != std::string::npos;
         }, "first Apply did not commit JSON and close the editor");
+        if (dock) {
+            require(app.layout(true) && saved.find("\"version\": 2") != std::string::npos &&
+                    saved.find("\"intensity\": 68") != std::string::npos &&
+                    saved.find("\"visibility\": 0") != std::string::npos, "Dock settings missing in v2");
+        }
 
         editor = app.open(first);
         app.preview(editor, second);
+        if (dock) app.resetDock(editor);
         post(GetDlgItem(editor, Editor::Undo), BM_CLICK, 0);
-        app.wait([&] { return app.showing(first); }, "editor undo did not restore the last commit");
+        app.wait([&] { return app.showing(first) && (!dock || app.layout(true)); },
+                 "editor undo did not restore the last commit");
         require(readProfile(profile) == saved, "editor undo changed the profile");
+        if (dock) send(GetDlgItem(editor, Editor::MaterialPage), BM_CLICK);
         app.preview(editor, second);
+        if (dock) {
+            app.resetDock(editor);
+            send(GetDlgItem(editor, Editor::Avoid), BM_CLICK);
+        }
         post(GetDlgItem(editor, Editor::Apply), BM_CLICK, 0);
         app.wait([&] {
+            const auto updated = readProfile(profile);
             return !app.visible(Editor::className) && app.showing(second) &&
-                   readProfile(profile).find("\"transparency\": 0.75") != std::string::npos;
+                   updated.find("\"transparency\": 0.75") != std::string::npos &&
+                   (!dock || (app.layout(false) && updated.find("\"visibility\": 2") != std::string::npos));
         }, "second Apply did not update JSON");
         post(app.panel, WM_KEYDOWN, VK_F3);
-        app.wait([&] { return app.showing(first) && readProfile(profile) == saved; },
+        app.wait([&] { return app.showing(first) && (!dock || app.layout(true)) && readProfile(profile) == saved; },
                  "F3 did not revert both the material and JSON");
         app.close();
     }
     {
         Host app(exe, dock);
         app.start(first);
+        if (dock) app.wait([&] { return app.layout(true); }, "restart did not restore the right-aligned Dock");
         auto editor = app.open(first);
         app.preview(editor, second);
+        if (dock) app.resetDock(editor);
         checkFailedSave(app, editor, profile, saved, first);
+        if (dock) app.wait([&] { return app.layout(true); }, "writer lock did not roll back the Dock preview");
         editor = app.open(first);
         app.preview(editor, second);
         post(dock ? GetDlgItem(editor, Editor::Transparency) : app.panel, WM_KEYDOWN, '3');
@@ -253,7 +341,21 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
                    GetLayeredWindowAttributes(app.panel, nullptr, &alpha, nullptr) && alpha == 255 &&
                    (!GetWindowDisplayAffinity(app.panel, &affinity) || affinity == WDA_NONE);
         }, "stop did not dismiss the editor and retire the synthetic session");
-        send(app.panel, WM_KEYDOWN, VK_F2);
+        require(readProfile(profile) == saved, "stopping the preview saved an unapplied draft");
+        if (dock) {
+            editor = app.open(0, true);
+            app.resetDock(editor);
+            require(!app.visible(app.surface) && readProfile(profile) == saved, "solid preview acquired capture or saved");
+            post(GetDlgItem(editor, Editor::Apply), BM_CLICK, 0);
+            app.wait([&] {
+                const auto updated = readProfile(profile);
+                return !app.visible(Editor::className) && app.layout(false) &&
+                       updated.find("\"icon_dip\": 44") != std::string::npos &&
+                       updated.find("\"transparency\": 0.625") != std::string::npos;
+            }, "solid settings did not preserve committed optics");
+        } else {
+            send(app.panel, WM_KEYDOWN, VK_F2);
+        }
         // Cover two scheduled state checks so a deferred restart cannot
         // pass simply because the stop handler hid its windows immediately.
         const auto until = GetTickCount64() + 500;
@@ -263,11 +365,12 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
             return GetTickCount64() >= until;
         }, "solid mode check timed out");
         app.close();
-        require(readProfile(profile) == saved, "stopping the preview saved an unapplied draft");
+        if (!dock) require(readProfile(profile) == saved, "solid Glass changed saved optics");
     }
     {
         Host app(exe, dock);
         app.start(first);
+        if (dock) app.wait([&] { return app.layout(false); }, "solid layout change did not survive restart");
         post(app.panel, WM_KEYDOWN, '2');
         app.wait([&] { return app.showing(670); }, "could not switch to the separate frost preset");
         auto editor = app.open(670);
@@ -298,7 +401,7 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
 
 int wmain(int argc, wchar_t** argv)
 {
-    if (argc != 4) return 2;
+    if (argc != 5) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
@@ -307,7 +410,8 @@ int wmain(int argc, wchar_t** argv)
         require(fs::create_directory(root) && SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()),
                 "could not isolate material profiles");
         const auto settings = root / L"Vitra";
-        run(argv[1], true, settings, argv[3]);
+        run(argv[1], true, settings, argv[3], argv[4]);
+        std::puts("Unified settings: joint preview, layout rollback, visibility, restart and solid editing passed");
         std::puts("Dock material preview, compare, cancel, apply, undo, restart, failed save and stop passed");
         run(argv[2], false, settings, argv[3]);
         std::puts("Glass material preview, compare, cancel, apply, undo, restart, failed save and stop passed");

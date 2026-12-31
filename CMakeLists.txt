@@ -186,7 +186,8 @@ if(BUILD_TESTING)
     add_test(NAME material.window COMMAND vitra_material_window
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe"
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraGlassSynthetic.exe"
-        "${CMAKE_BINARY_DIR}/material-preview.bmp")
+        "${CMAKE_BINARY_DIR}/material-preview.bmp"
+        "${CMAKE_BINARY_DIR}/settings-preview.bmp")
     set_tests_properties(material.window PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
     set_tests_properties(desktop.wgc_window PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
     set_tests_properties(demo.window demo.composition desktop.window desktop.wgc_window host.protocol

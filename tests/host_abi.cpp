@@ -120,6 +120,51 @@ void visibilityProtocol()
     std::puts("Dock activity: coalesced transitions, unchanged samples=50 idle events=0");
 }
 
+void settingsProtocol()
+{
+    VgHost host;
+    VgDockStyle style = VG_DOCK_STYLE_DEFAULT;
+    VgCmd cmd{sizeof(VgCmd), VG_APPLY, 1, 1, 0, VG_CLEAR, .9f, .1f, 12.f, .8f, .2f, 27.f, 21.f};
+    require(vg_dock_style(&host, &style) == VG_INVALID && vg_settings_submit(&host, &cmd, &style) == VG_INVALID,
+            "non-Dock host accepted a layout");
+    host.dock = std::make_unique<VgHost::Dock>();
+    require(vg_dock_style(&host, &style) == VG_OK && host.takeStyle()->icon_dip == 44 && !host.takeStyle(),
+            "invalid startup style delivery");
+    style.visibility = VG_DOCK_AUTO;
+    host.publish(1, VG_SOLID, VG_MANUAL);
+    VgEvent event{sizeof(VgEvent)};
+    require(host.poll(0, event) == VG_OK && host.editMaterial(VG_EDIT_PREVIEW, cmd, &style) &&
+            host.poll(0, event) == VG_OK && event.kind == VG_MATERIAL, "solid Dock could not edit layout");
+    VgCmd out{sizeof(VgCmd)};
+    VgDockStyle input{};
+    require(vg_settings_read(&host, event.seq, &out, &input) == VG_OK && input.visibility == VG_DOCK_AUTO &&
+            host.dock->visibility.mode() == VG_DOCK_FLOAT, "preview changed the saved visibility");
+    cmd.op = VG_SYNC;
+    cmd.flags = VG_ALLOW | VG_RESUME;
+    require(vg_settings_submit(&host, &cmd, &style) == VG_INVALID, "settings could request capture");
+    cmd.op = VG_PREVIEW;
+    cmd.flags = 0;
+    for (auto bad : {VgDockStyle{3, 44, 18, 12, 100, 0}, VgDockStyle{0, 65, 18, 12, 100, 0},
+                     VgDockStyle{0, 44, 7, 12, 100, 0}, VgDockStyle{0, 44, 18, 49, 100, 0},
+                     VgDockStyle{0, 44, 18, 12, 101, 0}, VgDockStyle{0, 44, 18, 12, 100, 3}}) {
+        require(vg_settings_submit(&host, &cmd, &bad) == VG_INVALID &&
+                vg_dock_style(&host, &bad) == VG_INVALID, "invalid style crossed ABI");
+    }
+    require(vg_settings_submit(&host, &cmd, &style) == VG_OK, "first settings preview");
+    ++cmd.seq;
+    style.icon_dip = 52;
+    cmd.blur = .27f;
+    require(vg_settings_submit(&host, &cmd, &style) == VG_OK, "second settings preview");
+    std::optional<VgDockStyle> delivered;
+    const auto latest = host.next(&delivered);
+    require(latest && latest->seq == 2 && latest->blur == .27f && delivered && delivered->icon_dip == 52 &&
+            !host.next(), "optics and geometry did not coalesce together");
+    host.publish(2, VG_HIDDEN, VG_LOCKED);
+    require(!host.editMaterial(VG_EDIT_APPLY, cmd, &style) &&
+            vg_settings_submit(&host, &cmd, &style) == VG_EXPIRED, "lock accepted stale settings");
+    std::puts("Settings ABI: validation, paired previews, solid editing and lock passed");
+}
+
 void materialProtocol()
 {
     // Drive the editor side directly, then consume its messages through the C ABI.
@@ -359,6 +404,7 @@ int main()
     try {
         cycleProtocol();
         visibilityProtocol();
+        settingsProtocol();
         materialProtocol();
         require(vg_create(VG_ABI_VERSION + 1, &host) == VG_VERSION && !host, "ABI version mismatch");
         VgDockScene scene{sizeof(VgDockScene), VG_DOCK_VERSION, 1};

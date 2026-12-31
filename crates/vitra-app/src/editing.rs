@@ -1,10 +1,11 @@
-//! Optical edits have no capture privileges. The UI posts value snapshots,
+//! Settings edits have no capture privileges. The UI posts value snapshots,
 //! the controller owns the file transaction, and presentation is the commit fence.
-use crate::materials::{Draft, Profiles, Store};
+use crate::materials::{DockStyle, Draft, Profiles, Store};
 use crate::{encode, sys, Action, Command, Controller, Mode, Preset};
 
 struct Pending {
     ticket: u64,
+    mode: Mode,
     request: Command,
     original: Preset,
     reason: u32,
@@ -16,6 +17,24 @@ pub(crate) struct Editor {
     pub saved: Profiles,
     undo: Option<Profiles>,
     pending: Option<Pending>,
+}
+
+impl From<DockStyle> for sys::VgDockStyle {
+    fn from(s: DockStyle) -> Self {
+        Self {
+            alignment: s.alignment, icon_dip: s.icon_dip, spacing: s.spacing,
+            margin: s.margin, intensity: s.intensity, visibility: s.visibility,
+        }
+    }
+}
+
+impl From<sys::VgDockStyle> for DockStyle {
+    fn from(s: sys::VgDockStyle) -> Self {
+        Self {
+            alignment: s.alignment, icon_dip: s.icon_dip, spacing: s.spacing,
+            margin: s.margin, intensity: s.intensity, visibility: s.visibility,
+        }
+    }
 }
 
 fn edited(mut profiles: Profiles, preset: Preset, values: sys::VgCmd) -> Option<Profiles> {
@@ -36,6 +55,9 @@ impl Editor {
         let cmd = |preset| encode(Command { seq: 1, epoch: 0, action: Action::Apply, preset }, &defaults);
         host.material_defaults(cmd(Preset::Clear)?, cmd(Preset::Frost)?)?;
         let (store, saved) = Store::open(dock);
+        if let Some(style) = saved.dock {
+            host.saved_style(style.into())?;
+        }
         Ok(Self { store, saved, undo: None, pending: None })
     }
 
@@ -48,7 +70,7 @@ impl Editor {
     }
 
     pub fn state(&mut self, epoch: u64, mode: Mode) {
-        if self.pending.as_ref().is_some_and(|p| p.request.epoch != epoch || mode != Mode::Live) {
+        if self.pending.as_ref().is_some_and(|p| p.request.epoch != epoch || mode != p.mode) {
             self.pending = None; // Drop the draft and writer lock on session revocation.
         }
     }
@@ -56,7 +78,7 @@ impl Editor {
     pub fn handle(
         &mut self, host: &mut sys::Host, controller: &mut Controller, event: sys::VgEvent,
     ) -> Result<(), i32> {
-        let values = match host.material_read(event.seq) {
+        let (values, style) = match host.settings_read(event.seq) {
             Ok(values) => values,
             Err(sys::VG_EXPIRED) => return Ok(()),
             Err(code) => return Err(code),
@@ -66,21 +88,35 @@ impl Editor {
             sys::VG_FROST => Preset::Frost,
             _ => return Err(sys::VG_INVALID),
         };
-        let Some(mut request) = controller.material_command(event.epoch, original) else {
+        let mode = crate::mode(event);
+        let dock = self.saved.dock.is_some();
+        let Some(mut request) = controller.settings_command(event.epoch, original, dock) else {
             return host.material_finish(event.seq, false);
+        };
+        let draft = || {
+            let mut next = self.saved;
+            if let Some(dock) = &mut next.dock {
+                *dock = style.into();
+            }
+            if mode == Mode::Live && event.reason != sys::VG_EDIT_VISIBILITY {
+                edited(next, original, values)
+            } else {
+                // Solid Dock edits must not replace saved optics or select a preset.
+                next.valid().then_some(next)
+            }
         };
         let next = match event.reason {
             sys::VG_EDIT_PREVIEW => {
-                let Some(next) = edited(self.saved, original, values) else { return Ok(()) };
+                let Some(next) = draft() else { return Ok(()) };
                 let mut cmd = encode(request, &next)?;
                 cmd.op = sys::VG_PREVIEW;
-                return match host.submit(cmd) {
+                return match host.submit_settings(cmd, next.dock.map(Into::into)) {
                     Err(sys::VG_EXPIRED | sys::VG_BUSY) => Ok(()),
                     result => result,
                 };
             }
             sys::VG_EDIT_CANCEL => None,
-            sys::VG_EDIT_APPLY => edited(self.saved, original, values),
+            sys::VG_EDIT_APPLY | sys::VG_EDIT_VISIBILITY => draft(),
             sys::VG_EDIT_UNDO => match self.undo {
                 Some(previous) => Some(previous),
                 None => return host.material_finish(event.seq, false),
@@ -91,14 +127,16 @@ impl Editor {
         // for restoration of the actual frame before displaying the error.
         let write = next.and_then(|n| self.store.stage(&self.saved, &n).ok().map(|d| (n, d)));
         if let Some((target, _)) = &write {
-            request.preset = target.selected;
+            if event.reason != sys::VG_EDIT_VISIBILITY {
+                request.preset = target.selected;
+            }
         }
-        self.submit(host, Pending { ticket: event.seq, request, original, reason: event.reason, write })
+        self.submit(host, Pending { ticket: event.seq, mode, request, original, reason: event.reason, write })
     }
 
     fn submit(&mut self, host: &mut sys::Host, pending: Pending) -> Result<(), i32> {
         let target = pending.write.as_ref().map_or(&self.saved, |(n, _)| n);
-        match host.submit(encode(pending.request, target)?) {
+        match host.submit_settings(encode(pending.request, target)?, target.dock.map(Into::into)) {
             Ok(()) => {
                 self.pending = Some(pending);
                 Ok(())
@@ -116,7 +154,7 @@ impl Editor {
         }
         let mut pending = self.pending.take().unwrap();
         if event.kind != sys::VG_APPLIED || event.epoch != pending.request.epoch
-            || crate::mode(event) != Mode::Live
+            || crate::mode(event) != pending.mode
         {
             return host.material_finish(pending.ticket, false);
         }
@@ -126,7 +164,7 @@ impl Editor {
         if draft.commit().is_err() {
             // Disk replacement can still fail after a successful render.
             // Re-submit the last committed optics with a fresh sequence.
-            let Some(request) = controller.material_command(event.epoch, pending.original) else {
+            let Some(request) = controller.settings_command(event.epoch, pending.original, self.saved.dock.is_some()) else {
                 return host.material_finish(pending.ticket, false);
             };
             pending.request = request;
@@ -138,6 +176,10 @@ impl Editor {
             self.undo = Some(self.saved);
         }
         self.saved = next;
+        if let Some(style) = next.dock {
+            // Only a committed change may retract the Dock or change its restore point.
+            host.saved_style(style.into())?;
+        }
         host.material_finish(pending.ticket, true)
     }
 }
@@ -145,6 +187,25 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solid_settings_are_dock_only_and_never_resume_capture() {
+        let mut controller = Controller::new(true);
+        controller.state(1, Mode::Solid);
+        controller.accepted();
+        controller.receipt(1);
+        for mode in [Mode::Solid, Mode::Paused, Mode::Changing, Mode::Blocked] {
+            controller.state(2, mode);
+            assert!(controller.material_command(2, Preset::Clear).is_none());
+            let request = controller.settings_command(2, Preset::Clear, true);
+            if matches!(mode, Mode::Solid | Mode::Paused) {
+                let cmd = encode(request.unwrap(), &Profiles::defaults(true)).unwrap();
+                assert_eq!((cmd.op, cmd.flags), (sys::VG_APPLY, 0));
+            } else {
+                assert!(request.is_none());
+            }
+        }
+    }
 
     #[test]
     fn edits_share_sequence_but_cannot_resume_or_replace_consent() {

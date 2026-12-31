@@ -24,9 +24,14 @@ inline CaptureArea captureArea(const Geometry& g, SIZE extent)
     view.top &= ~63L;
     view.right = std::min(screen.right, (view.right + 127L) & ~63L);
     view.bottom = std::min(screen.bottom, (view.bottom + 127L) & ~63L);
-    // Any Dock page or pin count can be exposed on a static desktop. Keep
-    // those columns current. A freely movable lens may need any source pixel.
-    return {g.dock ? RECT{0, view.top, extent.cx, view.bottom} : screen, view};
+    if (!g.dock) return {screen, view};
+    // On a static desktop WGC may not issue a new frame during a preview.
+    // Cover every horizontal alignment, the tallest body (36 + 64 DIP),
+    // largest bottom gap (48 DIP), and the lens shadow (18 DIP).
+    const float dpi = std::max(g.workScale, g.scale);
+    const auto reach = std::lround(100 * dpi) + std::lround(48 * dpi) + std::lround(18 * dpi);
+    const auto top = std::max(0L, g.area.bottom - reach - pad - 64) & ~63L;
+    return {RECT{0, std::min(top, view.top), extent.cx, extent.cy}, view};
 }
 
 inline VgArea asArea(RECT bounds)

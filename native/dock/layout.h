@@ -10,11 +10,9 @@
 namespace vitra::dock::layout {
 
 // Units are DIPs until a window, anchor or tile is placed in physical pixels.
-constexpr float padding = 16, pitch = 62, menuWidth = 60;
-constexpr float ends = 2 * padding + menuWidth, margin = 12;
-constexpr float body = 80, overlay = 154, baseline = 41;
-constexpr float iconSize = 44, maxIconSize = 60;
-constexpr float iconBottom = body - baseline + iconSize / 2;
+constexpr float padding = 16, menuWidth = 60;
+constexpr float ends = 2 * padding + menuWidth, sideInset = 12;
+constexpr float pitch = DockMetrics{}.pitch(), iconSize = DockMetrics{}.icon, maxIconSize = DockMetrics{}.peak();
 constexpr float menuInset = 40, dividerInset = menuInset + menuWidth / 2;
 
 struct Placement {
@@ -32,12 +30,14 @@ inline int pageStart(int start, int slots, int total, int direction)
     return first;
 }
 
-inline LONG overlayHeight(float dpi)
+inline LONG overlayHeight(float dpi, const DockMetrics& m = {})
 {
-    return std::max(1L, std::lround(overlay * dpi));
+    return std::max(1L, std::lround(m.overlay() * dpi));
 }
 
-inline Placement place(RECT work, float scale, int total, int start)
+// MacDock e625164 src/dock/layout.rs (MIT), Copyright (c) 2026 Jayson
+// Christopher Lim. Adapt the size, zoom and edge inset to Vitra's paged row.
+inline Placement place(RECT work, float scale, int total, int start, const DockMetrics& m = {})
 {
     if (total <= 0 || work.right <= work.left || work.bottom <= work.top) return {};
     const atrium::EdgeFrame frame(atrium::BarEdge::Bottom, work);
@@ -45,8 +45,8 @@ inline Placement place(RECT work, float scale, int total, int start)
     Placement result;
     // Even on a narrow desktop, leave room for one application and the menu.
     if (!std::isfinite(scale) || scale <= 0) scale = 1;
-    result.dpi = std::min({scale, frame.Along() / (ends + pitch), frame.Across() / (overlay + margin)});
-    const float capacity = (frame.Along() / result.dpi - ends - 2 * margin) / pitch;
+    result.dpi = std::min({scale, frame.Along() / (ends + m.pitch()), frame.Across() / (m.overlay() + m.bottomGap)});
+    const float capacity = (frame.Along() / result.dpi - ends - 2 * sideInset) / m.pitch();
     result.slots = int(std::clamp(capacity, 1.f, float(motion::HoverRow::capacity)));
     result.start = pageStart(start, result.slots, total, 0);
     result.count = std::min(result.slots, total - result.start);
@@ -58,17 +58,22 @@ inline Placement place(RECT work, float scale, int total, int start)
     p.monitor = p.work = work;
     p.anchorToMonitor = false;
     p.ownReserve = 0;
-    p.winW = std::max(1L, std::lround((ends + pitch * result.count) * result.dpi));
-    p.winH = p.barH = std::max(1L, std::lround(body * result.dpi));
-    p.margin = std::lround(margin * result.dpi);
+    p.winW = std::max(1L, std::lround((ends + m.pitch() * result.count) * result.dpi));
+    p.winH = p.barH = std::max(1L, std::lround(m.body() * result.dpi));
+    p.margin = std::lround(m.bottomGap * result.dpi);
     result.panel = atrium::PlaceBarWindow(p);
+    if (m.alignment) {
+        const LONG inset = std::min(std::lround(sideInset * result.dpi), (work.right - work.left - p.winW) / 2);
+        const LONG x = m.alignment == 1 ? work.left + inset : work.right - inset - p.winW;
+        OffsetRect(&result.panel, x - result.panel.left, 0);
+    }
     return result;
 }
 
 // Always sample the wave on the resting grid so icons never chase the mouse.
-inline float centerX(int index, int count, int width, float dpi)
+inline float centerX(int index, int count, int width, float dpi, const DockMetrics& m = {})
 {
-    return index == count ? width - menuInset * dpi : (padding + pitch * (index + .5f)) * dpi;
+    return index == count ? width - menuInset * dpi : (padding + m.pitch() * (index + .5f)) * dpi;
 }
 
 inline int hit(POINT client, const Art& art, float dpi)
@@ -76,13 +81,14 @@ inline int hit(POINT client, const Art& art, float dpi)
     const int count = int(art.tiles.size());
     if (!std::isfinite(dpi) || dpi <= 0) return -1;
     const float x = client.x / dpi, y = client.y / dpi;
-    if (x < 10 || x > ends + pitch * count - 10 || y < 0 || y >= body - 2) return -1;
+    const auto& m = art.metrics;
+    if (x < 10 || x > ends + m.pitch() * count - 10 || y < 0 || y >= m.body() - 2) return -1;
     if (art.row.tiles().size() == art.tiles.size()) {
         if (const int i = art.row.hit(x, y); i >= 0) return i;
     }
     // Preserve the larger button targets in the gaps, on running markers,
     // and while collapsing the wave for drag and drop.
-    return std::clamp(int((x - padding) / pitch), 0, count);
+    return std::clamp(int((x - padding) / m.pitch()), 0, count);
 }
 
 inline POINT menuAnchor(RECT panel, int index, const Art& art, float dpi)
@@ -95,6 +101,7 @@ inline POINT menuAnchor(RECT panel, int index, const Art& art, float dpi)
 // inset and let the same spring finish pressing or rebound on release.
 inline void setPressed(Art& art, int index, bool reduced)
 {
+    reduced = reduced || !art.metrics.strength;
     if (index >= 0) {
         if (reduced) art.pressDepth = {1, 0};
         else if (art.released != index || art.pressDepth.value < .25f) art.pressDepth = {.25f, 0};
@@ -125,12 +132,14 @@ inline bool stepSpring(lume::platform::windows::DockSpring& spring, float goal, 
 inline bool advance(Art& art, float dpi, std::optional<double> pointerX, double elapsedMs,
                     bool reduced, bool snap = false)
 {
+    const auto& m = art.metrics;
+    reduced = reduced || !m.strength;
     const auto count = int(art.tiles.size());
     const int hot = reduced ? -1 : (art.hovered >= 0 ? art.hovered : art.focused);
     const bool dragging = art.pressed >= 0 && art.pressed != art.hovered;
     const bool immediate = snap || reduced;
-    constexpr motion::Grid grid{padding + pitch / 2, iconBottom, iconSize, pitch,
-                                double(maxIconSize) / iconSize, motion::Curve::MacDock, true};
+    const motion::Grid grid{padding + m.pitch() / 2, m.body() - m.baseline() + m.icon / 2,
+                            m.icon, m.pitch(), double(m.peak()) / m.icon, motion::Curve::MacDock, true};
     std::optional<double> focus;
     if (hot >= 0 && hot < count) {
         focus = grid.firstCenter + grid.pitch * hot;
@@ -141,10 +150,11 @@ inline bool advance(Art& art, float dpi, std::optional<double> pointerX, double 
     const bool moving = art.row.advance(grid, art.tiles.size(), focus, ms / 1000., immediate, dragging);
     using namespace lume::platform::windows;
     const float dt = float(ms / 1000.);
-    const bool menu = stepSpring(art.menuZoom, !dragging && hot == count ? 1.f : 0.f, dt,
+    const bool menu = stepSpring(art.menuZoom, !dragging && hot == count ? m.strength : 0.f, dt,
                                  MagnifyOmega, MagnifyZeta, immediate || dragging);
     const bool down = art.pressed >= 0;
-    const bool pressing = stepSpring(art.pressDepth, down ? 1.f : 0.f, dt,
+    const float depth = reduced ? 1.f : .25f + .75f * m.strength;
+    const bool pressing = stepSpring(art.pressDepth, down ? depth : 0.f, dt,
                                     SlideOmega * (down ? 2.5f : 1.5f), SlideZeta, immediate || dragging);
     if (!down && !pressing) art.released = -1;
     art.trackPixels(dpi);
