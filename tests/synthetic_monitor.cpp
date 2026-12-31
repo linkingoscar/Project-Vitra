@@ -115,6 +115,12 @@ bool dockPointer(HWND input, POINT& point)
     return true;
 }
 
+void observeBinding(HWND input, BindingOutcome outcome)
+{
+    if (GetPropW(input, L"TestBindingTrace"))
+        SetPropW(input, L"TestBindingOutcome", reinterpret_cast<HANDLE>(UINT_PTR(outcome)));
+}
+
 // Only synthetic, opt-in diagnostics. Never export a title, PID or HWND.
 void observePreview(HWND input, PreviewStep step, INT_PTR value)
 {

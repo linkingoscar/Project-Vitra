@@ -146,13 +146,17 @@ void Bar::reviewRepair(uint64_t id, const Launch& before, const Launch& after, c
     const auto text = L"替换「" + before.label + L"」的启动绑定？位置不变，不会启动应用。\n\n原绑定\n" +
         describe(before) + L"\n\n新绑定（" + evidence + L"）\n" + describe(after);
     dialog = true;
-    const bool accepted = confirmPin(input, text);
+    const bool accepted = reviewBinding(input, text, L"琉境 · 修复启动绑定");
     dialog = false;
-    if (!accepted || !toolAllowed(serial)) return;
+    if (!toolAllowed(serial)) return;
+    if (!accepted) { observeBinding(input, BindingOutcome::Cancelled); return; }
     runTool([id, before, after]() -> ToolReply {
         const auto current = after.target.empty() ? packagedLaunch(after.source) : resolveLaunch(after.source);
         if (!current || !exact(*current, after))
-            return [](Bar& b) { b.notice(L"确认后目标已变化，未替换绑定"); };
+            return [](Bar& b) {
+                b.notice(L"确认后目标已变化，未替换绑定");
+                observeBinding(b.input, BindingOutcome::Stale);
+            };
         return [id, before, after](Bar& b) {
             VgDockPin from{}, to{};
             if (b.pins.contains(id) && exact(before, b.pins.at(id)) &&

@@ -256,11 +256,13 @@ bool Bar::sync(bool poll)
     if (next->reserved == VG_DOCK_ROLLBACK) {
         adding = 0;
         notice(L"固定列表未保存，已还原");
+        observeBinding(input, BindingOutcome::Failed);
     }
     if (pending && next->revision == last.revision) PostMessageW(input, resumeCycle, 0, 0);
     // A focus change can change the next token without moving any tile.
     // Avoid rebuilding pins, regions and glass surfaces for these updates.
-    bool same = !host.takeBindingChange() && scene.count == next->count;
+    const bool bindingChanged = host.takeBindingChange();
+    bool same = !bindingChanged && scene.count == next->count;
     for (uint32_t i = 0; same && i < next->count; ++i) {
         const auto& a = scene.items[i];
         const auto& b = next->items[i];
@@ -304,6 +306,10 @@ bool Bar::sync(bool poll)
         for (uint32_t i = 0; i < scene.count; ++i)
             if (scene.items[i].app == adding) requestedPage = int(i);
         adding = 0;
+    }
+    if (bindingChanged) {
+        notice(L"启动绑定已更新 · 固定顺序不变");
+        observeBinding(input, BindingOutcome::Saved);
     }
     return true;
 }

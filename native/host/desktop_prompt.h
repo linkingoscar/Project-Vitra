@@ -11,6 +11,14 @@ CaptureGrant confirmCapture(HWND input);
 std::wstring pickProgram(HWND input, bool icon = false);
 bool confirmIcon(HWND input, HICON image, const std::wstring& name, const std::wstring& path);
 bool confirmPin(HWND input, const std::wstring& review);
+// The repair fixture drives the same default-No dialog as the product.
+inline bool reviewBinding(HWND input, const std::wstring& review, const wchar_t* title)
+{
+    return MessageBoxW(input, review.c_str(), title,
+                       MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST) == IDYES;
+}
+enum class BindingOutcome : UINT_PTR { Cancelled = 1, Stale, Saved, Failed };
+void observeBinding(HWND input, BindingOutcome outcome);
 // Synthetic tests can exercise edge reveal without moving the system cursor.
 bool dockPointer(HWND input, POINT& point);
 bool scriptedDockMotion(HWND input);

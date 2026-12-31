@@ -4,6 +4,7 @@
 #include <wincrypt.h>
 #include <dpapi.h>
 #include <dwmapi.h>
+#include "dock_pin_fixture.h"
 #include "dock_fixture_model.h"
 #include "material_editor.h"
 
@@ -51,15 +52,7 @@ std::string profileBytes(bool grouped, fs::path& cleanup)
         record.append(field);
         record.push_back('\0');
     }
-    BYTE purpose[] = "Vitra:Dock:2";
-    DATA_BLOB entropy{sizeof(purpose) - 1, purpose};
-    DATA_BLOB data{static_cast<DWORD>(record.size()), reinterpret_cast<BYTE*>(record.data())}, cipher{};
-    require(CryptProtectData(&data, nullptr, &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &cipher),
-            "could not protect fixture profile");
-    std::string result("VITRA2\0", 7);
-    result.append(reinterpret_cast<const char*>(cipher.pbData), cipher.cbData);
-    LocalFree(cipher.pbData);
-    return result;
+    return dock_fixture::profileData(std::move(record));
 }
 
 struct Profile {

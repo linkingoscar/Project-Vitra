@@ -1,11 +1,7 @@
 // The only process launched here is a second copy of this test executable.
+#include "shortcut_fixture.h"
 #include "launch.h"
 
-#include <shlobj.h>
-#include <shobjidl.h>
-#include <propsys.h>
-#include <propkey.h>
-#include <wrl/client.h>
 
 #include <cstdio>
 #include <filesystem>
@@ -14,7 +10,6 @@
 
 namespace {
 using namespace vitra::dock;
-using Microsoft::WRL::ComPtr;
 namespace fs = std::filesystem;
 
 void require(bool condition, const char* message)
@@ -36,26 +31,7 @@ struct Fixture {
 
 void shortcut(const Fixture& fixture, const std::wstring& target, const std::wstring& args, bool elevated = false)
 {
-    ComPtr<IShellLinkW> link;
-    require(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
-                                       IID_PPV_ARGS(link.GetAddressOf()))) &&
-            SUCCEEDED(link->SetPath(target.c_str())) && SUCCEEDED(link->SetArguments(args.c_str())) &&
-            SUCCEEDED(link->SetWorkingDirectory(fixture.directory.c_str())), "cannot set link fields");
-    ComPtr<IPropertyStore> store;
-    PROPVARIANT model{};
-    wchar_t name[] = L"Vitra.Launch.Fixture";
-    model.vt = VT_LPWSTR;
-    model.pwszVal = name;
-    require(SUCCEEDED(link.As(&store)) && SUCCEEDED(store->SetValue(PKEY_AppUserModel_ID, model)),
-            "cannot set shortcut app ID");
-    if (elevated) {
-        ComPtr<IShellLinkDataList> data;
-        DWORD flags{};
-        require(SUCCEEDED(link.As(&data)) && SUCCEEDED(data->GetFlags(&flags)) &&
-                SUCCEEDED(data->SetFlags(flags | SLDF_RUNAS_USER)), "cannot mark link for elevation");
-    }
-    ComPtr<IPersistFile> file;
-    require(SUCCEEDED(link.As(&file)) && SUCCEEDED(file->Save(fixture.source.c_str(), TRUE)), "cannot save link");
+    dock_fixture::shortcut(fixture.source, fixture.directory, target, args, elevated);
 }
 
 int child(const std::wstring& token, std::wstring_view arg)
