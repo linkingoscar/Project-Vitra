@@ -549,7 +549,7 @@ void Bar::advanceFrame(double now)
             cancelEffects();
         else {
             effects.tick();
-            if (!effects.active()) KillTimer(input, effectClock);
+            if (!effects.active()) cancelEffects();
         }
     }
     if (fading) PostMessageW(input, visibilityFrame, 0, 0);
@@ -988,6 +988,8 @@ RECT Bar::screenTile(int index) const
 
 void Bar::cancelEffects()
 {
+    ++previewSerial;
+    previewSession = {};
     KillTimer(input, previewDelay);
     KillTimer(input, effectClock);
     effects.close();
@@ -996,15 +998,33 @@ void Bar::cancelEffects()
 void Bar::previewWindows()
 {
     const int index = art.hovered;
-    if (behavior != 2 || presenting || dialog || !tracking || index < 0 || index >= count() ||
-        IsWindowVisible(menu.window) || launcherPanel.visible() || settingsCenter.visible() || art.pressed >= 0) return;
+    const auto allowed = [&] {
+        return behavior == 2 && !stopping && !presenting && !dialog && tracking &&
+               index >= 0 && index < count() && art.hovered == index && art.pressed < 0 &&
+               IsWindowVisible(input) && !IsIconic(input) && !IsWindowVisible(menu.window) &&
+               !launcherPanel.visible() && !settingsCenter.visible();
+    };
+    if (!allowed()) return;
+    const auto app = art.tiles[index].app;
+    const auto serial = ++previewSerial;
+    // Shell calls may pump cancellation or a newer hover. Retain captions
+    // only for the group being previewed, never in the cross-language ABI.
+    const auto windows = scan();
+    if (serial != previewSerial || !allowed() || art.tiles[index].app != app) return;
+    auto next = previewSnapshot(serial, app, windows, catalog.iconSources(app));
+    // E12's DWM entry point accepts only sources. Give it the full list so
+    // an unavailable thumbnail does not consume one of the four live slots.
     std::vector<IconSource> sources;
-    for (const auto& s : catalog.iconSources(art.tiles[index].app)) {
-        if (s.hwnd && catalog.resolve(s.token)) sources.push_back(s);
-        if (sources.size() == 4) break;
+    for (const auto& item : next.targets)
+        if (item.source) sources.push_back(*item.source);
+    if (sources.empty() || !effects.preview(input, sources, screenTile(index), art.metrics.edge, dpi, reduced))
+        return;
+    if (serial != previewSerial || !allowed() || art.tiles[index].app != app ||
+        !SetTimer(input, effectClock, 80, nullptr)) {
+        cancelEffects();
+        return;
     }
-    if (!sources.empty() && effects.preview(input, sources, screenTile(index), art.metrics.edge, dpi, reduced) &&
-        !SetTimer(input, effectClock, 80, nullptr)) cancelEffects();
+    previewSession = std::move(next);
 }
 
 void Bar::minimize(uint64_t token, int index)
@@ -1053,7 +1073,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             previewWindows();
         } else {
             effects.tick();
-            if (!effects.active()) KillTimer(input, effectClock);
+            if (!effects.active()) cancelEffects();
         }
         return 0;
     }
@@ -1105,10 +1125,21 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     if (msg == WM_SETTINGCHANGE) motionPreference();
     if ((!interactive || !IsWindowVisible(input)) && msg != WM_DESTROY) return {};
     switch (msg) {
-    case WindowEffects::selected:
-        if (!presenting && !stopping && behavior == 2 && effects.consumeSelection(w))
-            perform({L"", Action::Window, w});
+    case WindowEffects::selected: {
+        // E12 posts zero in lParam and proves the pending click in the
+        // current popup. A session-aware sender must match this opening.
+        const auto serial = previewSession.session;
+        if (!serial || (l && uint64_t(l) != serial) || serial != previewSerial ||
+            presenting || stopping || behavior != 2 || !effects.consumeSelection(w)) return 0;
+        auto selected = std::exchange(previewSession, {});
+        KillTimer(input, effectClock);
+        const auto current = catalog.resolve(w);
+        if (serial != previewSerial || presenting || stopping || dialog || !IsWindowVisible(input) ||
+            IsWindowVisible(menu.window) || launcherPanel.visible() || settingsCenter.visible()) return 0;
+        if (selected.accepts(serial, w, current)) perform({L"", Action::Window, w});
+        else { nextScan = 0; notice(L"窗口已变化，请重新选择"); }
         return 0;
+    }
     case afterActivation:
         // Refresh after returning to the pump. A cross-thread activation
         // may only have been queued when SetForegroundWindow returned.
