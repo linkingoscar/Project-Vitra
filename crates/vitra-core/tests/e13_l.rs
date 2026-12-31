@@ -45,7 +45,8 @@ fn acronyms_aliases_and_typo_tolerance_have_distinct_reasons() {
     assert_eq!(ranked(&["Chrome"], "chorme"), [(0, Transposed)]);
     assert!(ranked(&["Chromium"], "crh").is_empty());
     assert!(ranked(&["甲乙丙丁"], "甲丙乙丁").is_empty());
-    assert!(ranked(&["a--------b----c", "微信"], "abc").is_empty());
+    assert_eq!(ranked(&["a--------b----c"], "abc"), [(0, Initials)]);
+    assert!(ranked(&["axxxxxbxxc", "微信"], "abc").is_empty());
     assert!(ranked(&["微信"], "w").is_empty());
     assert!(ranked(&["微信"], "weixinn").is_empty());
 }
