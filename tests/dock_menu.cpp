@@ -120,15 +120,14 @@ LRESULT CALLBACK ownerProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     return DefWindowProcW(hwnd, msg, w, l);
 }
 
-void themePixels(Menu& menu)
+void themePixels(HWND window)
 {
     namespace theme = vitra::theme;
-    const auto window = menu.window;
     require(theme::resolve(2, false).panel == theme::resolve(0, true).panel &&
             theme::resolve(2, true).panel == theme::resolve(1, false).panel,
             "system setting overrode explicit mode or could not follow Explorer");
     RECT r{};
-    GetClientRect(window, &r);
+    require(GetClientRect(window, &r) && r.right >= 270 && r.bottom >= 116, "unexpected menu bounds");
     // Ask only our dummy command list to paint into a private 32-bit DIB.
     HDC dc = CreateCompatibleDC(nullptr);
     BITMAPINFO info{};
@@ -136,39 +135,65 @@ void themePixels(Menu& menu)
     void* pixels{};
     HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
     auto previous = SelectObject(dc, bitmap);
+    require(dc && bitmap && previous && pixels, "menu DIB unavailable");
+    const auto render = [&] {
+        SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+        require(GdiFlush() != FALSE, "menu DIB flush failed");
+    };
+    // Top-down 32-bit BI_RGB stores B,G,R,X. COLORREF expects R,G,B,0.
+    const auto pixel = [&](int x, int y) {
+        const auto& p = static_cast<const RGBQUAD*>(pixels)[y * r.right + x];
+        return RGB(p.rgbRed, p.rgbGreen, p.rgbBlue);
+    };
     const auto sample = [&](uint32_t mode) {
         theme::select(mode);
-        SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), 0);
-        return std::pair{GetPixel(dc, 170, 26), GetPixel(dc, 170, 62)};
+        render();
+        return std::pair{pixel(170, 26), pixel(170, 62)};
     };
     const auto day = sample(0);
     const auto night = sample(1);
     const auto restored = sample(0);
-    menu.show({{L"Tray · 托盘项已失效", Action::Tray, 91, false}, {L"重新读取", Action::Tray, 92},
-               {L"返回", Action::Tray, 93}}, 400, 540, {0, 0, 800, 600}, 1);
-    // Exercise the high-contrast paint branch in this UI thread only.
+    // Keep one captured opening. Compare the same physical status line
+    // before and after hover, including the thread-local contrast branch.
+    constexpr int yCenter = 8 + 2 * 36 + 18;
     const auto readable = [&](uint32_t mode, bool contrast) {
         theme::select(mode);
         if (contrast) theme::current.contrast = true;
-        SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), 0);
-        const auto background = GetPixel(dc, 170, 26);
-        if (theme::colors().contrast ? background != GetSysColor(COLOR_MENU)
-                                     : background == theme::colors().selection) return false;
-        // Match visible strokes, independent of the runner's font rasterizer.
-        for (int y = 10; y < 42; ++y)
-            for (int x = 16; x < 112; ++x) {
-                const auto pixel = GetPixel(dc, x, y);
-                if (pixel != CLR_INVALID && std::abs(theme::luminance(pixel) - theme::luminance(background)) > 55 &&
-                    (theme::colors().contrast || std::abs(GetRValue(pixel) - GetBValue(pixel)) < 20)) return true;
+        SendMessageW(window, WM_KEYDOWN, VK_HOME, 0);
+        render();
+        const auto idle = pixel(260, yCenter);
+        const auto highlight = pixel(170, 26);
+        SendMessageW(window, WM_MOUSEMOVE, 0, MAKELPARAM(30, yCenter));
+        render();
+        const auto background = pixel(260, yCenter);
+        const bool high = theme::colors().contrast;
+        const bool unlit = background == idle && background != highlight &&
+            background != (high ? GetSysColor(COLOR_HIGHLIGHT) : theme::colors().selection) &&
+            (!high || background == GetSysColor(COLOR_MENU));
+        unsigned strokes{};
+        double strongest{};
+        COLORREF ink{};
+        for (int y = yCenter - 16; y < yCenter + 16; ++y)
+            for (int x = 16; x < 160; ++x) {
+                const auto color = pixel(x, y);
+                const auto delta = std::abs(theme::luminance(color) - theme::luminance(background));
+                if (delta > strongest) { strongest = delta; ink = color; }
+                if (delta > 55 && (high || std::abs(GetRValue(color) - GetBValue(color)) < 20)) ++strokes;
             }
-        return false;
+        std::printf("Dock notice: mode=%u contrast=%d visible=%d background=%06lX idle=%06lX "
+                    "highlight=%06lX menu=%06lX ink=%06lX delta=%.1f strokes=%u unlit=%d (COLORREF)\n",
+                    mode, int(high), !!IsWindowVisible(window), background, idle, highlight,
+                    GetSysColor(COLOR_MENU), ink, strongest, strokes, int(unlit));
+        return IsWindowVisible(window) && unlit && strokes > 0;
     };
-    const bool notices = readable(0, false) && readable(1, false) && readable(0, true);
+    const bool light = readable(0, false);
+    const bool dark = readable(1, false);
+    const bool contrast = readable(0, true);
     theme::select(0);
     SelectObject(dc, previous);
     DeleteObject(bitmap);
     DeleteDC(dc);
-    require(notices, "status text unreadable or incorrectly highlighted");
+    require(light && dark && contrast, "status text unreadable or incorrectly highlighted");
     require(day == restored && day.first != CLR_INVALID && day.second != CLR_INVALID &&
             day.first != day.second && night.first != night.second, "missing selection or failure to restore palette");
     if (!theme::colors().contrast) {
@@ -203,7 +228,11 @@ void disabledRows(Menu& menu, HWND owner)
         require(selected == expected && chosen == id && !replayed && !IsWindowVisible(menu.window),
                 "navigation lost or redirected the chosen command");
     };
+    // A completed query replaces the waiting row while the menu owns capture.
+    menu.show({{L"正在读取托盘 · 取消", Action::Tray, 89}}, 400, 540, {0, 0, 800, 600}, 1);
+    require(GetCapture() == menu.window, "waiting menu lost capture");
     show();
+    require(IsWindowVisible(menu.window) && GetCapture() == menu.window, "tray reply lost capture");
     key(VK_RETURN);
     key(VK_SPACE);
     SendMessageW(owner, Menu::selected, lastTicket, 0);
@@ -286,8 +315,8 @@ void interaction()
     };
     const auto key = [&](WPARAM code) { SendMessageW(menu.window, WM_KEYDOWN, code, 0); };
     menu.show({{L"琉境设置…     F2", Action::MaterialEditor}, {L"演示模式     F4", Action::Presentation},
-               {L"退出", Action::Quit}}, 400, 540, {0, 0, 800, 600}, 1);
-    themePixels(menu);
+               {L"Tray · 托盘项已失效", Action::Tray, 91, false}}, 400, 540, {0, 0, 800, 600}, 1);
+    themePixels(menu.window);
     key(VK_F4);
     require(presentation == 1 && dismissed == 1 && !selected && !IsWindowVisible(menu.window) &&
             GetCapture() != menu.window, "menu swallowed the presentation shortcut");

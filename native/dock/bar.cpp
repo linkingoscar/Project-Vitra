@@ -1003,13 +1003,22 @@ bool Bar::beginRestore(const IconSource& source)
     if (slot == count() || !GetWindowRect(input, &panel)) return false;
     const auto tile = screenTile(slot);
     const auto edge = art.metrics.edge;
+    const auto serial = previewSerial;
     if (!SetTimer(input, effectClock, 80, nullptr)) return false;
     if (!effects.beginRestore(input, source, tile, edge, dpi)) {
         KillTimer(input, effectClock);
         return false;
     }
-    flight = MinimizeFlight{{effects.flightSession(), source.app, source.token, source.hwnd, source.pid},
-                            slot, edge, tile, panel, true};
+    // Creating the DWM popup can dispatch a nested presentation or display
+    // change. A cancelled intent must not fall through to system restore.
+    const MinimizeFlight intent{{effects.flightSession(), source.app, source.token, source.hwnd, source.pid},
+                                slot, edge, tile, panel, true};
+    if (!intent.target.session || serial != previewSerial || !effectsAllowed() ||
+        !sameAnchor(intent) || !IsIconic(source.hwnd)) {
+        cancelEffects();
+        return false;
+    }
+    flight = intent;
     return true;
 }
 
@@ -1306,6 +1315,7 @@ bool Bar::restoreFlight(int index)
         nextScan = 0;
         return true;
     }
+    if (flight->reversing) return true; // Already heading to this exact window.
     if (effects.turnBack(target.session, *source, flight->tile, flight->edge)) {
         flight->reversing = true;
     } else {

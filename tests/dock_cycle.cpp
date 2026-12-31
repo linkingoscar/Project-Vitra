@@ -118,7 +118,14 @@ void post(HWND window, UINT msg, WPARAM w, LPARAM l)
     require(PostMessageW(window, msg, w, l) != FALSE, "could not queue fixture message");
 }
 
-void exercise(const wchar_t* executable, bool grouped)
+// Keep a foreground window of this controller alive between the two Dock
+// processes. It is destroyed before the next Dock can enumerate windows.
+struct FocusHandoff {
+    HWND window{};
+    ~FocusHandoff() { if (window) DestroyWindow(window); }
+};
+
+void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
 {
     require(fs::path(executable).filename() == L"VitraDockSynthetic.exe", "unexpected test executable");
     const auto directory = fs::current_path() / (L"cycle-" + std::to_wstring(GetCurrentProcessId()) +
@@ -151,6 +158,12 @@ void exercise(const wchar_t* executable, bool grouped)
         }
     } group;
     auto& windows = group.handles;
+    const auto retire = [&](HWND target) {
+        const auto slot = std::find(windows.begin(), windows.end(), target);
+        require(target && slot != windows.end() && (grouped || dock_fixture::setModel(target, {})) &&
+                DestroyWindow(target), "could not retire controlled fixture");
+        *slot = nullptr;
+    };
     const auto createWindow = [&](int i, const wchar_t* caption = nullptr) {
         auto& window = windows[i];
         const wchar_t title[]{L'V', wchar_t(L'A' + i % 3), 0};
@@ -166,7 +179,18 @@ void exercise(const wchar_t* executable, bool grouped)
                 IsWindowVisible(window), "fixture window hidden");
     };
     for (int i = 0; i != 3; ++i) createWindow(i);
-    SetForegroundWindow(windows[0]);
+    const auto first = windows[0];
+    const auto initialFocus = SetForegroundWindow(first);
+    if (handoff.window) {
+        // Both windows belong to this UI thread. Do not leave a gap with
+        // no active fixture, or count the old window in the new group.
+        if (GetForegroundWindow() != first)
+            std::fprintf(stderr, "cycle: handoff accepted=%d previousActive=%d currentActive=%d\n",
+                         !!initialFocus, GetForegroundWindow() == handoff.window, GetActiveWindow() == first);
+        require(GetForegroundWindow() == first, "second fixture did not inherit foreground");
+        require(DestroyWindow(handoff.window), "could not retire foreground handoff");
+        handoff.window = nullptr;
+    }
 
     Child dock;
     STARTUPINFOW start{sizeof(start)};
@@ -183,9 +207,22 @@ void exercise(const wchar_t* executable, bool grouped)
         const auto marker = reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestCycleReady"));
         return (marker & 255) == count ? marker >> 8 : UINT_PTR{};
     };
-    const auto first = windows[0];
+    const auto waitForeground = [&](HWND target, const char* reason) {
+        try {
+            dock.wait([&] { return GetForegroundWindow() == target && !IsIconic(target); }, reason);
+        } catch (...) {
+            const auto front = GetForegroundWindow();
+            DWORD pid{};
+            if (front) GetWindowThreadProcessId(front, &pid);
+            std::fprintf(stderr, "cycle: grouped=%d initialFocus=%d controllerActive=%d dockActive=%d "
+                         "targetActive=%d visible=%d iconic=%d\n", grouped, !!initialFocus,
+                         pid == GetCurrentProcessId(), pid == dock.info.dwProcessId, GetActiveWindow() == target,
+                         !!IsWindowVisible(target), !!IsIconic(target));
+            throw;
+        }
+    };
     SetForegroundWindow(first);
-    dock.wait([&] { return GetForegroundWindow() == first; }, "fixture did not obtain foreground");
+    waitForeground(first, "fixture did not obtain foreground");
     dock.wait([&] { return GetPropW(panel, L"TestCyclePin") != nullptr; }, "fixture pin was not restored");
     // The property stores count + 1, since a count of zero is valid.
     const auto observed = [&] {
@@ -245,8 +282,7 @@ void exercise(const wchar_t* executable, bool grouped)
     const auto second = click(3);
     const auto third = click(3);
     require(third != first && click(3) == first, "cycle did not visit all three windows");
-    require((grouped || dock_fixture::setModel(second, {})) && DestroyWindow(second), "could not remove next target");
-    for (auto& hwnd : windows) if (hwnd == second) hwnd = nullptr;
+    retire(second);
     dock.wait([&] { return GetForegroundWindow() == first && token(2); }, "closed window retained in ring");
     require(click(2) == third && click(2) == first, "cycle did not skip closed window");
 
@@ -264,6 +300,7 @@ void exercise(const wchar_t* executable, bool grouped)
     dock.wait([&] { return !IsWindowVisible(menu); }, "chooser did not close");
     const auto key = [&](WPARAM code) { post(panel, WM_KEYDOWN, code, 0); };
     const auto popup = [&] { return dock.visible(L"VitraWindowEffects"); };
+    HWND keepFocus{};
     if (!grouped) {
         // Only VitraDockSynthetic's link-time preference honors this flag.
         // Do not change the runner's system animation or cursor settings.
@@ -297,8 +334,7 @@ void exercise(const wchar_t* executable, bool grouped)
             // Leave exactly one target so the next Enter exercises the
             // regular application activation path, with no pending reversal.
             const auto other = minimized == first ? third : first;
-            require(dock_fixture::setModel(other, {}) && DestroyWindow(other), "remove extra Genie target");
-            for (auto& hwnd : windows) if (hwnd == other) hwnd = nullptr;
+            retire(other);
             dock.wait([&] { return observed() == 1; }, "single-window group did not settle");
             minimize(minimized);
             require(popup() != nullptr, "missing complete minimize flight");
@@ -320,6 +356,13 @@ void exercise(const wchar_t* executable, bool grouped)
             dock.wait([&] { return !popup(); }, "presentation left motion visible");
             require(IsIconic(stopped), "cancelled animation restored a user window");
             std::puts("Dock Genie: real menu, keyboard reversal, exact window restore and F4 passed");
+            // F4 correctly leaves the sole fixture minimized. A new explicit
+            // command can restore it without restarting any animation.
+            key(VK_HOME);
+            key(VK_RETURN);
+            waitForeground(stopped, "explicit restore did not return foreground to the controller");
+            require(!popup(), "presentation restarted the Genie overlay");
+            keepFocus = stopped;
         } else {
             std::puts("Dock Genie: DWM animation unavailable, system minimize only");
         }
@@ -445,8 +488,8 @@ void exercise(const wchar_t* executable, bool grouped)
                 wchar_t caption[32]{};
                 require(GetWindowTextW(windows[index], caption, ARRAYSIZE(caption)) > 0, "fixture title");
                 const auto old = popup();
-                require(old && DestroyWindow(windows[index]), "retire focused fixture");
-                windows[index] = nullptr;
+                require(old != nullptr, "missing picker before retiring focused fixture");
+                retire(windows[index]);
                 const auto guarded = [&](int count) {
                     const auto nearest = std::to_wstring(std::min(index, total - 1)) + L"/" + std::to_wstring(count);
                     return position(L"请重新选择", nearest);
@@ -600,6 +643,13 @@ void exercise(const wchar_t* executable, bool grouped)
     DWORD code{};
     require(WaitForSingleObject(dock.info.hProcess, 5000) == WAIT_OBJECT_0 &&
             GetExitCodeProcess(dock.info.hProcess, &code) && !code, "unclean Dock exit");
+    if (keepFocus) {
+        const auto slot = std::find(windows.begin(), windows.end(), keepFocus);
+        require(slot != windows.end() && !handoff.window && GetForegroundWindow() == keepFocus &&
+                dock_fixture::setModel(keepFocus, {}), "lost foreground before fixture handoff");
+        handoff.window = keepFocus;
+        *slot = nullptr;
+    }
     std::ifstream after(file, std::ios::binary);
     using Reader = std::istreambuf_iterator<char>;
     require(std::string(Reader(after), Reader{}) == profile, "cycle mutated the profile");
@@ -613,9 +663,10 @@ int wmain(int argc, wchar_t** argv)
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
     struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
     try {
-        exercise(argv[1], false);
+        FocusHandoff handoff;
+        exercise(argv[1], false, handoff);
         std::puts("Dock cycle: live three-window ring, close, chooser and unchanged profile passed");
-        exercise(argv[1], true);
+        exercise(argv[1], true, handoff);
         std::puts("Dock grouping: Rust launcher hints, native window cycling and chooser passed");
     } catch (const fs::filesystem_error&) {
         std::fputs("Dock cycle: could not prepare isolated profile\n", stderr);

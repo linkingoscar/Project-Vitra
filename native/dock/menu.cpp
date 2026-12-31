@@ -76,7 +76,9 @@ void Menu::show(std::vector<Row> items, int x, int y, RECT work, float dpi,
     SetWindowPos(window, HWND_TOPMOST, bounds.left, bounds.top, width, height, SWP_SHOWWINDOW);
     SetForegroundWindow(window);
     SetFocus(window);
-    SetCapture(window);
+    // An asynchronous tray reply refreshes the already captured popup.
+    // Recapturing it can send WM_CAPTURECHANGED and close the replacement.
+    if (GetCapture() != window) SetCapture(window);
     InvalidateRect(window, nullptr, FALSE);
 }
 
