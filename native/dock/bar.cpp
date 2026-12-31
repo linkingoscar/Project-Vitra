@@ -1,7 +1,10 @@
 #include "bar.h"
+#include "identity.h"
 #include "layout.h"
 
 #include <shellapi.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 #include <windowsx.h>
 #include <cstring>
 #include <objidl.h>
@@ -14,13 +17,28 @@ namespace {
 constexpr UINT_PTR motion = 42;
 constexpr UINT trayMessage = WM_APP + 33;
 constexpr UINT raiseIcons = WM_APP + 35;
+constexpr UINT indexReady = WM_APP + 37;
 constexpr const wchar_t* apps[] = {
     L"文件资源管理器", L"Microsoft Edge", L"记事本", L"计算器", L"画图", L"设置", L"终端", L"任务管理器"
 };
+
+template<size_t N> std::wstring readText(const uint16_t (&field)[N])
+{
+    return std::wstring(field, std::find(field, field + N, 0));
+}
+
+template<size_t N> bool copyText(uint16_t (&field)[N], const std::wstring& text)
+{
+    if (text.size() >= N || text.find(L'\0') != std::wstring::npos) return false;
+    std::copy(text.begin(), text.end(), field);
+    return true;
+}
 }
 
 Bar::~Bar()
 {
+    stopping = true;
+    if (indexer.joinable()) indexer.join();
     if (tray) notify(NIM_DELETE);
     if (menu.window) DestroyWindow(menu.window);
     if (IsWindow(overlay)) DestroyWindow(overlay);
@@ -47,6 +65,7 @@ bool Bar::create()
     auto initial = host.takeScene();
     if (!initial) return false;
     scene = *initial;
+    bindPins();
     Gdiplus::GdiplusStartupInput options;
     if (Gdiplus::GdiplusStartup(&gdiplus, &options, nullptr) != Gdiplus::Ok) return false;
     WNDCLASSW wc{};
@@ -93,11 +112,12 @@ bool Bar::refreshIcons()
 {
     std::vector<IconSource> sources;
     for (const auto& tile : art.tiles) {
-        if (tile.app < 256) continue;
+        if (tile.app < 16) continue;
         size_t added = 0;
         for (const auto& source : catalog.iconSources(tile.app)) {
             DWORD owner{};
-            if (!GetWindowThreadProcessId(source.hwnd, &owner) || owner != source.pid) continue;
+            if (source.file.empty() &&
+                (!GetWindowThreadProcessId(source.hwnd, &owner) || owner != source.pid)) continue;
             sources.push_back(source);
             if (++added == IconCache::sourcesPerApp) break;
         }
@@ -105,7 +125,7 @@ bool Bar::refreshIcons()
     icons.update(sources, std::lround(60 * dpi), GetTickCount64());
     bool changed = false;
     for (auto& tile : art.tiles) {
-        if (tile.app < 256) continue;
+        if (tile.app < 16) continue;
         auto image = icons.find(tile.app);
         if (tile.icon.Data() != image.Data()) {
             tile.icon = std::move(image);
@@ -139,9 +159,24 @@ void Bar::scan()
     host.inventory(next);
 }
 
+void Bar::bindPins()
+{
+    std::map<uint64_t, Launch> next;
+    for (uint32_t i = 0; i < scene.count; ++i) {
+        const auto id = scene.items[i].app;
+        if (id < 16 || id > 55) continue;
+        VgDockPin data{};
+        if (host.readPin(id, data) != VG_OK) continue;
+        next.emplace(id, Launch{readText(data.label), readText(data.source), readText(data.target),
+                                readText(data.args), readText(data.workdir), readText(data.model)});
+    }
+    if (catalog.bind(next)) nextScan = 0;
+    pins = std::move(next);
+}
+
 bool Bar::sync(bool poll)
 {
-    if (art.pressed >= 0 || IsWindowVisible(menu.window)) return false;
+    if (dialog || art.pressed >= 0 || IsWindowVisible(menu.window)) return false;
     if (poll) {
         const auto now = GetTickCount64();
         if (until && now >= until) {
@@ -153,10 +188,19 @@ bool Bar::sync(bool poll)
     }
     const auto next = host.takeScene();
     if (!next) return false;
-    if (next->reserved == VG_DOCK_ROLLBACK) notice(L"固定列表未保存，已保留原顺序");
+    if (next->reserved == VG_DOCK_ROLLBACK) {
+        adding = 0;
+        notice(L"固定列表未保存，已还原");
+    }
     if (scene.count == next->count &&
         !std::memcmp(scene.items, next->items, scene.count * sizeof(VgDockItem))) return false;
     scene = *next;
+    bindPins();
+    if (adding && pinned(adding)) {
+        for (uint32_t i = 0; i < scene.count; ++i)
+            if (scene.items[i].app == adding) start = int(i);
+        adding = 0;
+    }
     return true;
 }
 
@@ -330,6 +374,7 @@ void Bar::page(int direction)
 
 void Bar::popup(std::vector<Row> rows, int index)
 {
+    listing = false;
     RECT rect{};
     GetWindowRect(input, &rect);
     MONITORINFO info{sizeof(info)};
@@ -346,12 +391,115 @@ void Bar::settings()
     if (start > 0) rows.push_back({L"上一页", Action::Previous});
     if (start + count() < int(scene.count)) rows.push_back({L"下一页", Action::More});
     rows.push_back({L"固定应用…", Action::Apps});
+    rows.push_back({L"添加程序或快捷方式…", Action::Browse});
     rows.push_back({L"清透玻璃     1", Action::Clear});
     rows.push_back({L"磨砂玻璃     2", Action::Frost});
     rows.push_back({L"纯色 · 停止采集     3", Action::Pause});
     rows.push_back({L"聚焦 Dock", Action::Focus});
     rows.push_back({L"退出 Vitra Dock", Action::Quit});
     popup(std::move(rows), count());
+}
+
+void Bar::appList()
+{
+    std::vector<Row> rows;
+    if (!indexer.joinable()) {
+        indexed = false;
+        indexer = std::thread([this] {
+            const auto hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            if (SUCCEEDED(hr)) {
+                try { entries = indexApps(stopping); }
+                catch (...) { entries.clear(); }
+                CoUninitialize();
+            }
+            indexed = true;
+            if (!stopping) PostMessageW(input, indexReady, 0, 0);
+        });
+    }
+    if (!indexed) {
+        rows.push_back({L"正在读取应用列表…", Action::Index});
+        rows.push_back({L"选择程序或快捷方式…", Action::Browse});
+    } else {
+        rows.push_back({L"选择程序或快捷方式…", Action::Browse});
+        rows.push_back({L"刷新应用列表", Action::Refresh});
+        for (size_t i = 0; i < entries.size(); ++i)
+            rows.push_back({entries[i].label, Action::Select, i});
+    }
+    popup(std::move(rows), count());
+    listing = true;
+}
+
+void Bar::browse()
+{
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IFileOpenDialog> picker;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(picker.GetAddressOf())))) {
+        notice(L"无法打开文件选择器");
+        return;
+    }
+    const COMDLG_FILTERSPEC filter{L"程序和快捷方式", L"*.exe;*.lnk"};
+    picker->SetTitle(L"选择要固定到 Vitra Dock 的应用");
+    if (FAILED(picker->SetFileTypes(1, &filter)) ||
+        FAILED(picker->SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST |
+                                  FOS_NODEREFERENCELINKS | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT))) {
+        notice(L"无法设置文件选择器");
+        return;
+    }
+    dialog = true;
+    const auto hr = picker->Show(input);
+    dialog = false;
+    if (FAILED(hr) || stopping || !IsWindowVisible(input)) return;
+    ComPtr<IShellItem> item;
+    PWSTR path{};
+    if (SUCCEEDED(picker->GetResult(&item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        const std::wstring source(path);
+        CoTaskMemFree(path);
+        addPin(source);
+    }
+}
+
+void Bar::addPin(const std::wstring& source)
+{
+    if (adding) { notice(L"正在保存，请稍后重试"); return; }
+    auto app = source.starts_with(L"shell:AppsFolder\\") ? packagedLaunch(source) : resolveLaunch(source);
+    if (!app) { notice(L"无法解析，请选择本地程序或有效快捷方式"); return; }
+    for (const auto& [_, pin] : pins) {
+        if (sameLaunch(pin, *app)) { notice(L"该应用已固定"); return; }
+        if (identity::same(pin.source, app->source)) { notice(L"快捷方式已改变，请先取消固定"); return; }
+    }
+    const auto builtin = catalog.builtin(*app);
+    if (builtin && pinned(builtin)) { notice(L"该应用已固定"); return; }
+    if (std::count_if(scene.items, scene.items + scene.count, [](auto& i) { return i.flags & 1; }) >= 40) {
+        notice(L"已固定 40 个应用");
+        return;
+    }
+    VgDockPin data{};
+    data.app = 16;
+    while (data.app <= 55 && pinned(data.app)) ++data.app;
+    if (data.app > 55 || !copyText(data.label, app->label) || !copyText(data.source, app->source) ||
+        !copyText(data.target, app->target) || !copyText(data.args, app->args) ||
+        !copyText(data.workdir, app->workdir) || !copyText(data.model, app->model)) {
+        notice(L"应用信息超出支持范围");
+        return;
+    }
+    std::wstring review = L"将「" + app->label + L"」固定到 Dock？\n\n";
+    if (app->target.empty()) review += L"应用 ID　" + app->model;
+    else {
+        review += L"程序　" + app->target;
+        if (app->source != app->target) review += L"\n来源　" + app->source;
+        if (!app->args.empty()) review += L"\n参数　" + app->args;
+        if (!app->workdir.empty()) review += L"\n工作目录　" + app->workdir;
+    }
+    review += L"\n\n请核对来源和启动参数。固定时不会启动应用。";
+    dialog = true;
+    const auto result = MessageBoxW(input, review.c_str(), L"固定到 Vitra Dock",
+                                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST);
+    dialog = false;
+    if (result != IDYES || stopping || !IsWindowVisible(input)) return;
+    if (builtin) { edit(0x100 + uint32_t(builtin)); return; }
+    if (host.propose(data)) adding = data.app;
+    else notice(L"暂时无法固定应用");
 }
 
 void Bar::perform(Row row)
@@ -362,17 +510,29 @@ void Bar::perform(Row row)
         nextScan = 0;
         break;
     case Action::New:
-        if (!catalog.launch(row.value)) notice(L"无法启动，请检查是否已安装");
+        if (!catalog.launch(row.value)) notice(L"目标失效或已更改，请重新固定");
         nextScan = 0;
         break;
     case Action::Pin: edit(0x100 + uint32_t(row.value)); break;
     case Action::Apps: {
-        std::vector<Row> rows;
+        std::vector<Row> rows{{L"从已安装应用添加…", Action::Index}, {L"选择程序或快捷方式…", Action::Browse}};
         for (uint64_t i = 1; i <= ARRAYSIZE(apps); ++i)
             rows.push_back({std::wstring(pinned(i) ? L"✓  " : L"＋  ") + apps[i - 1], Action::Pin, i});
+        for (const auto& [id, app] : pins)
+            rows.push_back({L"✓  " + app.label, Action::Pin, id});
         popup(std::move(rows), count());
         break;
     }
+    case Action::Browse: browse(); break;
+    case Action::Index: appList(); break;
+    case Action::Refresh:
+        if (indexed && indexer.joinable()) { indexer.join(); entries.clear(); }
+        appList();
+        break;
+    case Action::Select:
+        if (indexed && row.value < entries.size()) addPin(entries[size_t(row.value)].source);
+        break;
+    case Action::Running: addPin(catalog.pinSource(row.value)); break;
     case Action::Clear: PostMessageW(input, WM_KEYDOWN, '1', 0); break;
     case Action::Frost: PostMessageW(input, WM_KEYDOWN, '2', 0); break;
     case Action::Pause: PostMessageW(input, WM_KEYDOWN, '3', 0); break;
@@ -396,13 +556,13 @@ void Bar::choose(int index, bool context)
         if (window.app == app) rows.push_back({std::move(window.title), Action::Window, window.token});
     }
     if (!context && rows.size() == 1) return perform(rows.front());
-    if (app <= ARRAYSIZE(apps)) {
+    if (app <= ARRAYSIZE(apps) || pins.contains(app)) {
         if (!context && rows.empty()) return perform({L"", Action::New, app});
         if (context) {
             rows.push_back({L"启动应用", Action::New, app});
             rows.push_back({pinned(app) ? L"取消固定" : L"固定到 Dock", Action::Pin, app});
         }
-    }
+    } else if (context && !rows.empty()) rows.push_back({L"固定到 Dock…", Action::Running, app});
     if (rows.empty()) notice(L"窗口已关闭");
     else popup(std::move(rows), index);
 }
@@ -421,6 +581,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l)
             SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return 0;
     case WM_DESTROY:
+        stopping = true;
         icons.stop();
         if (tray) notify(NIM_DELETE);
         break;
@@ -456,7 +617,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l)
         if (from == to) choose(to, false);
         else if (from < count() && to < count()) {
             const auto a = art.tiles[from].app, b = art.tiles[to].app;
-            if (pinned(a) && pinned(b)) edit(0x200 + uint32_t((a << 4) | b));
+            if (pinned(a) && pinned(b)) edit(0x10000 + uint32_t((a << 8) | b));
         }
         return 0;
     }
@@ -485,7 +646,13 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l)
         return 0;
     }
     case Menu::dismissed: target(-1, std::min(menu.anchor, count())); return 0;
-    case Menu::selected: perform(menu.chosen); return 0;
+    case indexReady:
+        if (indexed && listing && IsWindowVisible(menu.window)) appList();
+        return 0;
+    case Menu::selected:
+        listing = false;
+        if (!dialog && !stopping) perform(menu.chosen);
+        return 0;
     case trayMessage:
         if (l == WM_RBUTTONUP) settings();
         if (l == WM_LBUTTONUP) perform({L"", Action::Focus});

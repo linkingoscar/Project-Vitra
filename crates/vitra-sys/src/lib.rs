@@ -18,7 +18,7 @@ pub use ffi::{
     VG_STALE, VG_STARTING, VG_STATE, VG_STOPPING, VG_SYNC, VG_TIMEOUT, VG_VERSION, VG_WANT_CLEAR,
     VG_WANT_FROST,
     VG_DOCK_ACTIVE, VG_DOCK_CHANGED, VG_DOCK_EDIT, VG_DOCK_ITEMS, VG_DOCK_PINNED,
-    VgDockItem, VgDockWindow,
+    VgDockItem, VgDockPin, VgDockWindow,
 };
 
 /// Unique, thread-affine owner. Native events are polled on the creating thread.
@@ -55,14 +55,39 @@ impl Host {
     }
 
     pub fn create_dock(items: &[VgDockItem]) -> Result<Self, i32> {
+        Self::create_dock_with_pins(items, &[])
+    }
+
+    pub fn create_dock_with_pins(items: &[VgDockItem], pins: &[VgDockPin]) -> Result<Self, i32> {
+        if pins.len() > VG_DOCK_ITEMS {
+            return Err(VG_INVALID);
+        }
         let scene = dock_scene(0, items, false)?;
         let mut raw = ptr::null_mut();
-        // SAFETY: native startup copies the initial scene before spawning the UI thread.
-        check(unsafe { ffi::vg_create_dock(VG_ABI_VERSION, &scene, &mut raw) })?;
+        // SAFETY: native startup copies the bounded slices before spawning the UI thread.
+        check(unsafe {
+            if pins.is_empty() {
+                ffi::vg_create_dock(VG_ABI_VERSION, &scene, &mut raw)
+            } else {
+                ffi::vg_create_dock_with_pins(
+                    VG_ABI_VERSION, &scene, pins.as_ptr(), pins.len() as u32, &mut raw,
+                )
+            }
+        })?;
         Ok(Self {
             raw: NonNull::new(raw).ok_or(VG_FAILED)?,
             owner: PhantomData,
         })
+    }
+
+    pub fn dock_pin(&mut self, app: u64) -> Result<VgDockPin, i32> {
+        let mut pin = VgDockPin::default();
+        // SAFETY: the native host writes one owned value to this fixed-size buffer.
+        check(unsafe { ffi::vg_dock_pin(self.raw.as_ptr(), app, &mut pin) })?;
+        if pin.app != app {
+            return Err(VG_INVALID);
+        }
+        Ok(pin)
     }
 
     pub fn dock_read(&mut self) -> Result<(u64, Vec<VgDockWindow>), i32> {
@@ -164,6 +189,84 @@ impl Drop for Host {
     fn drop(&mut self) {
         // Keep a timed-out native host allocated rather than freeing live thread state.
         let _ = self.release(1_000);
+    }
+}
+
+/// Shortcut arguments may contain private data. Keep the protected payload
+/// specific to the Dock and this Windows user, including in the backup.
+pub mod dock_storage {
+    use std::{ffi::c_void, io, ptr};
+
+    #[repr(C)]
+    struct Blob {
+        len: u32,
+        data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            input: *const Blob, description: *const u16, entropy: *const Blob,
+            reserved: *mut c_void, prompt: *mut c_void, flags: u32, output: *mut Blob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            input: *const Blob, description: *mut *mut u16, entropy: *const Blob,
+            reserved: *mut c_void, prompt: *mut c_void, flags: u32, output: *mut Blob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    pub fn protect(data: &[u8]) -> io::Result<Vec<u8>> {
+        transform(data, false)
+    }
+
+    pub fn unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
+        transform(data, true)
+    }
+
+    fn transform(data: &[u8], decrypt: bool) -> io::Result<Vec<u8>> {
+        const UI_FORBIDDEN: u32 = 1;
+        const PURPOSE: &[u8] = b"Vitra:Dock:2";
+        if data.is_empty() || data.len() > u32::MAX as usize {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let input = Blob { len: data.len() as u32, data: data.as_ptr().cast_mut() };
+        let entropy = Blob { len: PURPOSE.len() as u32, data: PURPOSE.as_ptr().cast_mut() };
+        let mut output = Blob { len: 0, data: ptr::null_mut() };
+        // SAFETY: the API only reads the two input slices during the call.
+        // No description, UI callback or reserved storage is supplied.
+        let ok = unsafe {
+            if decrypt {
+                CryptUnprotectData(&input, ptr::null_mut(), &entropy, ptr::null_mut(),
+                    ptr::null_mut(), UI_FORBIDDEN, &mut output)
+            } else {
+                CryptProtectData(&input, ptr::null(), &entropy, ptr::null_mut(),
+                    ptr::null_mut(), UI_FORBIDDEN, &mut output)
+            }
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if output.data.is_null() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: DPAPI allocated this many bytes on success. Clear any
+        // plaintext in its buffer and release that allocation exactly once.
+        unsafe {
+            let bytes = std::slice::from_raw_parts_mut(output.data, output.len as usize);
+            let copy = bytes.to_vec();
+            if decrypt {
+                for byte in bytes {
+                    ptr::write_volatile(byte, 0);
+                }
+            }
+            LocalFree(output.data.cast());
+            Ok(copy)
+        }
     }
 }
 

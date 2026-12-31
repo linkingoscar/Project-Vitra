@@ -45,7 +45,16 @@ CHECK_OFFSET(VgEvent, state, 28);
 CHECK_OFFSET(VgEvent, blockers, 32);
 CHECK_OFFSET(VgEvent, reason, 36);
 
-VG_ASSERT(VG_DOCK_VERSION == 0x00010000u, "Dock ABI version");
+VG_ASSERT(VG_DOCK_VERSION == 0x00020000u, "Dock ABI version");
+VG_ASSERT(sizeof(VgDockPin) == 10640, "VgDockPin size");
+VG_ASSERT(VG_ALIGNOF(VgDockPin) == 8, "VgDockPin alignment");
+CHECK_OFFSET(VgDockPin, app, 0);
+CHECK_OFFSET(VgDockPin, label, 8);
+CHECK_OFFSET(VgDockPin, source, 136);
+CHECK_OFFSET(VgDockPin, target, 2184);
+CHECK_OFFSET(VgDockPin, args, 4232);
+CHECK_OFFSET(VgDockPin, workdir, 8328);
+CHECK_OFFSET(VgDockPin, model, 10376);
 
 VG_ASSERT(sizeof(VgDockWindow) == 152, "VgDockWindow size");
 VG_ASSERT(VG_ALIGNOF(VgDockWindow) == 8, "VgDockWindow alignment");

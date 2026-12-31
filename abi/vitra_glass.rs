@@ -30,7 +30,7 @@ pub const VG_CLOSED: u32 = 7;
 pub const VG_DOCK_CHANGED: u32 = 8;
 pub const VG_DOCK_EDIT: u32 = 9;
 
-pub const VG_DOCK_VERSION: u32 = 0x0001_0000;
+pub const VG_DOCK_VERSION: u32 = 0x0002_0000;
 pub const VG_DOCK_ROLLBACK: u32 = 1;
 pub const VG_DOCK_PINNED: u32 = 1;
 pub const VG_DOCK_ACTIVE: u32 = 2;
@@ -108,6 +108,27 @@ pub struct VgEvent {
 }
 
 #[repr(C)]
+#[derive(Clone, PartialEq, Eq)]
+pub struct VgDockPin {
+    pub app: u64,
+    pub label: [u16; 64],
+    pub source: [u16; 1024],
+    pub target: [u16; 1024],
+    pub args: [u16; 2048],
+    pub workdir: [u16; 1024],
+    pub model: [u16; 132],
+}
+
+impl Default for VgDockPin {
+    fn default() -> Self {
+        Self {
+            app: 0, label: [0; 64], source: [0; 1024], target: [0; 1024],
+            args: [0; 2048], workdir: [0; 1024], model: [0; 132],
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct VgDockWindow {
     pub app: u64,
@@ -149,6 +170,11 @@ pub struct VgDockScene {
 unsafe extern "C" {
     pub fn vg_create(abi: u32, out: *mut *mut VgHost) -> i32;
     pub fn vg_create_dock(abi: u32, initial: *const VgDockScene, out: *mut *mut VgHost) -> i32;
+    pub fn vg_create_dock_with_pins(
+        abi: u32, initial: *const VgDockScene, pins: *const VgDockPin,
+        count: u32, out: *mut *mut VgHost,
+    ) -> i32;
+    pub fn vg_dock_pin(h: *mut VgHost, app: u64, out: *mut VgDockPin) -> i32;
     pub fn vg_dock_read(h: *mut VgHost, out: *mut VgDockInventory) -> i32;
     pub fn vg_dock_set(h: *mut VgHost, scene: *const VgDockScene) -> i32;
     pub fn vg_submit(h: *mut VgHost, cmd: *const VgCmd) -> i32;
@@ -188,6 +214,13 @@ const _: () = {
     assert!(offset_of!(VgEvent, state) == 28);
     assert!(offset_of!(VgEvent, blockers) == 32);
     assert!(offset_of!(VgEvent, reason) == 36);
+    assert!(size_of::<VgDockPin>() == 10640);
+    assert!(offset_of!(VgDockPin, label) == 8);
+    assert!(offset_of!(VgDockPin, source) == 136);
+    assert!(offset_of!(VgDockPin, target) == 2184);
+    assert!(offset_of!(VgDockPin, args) == 4232);
+    assert!(offset_of!(VgDockPin, workdir) == 8328);
+    assert!(offset_of!(VgDockPin, model) == 10376);
     assert!(size_of::<VgDockWindow>() == 152);
     assert!(offset_of!(VgDockWindow, label) == 24);
     assert!(size_of::<VgDockInventory>() == 19480);

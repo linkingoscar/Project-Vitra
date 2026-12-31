@@ -1,4 +1,4 @@
-//! Stable application groups and the small allowlist of launchable pins.
+//! Stable built-ins and user-approved application groups. Launch data stays outside the core.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,11 +18,14 @@ fn builtin(id: u64) -> Option<&'static str> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pins(Vec<u64>);
+pub struct Pins {
+    ids: Vec<u64>,
+    custom: BTreeMap<u64, String>,
+}
 
 impl Default for Pins {
     fn default() -> Self {
-        Self((1..=6).collect())
+        Self { ids: (1..=6).collect(), custom: BTreeMap::new() }
     }
 }
 
@@ -50,28 +53,41 @@ pub struct Group {
 
 impl Pins {
     pub fn from_ids(ids: Vec<u64>) -> Option<Self> {
-        if ids.is_empty() || ids.len() > LABELS.len() {
+        Self::from_catalog(ids, BTreeMap::new())
+    }
+
+    pub fn from_catalog(ids: Vec<u64>, custom: BTreeMap<u64, String>) -> Option<Self> {
+        if ids.is_empty() || ids.len() > 40 || custom.len() > ids.len() {
             return None;
         }
-        for (index, &id) in ids.iter().enumerate() {
-            if builtin(id).is_none() || ids[..index].contains(&id) {
+        for (&id, name) in &custom {
+            if !(16..=55).contains(&id) || !ids.contains(&id) || name.trim().is_empty()
+                || name.contains('\0') || name.encode_utf16().count() > 63
+            {
                 return None;
             }
         }
-        Some(Self(ids))
+        for (index, &id) in ids.iter().enumerate() {
+            if (builtin(id).is_none() && !custom.contains_key(&id)) || ids[..index].contains(&id) {
+                return None;
+            }
+        }
+        Some(Self { ids, custom })
     }
 
     pub fn ids(&self) -> &[u64] {
-        &self.0
+        &self.ids
     }
 
     /// Edits refer to stable application IDs, never indexes from an old frame.
     pub fn edited(&self, edit: Edit) -> Option<Self> {
-        let mut ids = self.0.clone();
+        let mut ids = self.ids.clone();
+        let mut custom = self.custom.clone();
         match edit {
             Edit::Toggle(id) => {
                 if let Some(index) = ids.iter().position(|&app| app == id) {
                     ids.remove(index);
+                    custom.remove(&id);
                 } else {
                     ids.push(id);
                 }
@@ -83,17 +99,19 @@ impl Pins {
                 ids.insert(target, from);
             }
         }
-        Self::from_ids(ids)
+        Self::from_catalog(ids, custom)
     }
 
-    /// Only application identities and labels cross the ABI. Window titles
-    /// remain in the native window chooser and never enter the pin file.
+    /// Window snapshots carry only identity, state and application labels.
+    /// Window titles remain in the native chooser and never enter the pin file.
     pub fn groups(&self, windows: impl IntoIterator<Item = Window>, limit: usize) -> Vec<Group> {
         let mut live = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for window in windows {
             let app = window.app;
-            if (app < 256 && builtin(app).is_none()) || window.token == 0 || !seen.insert(window.token) {
+            if (app < 256 && builtin(app).is_none() && !self.custom.contains_key(&app))
+                || window.token == 0 || !seen.insert(window.token)
+            {
                 continue;
             }
             let group = live.entry(app).or_insert_with(|| Group {
@@ -101,19 +119,20 @@ impl Pins {
                 count: 0,
                 active: false,
                 pinned: false,
-                label: builtin(app).map(str::to_owned).unwrap_or(window.label),
+                label: builtin(app).map(str::to_owned)
+                    .or_else(|| self.custom.get(&app).cloned()).unwrap_or(window.label),
             });
             group.count += 1;
             group.active |= window.active;
         }
         let mut groups = Vec::new();
-        for &app in self.0.iter().take(limit) {
+        for &app in self.ids.iter().take(limit) {
             let mut group = live.remove(&app).unwrap_or_else(|| Group {
                 app,
                 count: 0,
                 active: false,
                 pinned: true,
-                label: builtin(app).unwrap().to_owned(),
+                label: builtin(app).map(str::to_owned).unwrap_or_else(|| self.custom[&app].clone()),
             });
             group.pinned = true;
             groups.push(group);
@@ -123,7 +142,7 @@ impl Pins {
         for group in live.into_values() {
             if groups.len() < limit {
                 groups.push(group);
-            } else if group.active && groups.len() > self.0.len() {
+            } else if group.active && groups.len() > self.ids.len() {
                 groups[limit - 1] = group;
             }
         }
@@ -151,6 +170,32 @@ mod tests {
         assert!(Pins::from_ids(vec![4]).unwrap().edited(Edit::Toggle(4)).is_none());
         let pinned = initial.edited(Edit::Toggle(8)).unwrap();
         assert_eq!(pinned.edited(Edit::Toggle(8)), Some(initial));
+    }
+
+    #[test]
+    fn custom_pins_keep_their_name_and_position_even_when_closed() {
+        let pins = Pins::from_catalog(vec![1, 55], BTreeMap::from([(55, "Editor".into())])).unwrap();
+        let live = pins.groups([window(55, 1, false), window(55, 2, true), window(16, 3, true)], 40);
+        assert_eq!(live.len(), 2);
+        assert_eq!((live[1].count, live[1].active, live[1].label.as_str()), (2, true, "Editor"));
+        let reordered = pins.edited(Edit::Move { from: 55, to: 1 }).unwrap();
+        let closed = reordered.groups([], 40);
+        assert_eq!((closed[0].count, closed[0].active, closed[0].label.as_str()), (0, false, "Editor"));
+        let removed = reordered.edited(Edit::Toggle(55)).unwrap();
+        assert_eq!(removed.ids(), &[1]);
+        assert!(removed.edited(Edit::Toggle(55)).is_none());
+    }
+
+    #[test]
+    fn reserved_ids_require_registered_catalog_entries_and_capacity() {
+        assert!(Pins::from_ids(vec![16]).is_none());
+        for id in [1, 15, 56, 256] {
+            assert!(Pins::from_catalog(vec![id], BTreeMap::from([(id, "X".into())])).is_none());
+        }
+        let entries = (16..=55).map(|id| (id, "App".into())).collect();
+        let full = Pins::from_catalog((16..=55).collect(), entries).unwrap();
+        assert!(full.edited(Edit::Toggle(1)).is_none());
+        assert_eq!(full.groups([window(256, 1, true)], 40).len(), 40);
     }
 
     #[test]

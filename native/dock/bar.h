@@ -1,5 +1,6 @@
 #pragma once
 #include "art.h"
+#include "app_index.h"
 #include "catalog.h"
 #include "icons.h"
 #include "menu.h"
@@ -33,6 +34,12 @@ private:
     VgDockScene scene{};
     VgDockInventory last{sizeof(VgDockInventory), VG_DOCK_VERSION};
     IconCache icons;
+    std::map<uint64_t, Launch> pins;
+    uint64_t adding{};
+    std::thread indexer;
+    std::atomic<bool> stopping{}, indexed{};
+    std::vector<AppEntry> entries;
+    bool listing{}, dialog{};
     Art art;
     int start{}, slots{1};
     float dpi{1.f};
@@ -50,6 +57,10 @@ private:
     bool pinned(uint64_t app) const;
     void notify(DWORD action);
     void scan();
+    void bindPins();
+    void appList();
+    void addPin(const std::wstring& source);
+    void browse();
     bool refreshIcons();
     void edit(uint32_t code);
     void page(int direction);

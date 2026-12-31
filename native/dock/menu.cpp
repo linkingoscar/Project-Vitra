@@ -128,6 +128,10 @@ LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             m.close(true);
             SendMessageW(m.owner, dismissed, 0, 0);
             break;
+        case VK_HOME: m.move(-m.current); break;
+        case VK_END: m.move(int(m.rows.size()) - 1 - m.current); break;
+        case VK_NEXT: m.move(std::min(m.shown, int(m.rows.size()) - 1 - m.current)); break;
+        case VK_PRIOR: m.move(-std::min(m.shown, m.current)); break;
         case VK_TAB: m.move(GetKeyState(VK_SHIFT) < 0 ? -1 : 1); break;
         case VK_UP: case VK_LEFT: m.move(-1); break;
         case VK_DOWN: case VK_RIGHT: m.move(1); break;

@@ -257,6 +257,51 @@ bool VgHost::edit(uint32_t reason)
     return true;
 }
 
+static bool customSlot(uint64_t app) { return app >= 16 && app <= 55; }
+
+static bool validPin(const VgDockPin& pin)
+{
+    return customSlot(pin.app) && pin.label[0] && !pin.label[63] &&
+           pin.source[0] && !pin.source[1023] && (pin.target[0] || pin.model[0]) &&
+           !pin.target[1023] && !pin.args[2047] && !pin.workdir[1023] && !pin.model[131];
+}
+
+bool VgHost::propose(const VgDockPin& pin)
+{
+    std::lock_guard guard(mutex);
+    if (!dock || stopping || !validPin(pin) || dock->pending == dock->edits.size()) return false;
+    // Only the UI can propose a binding. A scene that contains a numeric ID
+    // alone cannot supply a path or introduce a new launchable application.
+    dock->bindings.insert_or_assign(pin.app, pin);
+    dock->edits[dock->pending++] = 0x300 + uint32_t(pin.app);
+    changed.notify_one();
+    return true;
+}
+
+int VgHost::readPin(uint64_t app, VgDockPin& out)
+{
+    std::lock_guard guard(mutex);
+    if (!dock || stopping) return VG_CLOSING;
+    const auto it = dock->bindings.find(app);
+    if (it == dock->bindings.end()) return VG_INVALID;
+    out = it->second;
+    return VG_OK;
+}
+
+static bool boundScene(const VgHost::Dock& dock, const VgDockScene& scene, bool initial)
+{
+    size_t count{};
+    for (uint32_t i = 0; i < scene.count; ++i) {
+        const auto& tile = scene.items[i];
+        if (!customSlot(tile.app)) continue;
+        const auto it = dock.bindings.find(tile.app);
+        if (it == dock.bindings.end() || !std::equal(std::begin(tile.label), std::end(tile.label),
+                                                     std::begin(it->second.label))) return false;
+        ++count;
+    }
+    return !initial || count == dock.bindings.size();
+}
+
 int VgHost::readDock(VgDockInventory& out)
 {
     std::lock_guard guard(mutex);
@@ -273,7 +318,10 @@ int VgHost::setDock(const VgDockScene& scene)
         if (!dock) return VG_INVALID;
         if (stopping) return VG_CLOSING;
         if (scene.revision != dock->inventory.revision) return VG_EXPIRED;
+        if (!boundScene(*dock, scene, false)) return VG_INVALID;
+        const bool rollback = dock->scene && dock->scene->reserved == VG_DOCK_ROLLBACK;
         dock->scene = scene;
+        if (rollback) dock->scene->reserved = VG_DOCK_ROLLBACK;
     }
     wake();
     return VG_OK;
@@ -294,7 +342,8 @@ static bool validDock(const VgDockScene& scene, bool initial)
     for (uint32_t i = 0; i < scene.count; ++i) {
         const auto& item = scene.items[i];
         const bool fixed = item.flags & 1;
-        if (!item.app || (item.app > 8 && item.app < 256) || (fixed && item.app > 8) ||
+        if (!item.app || (item.app > 8 && item.app < 256 && !customSlot(item.app)) ||
+            (customSlot(item.app) && !fixed) || (fixed && item.app >= 256) ||
             (item.flags & ~3u) || item.count > 128 || item.label[63] ||
             (initial && (!fixed || item.count))) return false;
         pinned |= fixed;
@@ -303,19 +352,31 @@ static bool validDock(const VgDockScene& scene, bool initial)
     return pinned;
 }
 
-static int32_t createHost(uint32_t abi, VgHost** out, const VgDockScene* initial)
+static int32_t createHost(uint32_t abi, VgHost** out, const VgDockScene* initial,
+                          const VgDockPin* pins = nullptr, uint32_t count = 0)
 {
     if (!out) return VG_INVALID;
     *out = nullptr;
     if (abi != VG_ABI_VERSION) return VG_VERSION;
     if (initial && initial->version != VG_DOCK_VERSION) return VG_VERSION;
     if (initial && !validDock(*initial, true)) return VG_INVALID;
+    if (count > 40 || (count && (!pins || !initial))) return VG_INVALID;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!validPin(pins[i])) return VG_INVALID;
+        for (uint32_t j = 0; j < i; ++j) if (pins[j].app == pins[i].app) return VG_INVALID;
+    }
     if (inUse.test_and_set()) return VG_BUSY;
     return boundary([&] {
         try {
             auto host = std::make_unique<VgHost>();
             if (initial) {
                 host->dock = std::make_unique<VgHost::Dock>();
+                for (uint32_t i = 0; i < count; ++i)
+                    host->dock->bindings.emplace(pins[i].app, pins[i]);
+                if (!boundScene(*host->dock, *initial, true)) {
+                    inUse.clear();
+                    return VG_INVALID;
+                }
                 host->dock->scene = *initial;
             }
             host->start();
@@ -337,6 +398,19 @@ extern "C" int32_t __cdecl vg_create_dock(uint32_t abi, const VgDockScene* initi
 {
     if (!initial) return VG_INVALID;
     return createHost(abi, out, initial);
+}
+
+extern "C" int32_t __cdecl vg_create_dock_with_pins(uint32_t abi, const VgDockScene* initial,
+                                                      const VgDockPin* pins, uint32_t count, VgHost** out)
+{
+    if (!initial) return VG_INVALID;
+    return createHost(abi, out, initial, pins, count);
+}
+
+extern "C" int32_t __cdecl vg_dock_pin(VgHost* host, uint64_t app, VgDockPin* out)
+{
+    if (!host || !out || !customSlot(app)) return VG_INVALID;
+    return boundary([&] { return host->readPin(app, *out); });
 }
 
 extern "C" int32_t __cdecl vg_dock_read(VgHost* host, VgDockInventory* out)

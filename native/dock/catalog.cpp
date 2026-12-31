@@ -3,6 +3,7 @@
 // native/core/shell/task_rules.h:84-98. MIT, see third-party/atrium/LICENSE.
 // Copyright (c) 2026 wynter-yaxley and Atrium Desktop contributors
 #include "catalog.h"
+#include "app_index.h"
 #include "identity.h"
 
 #include <appmodel.h>
@@ -247,11 +248,42 @@ HWND activationTarget(HWND owner, DWORD process)
 } // namespace
 
 struct Catalog::State {
+    struct Binding {
+        Launch pin;
+        Id generation;
+        DWORD process{};
+        FILETIME created{};
+    };
+    std::map<Id, Binding> pins;
     Builtins builtins;
     Microsoft::WRL::ComPtr<IVirtualDesktopManager> desktops;
     std::map<std::wstring, Id, Ordinal> ids;
     std::vector<Target> targets;
     Id nextApp{256}, nextToken{1};
+
+    Id match(const Identity& info) const
+    {
+        // Prefer a process launched by this exact shortcut, then a published
+        // package or a path + window ID. Don't guess between argument variants.
+        Id best{};
+        int score{};
+        for (const auto& [id, binding] : pins) {
+            const auto& pin = binding.pin;
+            int rank{};
+            if (pin.target.empty()) {
+                if (!info.package.empty() && same(info.package, pin.model)) rank = 3;
+            } else if (same(info.file, pin.target)) {
+                if (binding.process == info.process && CompareFileTime(&binding.created, &info.created) == 0)
+                    return id;
+                if (!pin.model.empty() && same(pin.model, info.model)) rank = 3;
+                else if (!identity::sharedHost(info.file) && (pin.model.empty() || info.model.empty()))
+                    rank = pin.args.empty() ? 2 : 1;
+            }
+            if (rank > score) { best = id; score = rank; }
+            else if (rank == score) best = 0;
+        }
+        return best;
+    }
 
     bool current(const Target& target) const
     {
@@ -268,6 +300,38 @@ Catalog::Catalog() : state(std::make_unique<State>())
 }
 
 Catalog::~Catalog() = default;
+
+bool Catalog::bind(std::map<Id, Launch> pins)
+{
+    bool changed = false;
+    for (auto& [id, pin] : pins) {
+        const auto old = state->pins.find(id);
+        if (old != state->pins.end() && sameLaunch(old->second.pin, pin) &&
+            old->second.pin.source == pin.source && old->second.pin.model == pin.model) continue;
+        state->pins.insert_or_assign(id, State::Binding{std::move(pin), state->nextToken++});
+        changed = true;
+    }
+    return std::erase_if(state->pins, [&](const auto& pair) { return !pins.contains(pair.first); }) || changed;
+}
+
+Id Catalog::builtin(const Launch& pin) const
+{
+    if (!pin.args.empty()) return 0;
+    // A link pointing at a real EXE cannot claim a built-in by setting an ID.
+    if (!pin.target.empty())
+        return state->builtins.identify(pin.target, pin.model, {}, L"CabinetWClass");
+    return state->builtins.identify({}, pin.model, pin.model, {});
+}
+
+std::wstring Catalog::pinSource(Id app) const
+{
+    for (const auto& t : state->targets) {
+        if (t.app != app || !state->current(t)) continue;
+        if (!t.identity.package.empty()) return L"shell:AppsFolder\\" + t.identity.package;
+        if (!identity::sharedHost(t.identity.file)) return t.identity.file;
+    }
+    return {};
+}
 
 std::vector<Window> Catalog::scan()
 {
@@ -287,12 +351,13 @@ std::vector<Window> Catalog::scan()
         const auto old = std::find_if(state->targets.begin(), state->targets.end(), [&](const Target& t) {
             return t.hwnd == hwnd && t.type == item.type && t.identity.matches(info);
         });
-        if (old != state->targets.end()) {
+        const auto pin = state->match(info);
+        if (old != state->targets.end() && (pin == old->app || (!pin && (old->app < 16 || old->app >= 256)))) {
             item.token = old->token;
             item.app = old->app;
         } else {
             item.token = state->nextToken++;
-            item.app = state->builtins.identify(info.file, info.model, info.package, item.type);
+            item.app = pin ? pin : state->builtins.identify(info.file, info.model, info.package, item.type);
             if (!item.app && info.model.empty() && (identity::sharedHost(info.file) ||
                 (same(item.type, L"ApplicationFrameWindow") && info.owner == info.process))) {
                 // Keep anonymous hosts stable only for the lifetime of this target.
@@ -334,6 +399,11 @@ bool Catalog::activate(Id token)
 
 bool Catalog::launch(Id app)
 {
+    if (auto it = state->pins.find(app); it != state->pins.end()) {
+        auto& binding = it->second;
+        if (binding.pin.target.empty()) return startPackaged(binding.pin);
+        return startLaunch(binding.pin, &binding.process, &binding.created);
+    }
     if (!app || app >= state->builtins.path.size()) return false;
     auto path = state->builtins.path[app];
     if (app == 2 && (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES))
@@ -365,6 +435,12 @@ std::vector<IconSource> Catalog::iconSources(Id app) const
         if (t.app == app) sources.push_back({app, t.token, t.hwnd, t.identity.owner});
     }
     std::sort(sources.begin(), sources.end(), [](const auto& a, const auto& b) { return a.token < b.token; });
+    if (const auto it = state->pins.find(app); it != state->pins.end()) {
+        const auto& pin = it->second.pin;
+        // Prefer the validated file or package even when no window exists.
+        sources.insert(sources.begin(), {app, it->second.generation, nullptr, 0,
+                                         pin.target.empty() ? pin.source : pin.target});
+    }
     return sources;
 }
 
