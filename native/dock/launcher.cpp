@@ -65,7 +65,8 @@ int Grid::move(int index, int count, int dx, int dy) const
 
 std::wstring builtin(uint64_t id) { return L"builtin:" + std::to_wstring(id); }
 
-std::vector<size_t> matches(std::span<const AppEntry> apps, const std::wstring& text)
+std::vector<size_t> matches(std::span<const AppEntry> apps, const std::wstring& text,
+                            Ranker rank, uint64_t catalog, uint64_t queryId)
 {
     std::vector<size_t> hits;
     const auto first = text.find_first_not_of(L" \t");
@@ -75,15 +76,53 @@ std::vector<size_t> matches(std::span<const AppEntry> apps, const std::wstring& 
         return hits;
     }
     const auto query = text.substr(first, text.find_last_not_of(L" \t") - first + 1);
-    std::vector<size_t> others;
+    std::vector<size_t> prefixes, others;
+    wchar_t locale[LOCALE_NAME_MAX_LENGTH]{};
+    const bool batch = rank && apps.size() <= 4096 && GetUserDefaultLocaleName(locale, ARRAYSIZE(locale));
+    std::vector<Candidate> candidates;
+    if (batch) candidates.reserve(apps.size());
     for (size_t i = 0; i < apps.size(); ++i) {
         const auto& name = apps[i].label;
-        const auto offset = FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
-            name.data(), int(name.size()), query.data(), int(query.size()), nullptr, nullptr, nullptr, 0);
-        if (offset >= 0) (offset == 0 ? hits : others).push_back(i);
+        Local local = Local::Miss;
+        if (CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE, name.data(), int(name.size()),
+                            query.data(), int(query.size()), nullptr, nullptr, 0) == CSTR_EQUAL) {
+            local = Local::Exact;
+            hits.push_back(i);
+        } else {
+            const auto offset = FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
+                name.data(), int(name.size()), query.data(), int(query.size()), nullptr, nullptr, nullptr, 0);
+            if (offset >= 0) {
+                local = offset == 0 ? Local::Prefix : Local::Contains;
+                (offset == 0 ? prefixes : others).push_back(i);
+            }
+        }
+        if (batch) candidates.push_back({name, local});
     }
+    hits.insert(hits.end(), prefixes.begin(), prefixes.end());
     hits.insert(hits.end(), others.begin(), others.end());
-    return hits;
+    if (!batch) return hits;
+    auto reply = rank(catalog, queryId, query, locale, candidates);
+    if (!reply || reply->catalog != catalog || reply->query != queryId ||
+        reply->hits.size() > apps.size()) return hits;
+    // Reject the whole reply on bad ordering, lost NLS hits or foreign indices.
+    std::vector<bool> seen(apps.size());
+    std::vector<size_t> ordered;
+    int last = -1;
+    for (const auto [i, reason] : reply->hits) {
+        constexpr int scores[]{0, 1, 2, 3, 3, 4, 5, 5};
+        if (size_t(reason) >= ARRAYSIZE(scores)) return hits;
+        const int score = scores[size_t(reason)];
+        if (i >= apps.size() || seen[i] || score < last ||
+            (score == last && i < ordered.back()) ||
+            (score == 0) != (candidates[i].local == Local::Exact) ||
+            (score == 1) != (candidates[i].local == Local::Prefix) ||
+            (score > 4 && candidates[i].local == Local::Contains)) return hits;
+        seen[i] = true;
+        ordered.push_back(i);
+        last = score;
+    }
+    for (auto i : hits) if (!seen[i]) return hits;
+    return ordered;
 }
 
 bool Library::remember(const std::wstring& key)
@@ -299,6 +338,8 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
     if (region && !SetWindowRgn(window, region, FALSE)) DeleteObject(region);
     if (page != Page::Folders) icons.start(window);
     wheel = 0;
+    composing = reselect = false;
+    committed.clear();
     trail.clear();
     catalog = std::move(entries);
     choice.reset();
@@ -325,6 +366,7 @@ void Launcher::close(bool refocus)
     if (visible()) ShowWindow(window, SW_HIDE);
     icons.update({}, 1, GetTickCount64());
     composing = false;
+    committed.clear();
     SetWindowTextW(search, L"");
     for (int i = 0; i < maxTiles; ++i) SetDlgItemTextW(window, firstTile + i, L"");
     refreshing = false;
@@ -417,7 +459,8 @@ void Launcher::update(std::vector<AppEntry> entries)
     if (pressed && IsChild(window, pressed) && GetDlgCtrlID(pressed) >= firstTile)
         SendMessageW(pressed, WM_CANCELMODE, 0, 0);
     const auto focused = GetFocus();
-    const bool keep = focused && IsChild(window, focused) && GetDlgCtrlID(focused) >= firstTile && !results.empty();
+    const bool tile = focused && IsChild(window, focused) && GetDlgCtrlID(focused) >= firstTile;
+    const bool keep = !results.empty();
     const auto previous = keep ? items[results[current]].source : std::wstring{};
     catalog = std::move(entries);
     loading = false;
@@ -425,10 +468,12 @@ void Launcher::update(std::vector<AppEntry> entries)
     if (keep) {
         const auto match = std::find_if(results.begin(), results.end(),
             [&](size_t i) { return items[i].source == previous; });
-        if (match == results.end()) SetFocus(search);
-        else {
+        if (match == results.end()) {
+            reselect = true;
+            SetFocus(search);
+        } else {
             display(int(match - results.begin()));
-            SetFocus(GetDlgItem(window, firstTile + current % grid.capacity()));
+            if (tile) SetFocus(GetDlgItem(window, firstTile + current % grid.capacity()));
         }
     }
 }
@@ -472,9 +517,14 @@ void Launcher::rebuild()
 
 void Launcher::filter()
 {
-    wchar_t query[129]{};
-    GetWindowTextW(search, query, ARRAYSIZE(query));
-    results = launcher::matches(items, query);
+    if (!composing) {
+        wchar_t query[129]{};
+        GetWindowTextW(search, query, ARRAYSIZE(query));
+        committed = query;
+        reselect = false;
+    }
+    const bool apps = page == Page::Grid || page == Page::Search;
+    results = launcher::matches(items, committed, apps ? ranker : nullptr, serial, ++querySerial);
     display(0);
 }
 
@@ -574,6 +624,7 @@ void Launcher::paint(HDC dc) const
                          page == Page::Folders ? L"文件夹堆栈" : L"最近使用";
     text(heading, {px(24), px(12), px(115), px(47)}, c.accent);
     std::wstring info = message;
+    if (reselect) info = L"原应用已失效，请用方向键重新选择";
     if (info.empty()) {
         if (page == Page::Folders) {
             if (trail.empty()) info = results.empty() ? L"仅保存在本机" : items[results[current]].source;
@@ -697,7 +748,7 @@ void Launcher::draw(const DRAWITEMSTRUCT& item) const
 
 void Launcher::choose(int index)
 {
-    if (index < 0 || index >= int(results.size())) return;
+    if (composing || index < 0 || index >= int(results.size())) return;
     const auto record = results[index];
     const auto item = items[record];
     if (page != Page::Folders) {
@@ -796,6 +847,7 @@ void Launcher::pageBy(int delta)
     const int pageIndex = current / grid.capacity();
     const int next = std::clamp(pageIndex + delta, 0, grid.pages(int(results.size())) - 1);
     if (next == pageIndex) return;
+    reselect = false;
     const bool focused = GetDlgCtrlID(GetFocus()) >= firstTile;
     display(next * grid.capacity());
     if (focused) SetFocus(GetDlgItem(window, firstTile));
@@ -870,8 +922,9 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
     }
     if (w == VK_RETURN) {
         if (!repeat) {
-            if (child == search) choose(current);
-            else command(id);
+            if (child == search) {
+                if (!reselect) choose(current);
+            } else command(id);
         }
         return true;
     }
@@ -894,7 +947,10 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
 #endif
     const int next = grid.move(current, int(results.size()), (w == VK_RIGHT) - (w == VK_LEFT),
                                 (w == VK_DOWN) - (w == VK_UP));
-    if (next != current) display(next);
+    if (next != current || reselect) {
+        reselect = false;
+        display(next);
+    }
     if (child != search) SetFocus(GetDlgItem(window, firstTile + current % grid.capacity()));
     return true;
 }
@@ -902,8 +958,15 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
 LRESULT CALLBACK Launcher::childProc(HWND child, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data)
 {
     auto& panel = *reinterpret_cast<Launcher*>(data);
-    if (msg == WM_IME_STARTCOMPOSITION) panel.composing = true;
-    if (msg == WM_IME_ENDCOMPOSITION) panel.composing = false;
+    if (child == panel.search && msg == WM_IME_STARTCOMPOSITION) panel.composing = true;
+    if (child == panel.search && msg == WM_IME_ENDCOMPOSITION) {
+        const auto result = DefSubclassProc(child, msg, w, l);
+        panel.composing = false;
+        wchar_t query[129]{};
+        GetWindowTextW(child, query, ARRAYSIZE(query));
+        if (panel.visible() && !panel.refreshing && query != panel.committed) panel.filter();
+        return result;
+    }
     if (msg == WM_KEYDOWN && panel.visible() && panel.key(child, w, l)) return 0;
     if (msg == WM_CHAR && !panel.composing && (w == VK_RETURN || w == VK_ESCAPE || w == VK_TAB)) return 0;
     if (msg == WM_MOUSEWHEEL) return SendMessageW(panel.window, msg, w, l);
@@ -953,7 +1016,7 @@ LRESULT CALLBACK Launcher::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         if (LOWORD(w) == queryId && HIWORD(w) == EN_CHANGE) p.stackPanel.pending.reset();
 #endif
         if (!p.visible() || p.refreshing || p.modal) return 0;
-        if (LOWORD(w) == queryId && HIWORD(w) == EN_CHANGE) p.filter();
+        if (LOWORD(w) == queryId && HIWORD(w) == EN_CHANGE && !p.composing) p.filter();
         else if (HIWORD(w) == BN_CLICKED && l && GetDlgItem(hwnd, LOWORD(w)) == reinterpret_cast<HWND>(l))
             p.command(LOWORD(w));
         return 0;

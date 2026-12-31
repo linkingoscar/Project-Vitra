@@ -70,6 +70,31 @@ void models(const fs::path& root)
     require(launcher::matches(apps, L"  eDIT ") == std::vector<size_t>{1, 0}, "prefix before substring");
     require(launcher::matches(apps, L"记事") == std::vector<size_t>{2} &&
             launcher::matches(apps, L"a.exe --test").empty(), "local labels only");
+    using namespace launcher;
+    const std::vector<AppEntry> names{{L"WX tool", L"a"}, {L"微信", L"b"}, {L"wx", L"c"},
+                                      {L"my wx", L"d"}, {L"WX", L"e"}};
+    const std::vector<size_t> fallback{2, 4, 0, 3};
+    require(matches(names, L"wx") == fallback, "NLS exact before prefixes, stable ties");
+    const auto rank = [](uint64_t catalog, uint64_t query, std::wstring_view text, std::wstring_view locale,
+                         std::span<const Candidate> entries) -> std::optional<Batch> {
+        require(catalog == 11 && text == L"wx" && !locale.empty() && entries.size() == 5 &&
+                entries[0].local == Local::Prefix && entries[1].label == L"微信" &&
+                entries[1].local == Local::Miss && entries[2].local == Local::Exact &&
+                entries[3].local == Local::Contains, "one complete NLS snapshot");
+        Batch reply{catalog, query, {{2, Reason::Exact}, {4, Reason::Exact}, {0, Reason::Prefix},
+                                     {1, Reason::Alias}, {3, Reason::Contains}}};
+        if (query == 2) ++reply.catalog;
+        if (query == 3) --reply.query;
+        if (query == 4) reply.hits[3].index = entries.size();
+        if (query == 5) reply.hits[3].index = 0;
+        if (query == 6) std::swap(reply.hits[0], reply.hits[1]);
+        if (query == 7) reply.hits.pop_back();
+        if (query == 8) return {};
+        return reply;
+    };
+    require(matches(names, L" wx ", rank, 11, 1) == std::vector<size_t>{2, 4, 0, 1, 3}, "batch order");
+    for (uint64_t q = 2; q <= 8; ++q)
+        require(matches(names, L"wx", rank, 11, q) == fallback, "bad batch falls back atomically");
 
     fs::create_directory(root / L"child");
     std::ofstream(root / L"visible.txt") << "fixture";
@@ -251,6 +276,42 @@ void controls(const fs::path& root)
     panel.update(apps);
     SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
     require(!panel.visible() && owner.result && owner.result->source == apps.back().source, "pending search preserved");
+    owner.result.reset();
+    const std::vector<AppEntry> old{{L"微信工具", launcher::builtin(1)}, {L"微信工具", launcher::builtin(2)}};
+    const std::vector<AppEntry> fresh{{L"微信", launcher::builtin(3)}, old[0], old[1]};
+    for (bool tile : {false, true}) {
+        require(panel.show(Launcher::Page::Search, 1.f, old, true), "show partial results");
+        SetWindowTextW(search, L"微信");
+        SendMessageW(search, WM_KEYDOWN, VK_DOWN, 0);
+        if (tile) SetFocus(GetDlgItem(panel.handle(), 111));
+        panel.update(fresh);
+        const auto focus = tile ? GetDlgItem(panel.handle(), 112) : search;
+        require(GetFocus() == focus, "refresh retained keyboard focus");
+        SendMessageW(focus, WM_KEYDOWN, VK_RETURN, 0);
+        require(owner.result && owner.result->source == old[1].source, "selection retained by source");
+        owner.result.reset();
+    }
+    require(panel.show(Launcher::Page::Search, 1.f, old, true), "show IME search");
+    SendMessageW(search, WM_IME_STARTCOMPOSITION, 0, 0);
+    SetWindowTextW(search, L"微信");
+    panel.update(fresh);
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
+    SendMessageW(panel.handle(), WM_COMMAND, MAKEWPARAM(110, BN_CLICKED),
+                 reinterpret_cast<LPARAM>(GetDlgItem(panel.handle(), 110)));
+    require(panel.visible() && !owner.result, "no activation while composing");
+    SendMessageW(search, WM_IME_ENDCOMPOSITION, 0, 0);
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 1LL << 30);
+    require(panel.visible() && !owner.result, "commit autorepeat ignored");
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
+    require(owner.result && owner.result->source == fresh[0].source, "committed exact result");
+    owner.result.reset();
+    require(panel.show(Launcher::Page::Search, 1.f, old, true), "show disappearing result");
+    panel.update({fresh[0]});
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
+    require(panel.visible() && !owner.result, "no implicit substitute");
+    SendMessageW(search, WM_KEYDOWN, VK_DOWN, 0);
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
+    require(owner.result && owner.result->source == fresh[0].source, "explicit reselection");
     owner.result.reset();
     require(panel.show(Launcher::Page::Grid, 1.f, apps, false), "show grid");
     UpdateWindow(panel.handle());
