@@ -91,6 +91,7 @@ private:
     };
     std::optional<MinimizeFlight> flight;
     uint64_t previewSerial{};
+    uint64_t hoverApp{}, hoverDue{};
     uint32_t behavior{};
     UINT shellHook{};
     std::map<uint64_t, uint64_t> alerts;

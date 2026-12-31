@@ -331,7 +331,6 @@ bool Bar::setStyle(const VgDockStyle& style, bool preview)
 
 void Bar::layout(Geometry& g, RECT work, float scale)
 {
-    cancelEffects();
     deferredLayout = false;
     menu.close();
     const float oldDpi = dpi;
@@ -353,6 +352,12 @@ void Bar::layout(Geometry& g, RECT work, float scale)
         tiles.push_back({item.app, label, item.count, (item.flags & 2) != 0, {}, attentionFor(item)});
         keep = keep && art.tiles[i].app == item.app;
     }
+    // A late placement of the same row must not consume the dwell timer.
+    // There may be no further mouse movement while the user waits.
+    if (!hoverApp || !tracking || !keep || art.hovered < 0 || art.hovered >= n ||
+        tiles[art.hovered].app != hoverApp || !tiles[art.hovered].count ||
+        g.dockEdge != art.metrics.edge || !EqualRect(&g.panel, &placement.panel))
+        cancelEffects();
     art.tiles = std::move(tiles);
     refreshIcons();
     if (!keep) {
@@ -1091,6 +1096,8 @@ RECT Bar::screenTile(int index) const
 
 void Bar::cancelEffects()
 {
+    hoverApp = hoverDue = 0;
+    if (tracking) observePreview(input, PreviewStep::Cancel, art.hovered);
     ++previewSerial;
     previewSession = {};
     flight.reset();
@@ -1121,6 +1128,7 @@ bool Bar::previewWindows(int index, bool keyboard)
     // Shell calls may pump cancellation or a newer hover. Retain captions
     // only for the group being previewed, never in the cross-language ABI.
     const auto windows = scan();
+    observePreview(input, PreviewStep::Scan, index);
     // A cancelled opening must not trigger the keyboard's fallback menu.
     if (serial != previewSerial || !effectsAllowed() || art.pressed >= 0 || index >= count() ||
         art.tiles[index].app != app || (!keyboard && (!tracking || art.hovered != index))) return true;
@@ -1129,6 +1137,7 @@ bool Bar::previewWindows(int index, bool keyboard)
 
 bool Bar::openPreview(int index, PreviewSnapshot snapshot, bool keyboard)
 {
+    observePreview(input, PreviewStep::Snapshot, INT_PTR(snapshot.targets.size()));
     if (!snapshot.session || snapshot.targets.empty() ||
         !effects.preview(input, snapshot, screenTile(index), art.metrics.edge, dpi, reduced) ||
         !SetTimer(input, effectClock, 80, nullptr)) {
@@ -1140,6 +1149,7 @@ bool Bar::openPreview(int index, PreviewSnapshot snapshot, bool keyboard)
         return true;
     }
     previewSession = std::move(snapshot);
+    observePreview(input, PreviewStep::Shown, INT_PTR(previewSession.targets.size()));
     if (keyboard) effects.previewKey(VK_HOME);
     return true;
 }
@@ -1262,10 +1272,16 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         return 0;
     }
     if (msg == WM_TIMER && (w == previewDelay || w == effectClock)) {
+        if (w == previewDelay)
+            observePreview(input, PreviewStep::Timer, interactive && effectsAllowed() ? art.hovered : -1);
         if (!interactive || !effectsAllowed()) cancelEffects();
         else if (w == previewDelay) {
+            // A queued timer message can outlive KillTimer or a change of tile.
+            if (!hoverApp || GetTickCount64() < hoverDue) return 0;
             KillTimer(input, previewDelay);
-            previewWindows(art.hovered, false);
+            const auto app = std::exchange(hoverApp, 0);
+            if (tracking && art.hovered >= 0 && art.hovered < count() &&
+                art.tiles[art.hovered].app == app) previewWindows(art.hovered, false);
         } else if (effects.active()) tickEffects();
         return 0;
     }
@@ -1386,6 +1402,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return TRUE;
     case WM_MOUSEMOVE: {
+        const bool entering = !tracking;
         // TME_LEAVE remains armed until the pointer leaves the client.
         // Avoid submitting the same request on every high-rate mouse sample.
         if (!tracking) {
@@ -1393,17 +1410,28 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             tracking = scriptedDockMotion(input) || TrackMouseEvent(&track) != FALSE;
         }
         const auto index = hit(l);
-        if (behavior == 2 && !presenting && index != art.hovered && art.pressed < 0 &&
+        if (entering || index != art.hovered) {
+            observePreview(input, PreviewStep::Behavior, behavior);
+            observePreview(input, PreviewStep::Hit, index);
+        }
+        if (behavior == 2 && !presenting && (entering || index != art.hovered) && art.pressed < 0 &&
             (!effects.active() || effects.previewing())) {
             const bool switching = effects.previewing();
             cancelEffects();
-            if (index >= 0 && index < count() && art.tiles[index].count)
-                SetTimer(input, previewDelay, switching ? 130 : 330, nullptr);
+            if (index >= 0 && index < count() && art.tiles[index].count) {
+                const UINT delay = switching ? 130 : 330;
+                hoverDue = GetTickCount64() + delay;
+                const auto armed = SetTimer(input, previewDelay, delay, nullptr);
+                if (armed) hoverApp = art.tiles[index].app;
+                observePreview(input, PreviewStep::Arm, armed ? INT_PTR(art.tiles[index].count) : -1);
+            }
         }
         target(index, -1, layout::vertical(art.metrics.edge) ? GET_Y_LPARAM(l) : GET_X_LPARAM(l));
         return 0;
     }
     case WM_MOUSELEAVE:
+        observePreview(input, PreviewStep::Leave, art.hovered);
+        hoverApp = hoverDue = 0;
         KillTimer(input, previewDelay);
         tracking = false;
         pageWheel.Reset();

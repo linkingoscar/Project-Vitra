@@ -22,4 +22,6 @@ void observeStyle(HWND input, uint32_t iconDip);
 void observeSavedVisibility(HWND input, uint32_t mode);
 // No-op in the product. The synthetic build signals when a test tile is ready.
 void observeDock(HWND input, uint64_t firstApp, uint32_t windows, bool active, uint64_t cycleToken);
+enum class PreviewStep { Behavior, Hit, Arm, Leave, Cancel, Timer, Scan, Snapshot, Shown };
+void observePreview(HWND input, PreviewStep step, INT_PTR value);
 } // namespace vitra

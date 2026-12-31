@@ -115,6 +115,17 @@ bool dockPointer(HWND input, POINT& point)
     return true;
 }
 
+// Only synthetic, opt-in diagnostics. Never export a title, PID or HWND.
+void observePreview(HWND input, PreviewStep step, INT_PTR value)
+{
+    if (!GetPropW(input, L"TestPreviewTrace")) return;
+    constexpr const wchar_t* names[] = {L"TestPreviewBehavior", L"TestPreviewHit", L"TestPreviewArm",
+        L"TestPreviewLeave", L"TestPreviewCancel", L"TestPreviewTimer", L"TestPreviewScan",
+        L"TestPreviewSnapshot", L"TestPreviewShown"};
+    // -1 is a legitimate miss. Reserve zero for unobserved steps.
+    SetPropW(input, names[size_t(step)], reinterpret_cast<HANDLE>(value + 2));
+}
+
 // A single atomic marker lets the controller wait for the new foreground
 // snapshot after each click without sleeping or reading any window titles.
 void observeDock(HWND input, uint64_t firstApp, uint32_t windows, bool active, uint64_t cycleToken)

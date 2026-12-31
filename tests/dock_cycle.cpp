@@ -194,11 +194,15 @@ void exercise(const wchar_t* executable, bool grouped)
     SetForegroundWindow(first);
     dock.wait([&] { return GetForegroundWindow() == first; }, "fixture did not obtain foreground");
     dock.wait([&] { return GetPropW(panel, L"TestCyclePin") != nullptr; }, "fixture pin was not restored");
-    const auto observed = [&] { return reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestCyclePin")); };
+    // The property stores count + 1, since a count of zero is valid.
+    const auto observed = [&] {
+        const auto marker = reinterpret_cast<INT_PTR>(GetPropW(panel, L"TestCyclePin"));
+        return marker ? int(marker - 1) : -1;
+    };
     try {
-        dock.wait([&] { return observed() == 4; }, "fixture pin did not match three windows");
+        dock.wait([&] { return observed() == 3; }, "fixture pin did not match three windows");
     } catch (...) {
-        std::fprintf(stderr, "cycle: fixture match count=%zu\n", observed() ? observed() - 1 : 0);
+        std::fprintf(stderr, "cycle: fixture match count=%d\n", observed());
         for (auto hwnd : windows) {
             DWORD cloaked{};
             DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
@@ -234,7 +238,7 @@ void exercise(const wchar_t* executable, bool grouped)
             const bool pumping = SendMessageTimeoutW(panel, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1000, &result) != 0;
             std::fprintf(stderr, "cycle: visible=%d iconic=%d foregroundStillTarget=%d\n",
                          !!IsWindowVisible(panel), !!IsIconic(panel), GetForegroundWindow() == next);
-            std::fprintf(stderr, "cycle click=%u foregroundChanged=%d panelActive=%d pumping=%d menu=%d observed=%zu tokenChanged=%d\n",
+            std::fprintf(stderr, "cycle click=%u foregroundChanged=%d panelActive=%d pumping=%d menu=%d observed=%d tokenChanged=%d\n",
                 clicks, next != before, next == panel, pumping, !!dock.visible(L"VitraDockMenu"),
                 observed(), token(count) != old);
             throw;
@@ -346,7 +350,7 @@ void exercise(const wchar_t* executable, bool grouped)
         // token order even though titles repeat and foreground order changes.
         const auto append = [&](int from, int through) {
             for (int i = from; i <= through; ++i) createWindow(i);
-            dock.wait([&] { return observed() == UINT_PTR(through + 1); }, "preview count did not settle");
+            dock.wait([&] { return observed() == through; }, "preview count did not settle");
         };
         append(3, 4);
         append(5, 5);
@@ -367,16 +371,30 @@ void exercise(const wchar_t* executable, bool grouped)
         // A click can leave the first tile hot while the title chooser and
         // settings are open. A move inside that same tile is not an entry.
         // Deliver an actual leave -> enter pair without moving the OS cursor.
-        require(SetPropW(panel, L"TestPerfEnabled", panel) != FALSE, "enable hover fixture");
+        require(SetPropW(panel, L"TestPerfEnabled", panel) && SetPropW(panel, L"TestPreviewTrace", panel),
+                "enable hover fixture");
+        const auto trace = [&](const char* event) {
+            const auto value = [&](const wchar_t* key) {
+                return int(reinterpret_cast<INT_PTR>(GetPropW(panel, key))) - 2;
+            };
+            std::printf("%s: group=%d mode=%d hit=%d armed=%d leave=%d cancel=%d timer=%d scan=%d "
+                        "snapshot=%d shown=%d popupReads=%u captionReads=%u (-2 absent)\n", event, observed(),
+                        value(L"TestPreviewBehavior"), value(L"TestPreviewHit"), value(L"TestPreviewArm"),
+                        value(L"TestPreviewLeave"), value(L"TestPreviewCancel"), value(L"TestPreviewTimer"),
+                        value(L"TestPreviewScan"), value(L"TestPreviewSnapshot"), value(L"TestPreviewShown"),
+                        popups, captions);
+        };
         send(panel, WM_MOUSELEAVE, 0, 0);
         send(panel, WM_MOUSEMOVE, 0, point);
-        try {
-            dock.wait([&] { return position(L"1/5"); }, "hover did not open the full group");
-        } catch (...) {
-            std::fprintf(stderr, "hover: visible=%d group=%zu menu=%d popupReads=%u captionReads=%u\n",
-                         !!IsWindowVisible(panel), observed(), !!IsWindowVisible(menu), popups, captions);
-            throw;
-        }
+        const auto deadline = GetTickCount64() + 3000;
+        bool hoverPassed{};
+        dock.wait([&] {
+            // The real runner cursor may cross a card after the popup opens.
+            // Check group size here. Keyboard focus has separate assertions.
+            hoverPassed = position(L"/5");
+            return hoverPassed || GetTickCount64() >= deadline;
+        }, "hover check stalled");
+        trace("Dock hover");
         post(panel, WM_MOUSELEAVE, 0, 0);
         key(VK_ESCAPE);
         dock.wait([&] { return !popup(); }, "hover dismissal");
@@ -387,7 +405,11 @@ void exercise(const wchar_t* executable, bool grouped)
             return popup() != nullptr;
         };
         key(VK_HOME);
-        if (open()) {
+        const auto keyboardOpened = open();
+        trace("Dock keyboard");
+        RemovePropW(panel, L"TestPreviewTrace");
+        if (keyboardOpened) {
+            dock.wait([&] { return position(L"1/5"); }, "keyboard focus did not start at first card");
             key(VK_NEXT);
             key(VK_ESCAPE);
             dock.wait([&] { return !popup(); }, "Escape left stale preview");
@@ -414,7 +436,7 @@ void exercise(const wchar_t* executable, bool grouped)
             const auto old = popup();
             require(DestroyWindow(windows[32]), "retire last fixture");
             windows[32] = nullptr;
-            dock.wait([&] { return observed() == 32 && popup() != old && position(L"请重新选择"); },
+            dock.wait([&] { return observed() == 31 && popup() != old && position(L"请重新选择"); },
                       "preview not refreshed");
             append(32, 32);
             key(VK_RETURN);
@@ -423,7 +445,7 @@ void exercise(const wchar_t* executable, bool grouped)
             require(popup() && GetForegroundWindow() != windows[32], "stale focus selected replacement");
             key(VK_ESCAPE);
             dock.wait([&] { return !popup(); }, "stale picker remained");
-            std::puts("Dock preview: hover, 5th, 32nd, Escape, title changes and same-position replacement passed");
+            std::puts("Dock preview: 5th, 32nd, Escape, title changes and same-position replacement passed");
         } else {
             post(menu, WM_KEYDOWN, VK_ESCAPE, 0);
             dock.wait([&] { return !IsWindowVisible(menu); }, "title fallback did not close");
@@ -460,6 +482,8 @@ void exercise(const wchar_t* executable, bool grouped)
         post(query, WM_KEYDOWN, VK_ESCAPE, 0);
         dock.wait([&] { return !IsWindowVisible(launcher); }, "launcher stuck after answer");
         std::puts("Dock launcher: F6, Rust batch alias, display-only arithmetic and conversion passed");
+        require(hoverPassed, "hover did not open the full group");
+        require(keyboardOpened, "keyboard preview fell back to title menu");
     }
     require(!GetPropW(panel, L"TestConsentRequests"), "unexpected capture request");
     post(panel, WM_CLOSE, 0, 0);
