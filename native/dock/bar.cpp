@@ -167,7 +167,8 @@ void Bar::bindPins()
 
 bool Bar::sync(bool poll)
 {
-    if (dialog || art.pressed >= 0 || IsWindowVisible(menu.window)) return false;
+    const auto defer = [&] { return dialog || art.pressed >= 0 || IsWindowVisible(menu.window); };
+    if (defer()) return false;
     if (poll) {
         organizer.menuClosed();
         const auto now = GetTickCount64();
@@ -181,9 +182,12 @@ bool Bar::sync(bool poll)
             draw();
         }
         if (now >= nextScan) scan();
+        // Shell calls during a scan can pump input. Leave the scene queued
+        // if an interaction started meanwhile: layout would release capture.
+        if (defer()) return false;
     }
     const auto next = host.takeScene();
-    if (!next) return false;
+    if (!next) return deferredLayout;
     if (next->reserved == VG_DOCK_ROLLBACK) {
         adding = 0;
         notice(L"固定列表未保存，已还原");
@@ -215,7 +219,7 @@ bool Bar::sync(bool poll)
         }
         observe();
         if (dirty) draw();
-        return false;
+        return deferredLayout;
     }
     bindPins();
     if (adding && pinned(adding)) {
@@ -228,6 +232,7 @@ bool Bar::sync(bool poll)
 
 void Bar::layout(Geometry& g, RECT work, float scale)
 {
+    deferredLayout = false;
     menu.close();
     const float oldDpi = dpi;
     const auto placement = layout::place(work, scale, int(scene.count), requestedPage < 0 ? start : requestedPage);
@@ -672,6 +677,12 @@ void Bar::choose(int index, bool context, bool retry)
 
 std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactive)
 {
+    // Coalesce previously posted show/page requests until release. Display
+    // changes and session restrictions still cancel a drag immediately.
+    if (msg == relayout && art.pressed >= 0) {
+        deferredLayout = true;
+        return 0;
+    }
     // Explorer can restart even during a session lock. Maintain registration
     // while suppressing all user actions until the panel is available again.
     if (auto event = tray.handle(msg, w, l)) {

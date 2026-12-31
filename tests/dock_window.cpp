@@ -2,11 +2,11 @@
 // for the test executable. No screenshots, launcher clicks or OS prompts.
 #include <windows.h>
 #include <wtsapi32.h>
+#include "bar.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <stdexcept>
 #include <string>
 
@@ -76,13 +76,17 @@ void queueSettings(HWND panel)
             PostMessageW(panel, WM_KEYDOWN, VK_APPS, 0), "could not queue settings keys");
 }
 
+bool hasCapture(HWND window)
+{
+    const auto thread = GetWindowThreadProcessId(window, nullptr);
+    GUITHREADINFO info{sizeof(info)};
+    return thread && GetGUIThreadInfo(thread, &info) && info.hwndCapture == window;
+}
+
 bool readyMenu(HWND popup, HWND panel)
 {
-    if (!popup || GetWindow(popup, GW_OWNER) != panel) return false;
     // Menu::show sets capture after making the popup visible and taking focus.
-    const auto thread = GetWindowThreadProcessId(popup, nullptr);
-    GUITHREADINFO info{sizeof(info)};
-    return thread && GetGUIThreadInfo(thread, &info) && info.hwndCapture == popup;
+    return popup && GetWindow(popup, GW_OWNER) == panel && hasCapture(popup);
 }
 
 void chooseSetting(const PROCESS_INFORMATION& child, HWND panel, int upFromQuit)
@@ -281,14 +285,17 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
     if (!restart && bar.right - bar.left >= MulDiv(216, height, 80)) {
         require(!std::filesystem::exists(order), "wrote settings without an edit");
         const LPARAM second = MAKELPARAM(MulDiv(109, height, 80), height / 2);
-        send(panel, WM_LBUTTONDOWN, MK_LBUTTON, point);
-        send(panel, WM_MOUSEMOVE, MK_LBUTTON, second);
-        send(panel, WM_LBUTTONUP, 0, second);
-        waitFor(child.hProcess, [&] {
-            std::ifstream file(order);
-            int a{}, b{};
-            return (file >> a >> b) && a == 2 && b == 1;
-        }, "drag did not reorder pins");
+        // Queue normal input behind any outstanding layout. A synchronous
+        // cross-process send can interrupt the previous activation or scan.
+        require(PostMessageW(panel, WM_LBUTTONDOWN, MK_LBUTTON, point) != FALSE, "could not queue press");
+        waitFor(child.hProcess, [&] { return hasCapture(panel); }, "drag did not acquire capture");
+        // Force a delayed startup layout in the middle of a real drag.
+        send(panel, vitra::dock::Bar::relayout, 0, 0);
+        require(hasCapture(panel), "deferred layout cancelled drag capture");
+        require(PostMessageW(panel, WM_MOUSEMOVE, MK_LBUTTON, second) &&
+                PostMessageW(panel, WM_LBUTTONUP, 0, second), "could not queue drag and release");
+        waitFor(child.hProcess, [&] { return !hasCapture(panel) && prefix(order).starts_with("2\n1\n"); },
+                "drag did not reorder pins");
     }
 
     if (synthetic) {

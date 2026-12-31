@@ -53,7 +53,7 @@ private:
     std::thread indexer;
     std::atomic<bool> stopping{}, indexed{};
     std::vector<AppEntry> entries;
-    bool listing{}, dialog{};
+    bool listing{}, dialog{}, deferredLayout{};
     Art art;
     int start{}, slots{1}, requestedPage{-1};
     float dpi{1.f};
