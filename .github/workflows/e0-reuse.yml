@@ -39,7 +39,7 @@ jobs:
             Write-Host "PASS $case"
           }
           if ($failures.Count) { throw ($failures -join ', ') }
-      - name: Compile the isolated rectangle type and check crates.io candidates
+      - name: Compile the isolated rectangle type
         if: "!cancelled() && steps.fetch.outcome == 'success'"
         run: |
           Set-Location "$env:RUNNER_TEMP/e0/seelen"
@@ -62,10 +62,41 @@ jobs:
           if (!(Select-String -Path Cargo.lock -SimpleMatch '60708bf7981518d09095d6f5673ce5cf6a64f1e0d9708b554f670e6d9d2bd9a9' -Quiet)) { throw 'Unexpected keyframe package' }
           cargo test --locked --lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($crate in 'keyframe@1.1.1','serde@1.0.229','serde_json@1.0.154','serde_path_to_error@0.1.20','schemars@1.2.1','arc-swap@1.9.5','crossbeam-channel@0.5.17','windows@0.62.2') {
+      - name: Resolve independent packages from a fresh registry and test JSON round trips
+        if: "!cancelled() && steps.fetch.outcome == 'success'"
+        run: |
+          $env:CARGO_HOME = Join-Path $env:RUNNER_TEMP 'e0-registry'
+          $scratch = New-Item -Type Directory -Path "$env:RUNNER_TEMP/e0/config-test"
+          Set-Location $scratch.FullName
+          Copy-Item "$env:GITHUB_WORKSPACE/tests/e0/config_test.rs" .
+          $resolved = $false
+          foreach ($version in '1.0.229','1.0.228') {
+            @"
+          [package]
+          name = "e0_config"
+          version = "0.0.0"
+          edition = "2021"
+          publish = false
+
+          [lib]
+          path = "config_test.rs"
+
+          [dependencies]
+          serde = { version = "=$version", features = ["derive"] }
+          serde_json = "=1.0.154"
+          serde_path_to_error = "=0.1.20"
+          "@ | Set-Content -LiteralPath Cargo.toml -Encoding utf8NoBOM
+            cargo generate-lockfile
+            if ($LASTEXITCODE -eq 0) { $resolved = $true; break }
+            Write-Host "Unconfirmed serde@$version"
+          }
+          if (!$resolved) { throw 'No source-verified serde candidate resolved' }
+          cargo test --locked --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Write-Host "PASS CONFIG serde@$version"
+          foreach ($crate in 'keyframe@1.1.1',"serde@$version",'serde_json@1.0.154','serde_path_to_error@0.1.20','schemars@1.2.1','arc-swap@1.9.5','crossbeam-channel@0.5.17','windows@0.62.2') {
             $info = cargo info --registry crates-io $crate
-            if ($LASTEXITCODE) { Write-Host "Unconfirmed $crate"; continue }
+            if ($LASTEXITCODE) { throw "Unconfirmed $crate" }
             $license = $info | Select-String '^license:'
             Write-Host "REGISTRY $crate $license"
           }
-          exit 0
