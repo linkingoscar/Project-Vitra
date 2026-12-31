@@ -13,6 +13,15 @@ SOURCE.txt identifies the revision. The executable embeds this notice,
 the source information and the licenses as RCDATA resources 102 through 108.
 The source archive includes the build workflow and third-party manifests.
 
+## E13 integration tests
+
+The independent test targets compile Atrium's launchpad_model.h,
+folder_stack_layout.h and genie_mesh.h, and MacDock's calculator.rs,
+unchanged at the MIT revisions below. The Genie reversal case adapts
+Atrium's native/tests/genie_mesh.cpp. The source paths and IDs are
+recorded in third-party/modules.json. The test models do not add a
+second animation engine or a calculator action to the shipping Dock.
+
 ## E12 Dock motion, coverage and glass
 
 Vitra adapts the pinned MacDock motion, frame and surface routines for
