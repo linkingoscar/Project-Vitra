@@ -1,6 +1,7 @@
 #include "host.h"
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 
@@ -168,7 +169,8 @@ int VgHost::poll(uint32_t timeout, VgEvent& out)
 {
     std::unique_lock lock(mutex);
     if (!changed.wait_for(lock, std::chrono::milliseconds(timeout),
-        [&] { return count || dirty || action || stopping; })) return VG_TIMEOUT;
+        [&] { return count || dirty || action || stopping || (dock && (dock->changed || dock->pending)); }))
+        return VG_TIMEOUT;
     if (count) {
         out = replies[head];
         head = (head + 1) % replies.size();
@@ -179,6 +181,17 @@ int VgHost::poll(uint32_t timeout, VgEvent& out)
     } else if (action) {
         out = *action;
         action.reset();
+    } else if (!stopping && dock && dock->pending) {
+        out = snapshot;
+        out.kind = VG_DOCK_EDIT;
+        out.reason = dock->edits.front();
+        --dock->pending;
+        std::move(dock->edits.begin() + 1, dock->edits.begin() + 1 + dock->pending, dock->edits.begin());
+    } else if (!stopping && dock && dock->changed) {
+        dock->changed = false;
+        out = snapshot;
+        out.kind = VG_DOCK_CHANGED;
+        out.reason = 0;
     } else return VG_CLOSING;
     return VG_OK;
 }
@@ -226,15 +239,85 @@ int VgHost::stop(uint32_t timeout)
     return VG_OK;
 }
 
-extern "C" int32_t __cdecl vg_create(uint32_t abi, VgHost** out)
+void VgHost::inventory(const VgDockInventory& next)
+{
+    std::lock_guard guard(mutex);
+    if (!dock || stopping) return;
+    dock->inventory = next;
+    dock->changed = true;
+    changed.notify_one();
+}
+
+bool VgHost::edit(uint32_t reason)
+{
+    std::lock_guard guard(mutex);
+    if (!dock || stopping || dock->pending == dock->edits.size()) return false;
+    dock->edits[dock->pending++] = reason;
+    changed.notify_one();
+    return true;
+}
+
+int VgHost::readDock(VgDockInventory& out)
+{
+    std::lock_guard guard(mutex);
+    if (!dock) return VG_INVALID;
+    if (stopping) return VG_CLOSING;
+    out = dock->inventory;
+    return VG_OK;
+}
+
+int VgHost::setDock(const VgDockScene& scene)
+{
+    {
+        std::lock_guard guard(mutex);
+        if (!dock) return VG_INVALID;
+        if (stopping) return VG_CLOSING;
+        if (scene.revision != dock->inventory.revision) return VG_EXPIRED;
+        dock->scene = scene;
+    }
+    wake();
+    return VG_OK;
+}
+
+std::optional<VgDockScene> VgHost::takeScene()
+{
+    std::lock_guard guard(mutex);
+    if (!dock || stopping) return {};
+    return std::exchange(dock->scene, std::nullopt);
+}
+
+static bool validDock(const VgDockScene& scene, bool initial)
+{
+    if (scene.size != sizeof(scene) || !scene.count || scene.count > 40 ||
+        scene.reserved > VG_DOCK_ROLLBACK || (initial && (scene.revision || scene.reserved))) return false;
+    bool pinned = false;
+    for (uint32_t i = 0; i < scene.count; ++i) {
+        const auto& item = scene.items[i];
+        const bool fixed = item.flags & 1;
+        if (!item.app || (item.app > 8 && item.app < 256) || (fixed && item.app > 8) ||
+            (item.flags & ~3u) || item.count > 128 || item.label[63] ||
+            (initial && (!fixed || item.count))) return false;
+        pinned |= fixed;
+        for (uint32_t j = 0; j < i; ++j) if (scene.items[j].app == item.app) return false;
+    }
+    return pinned;
+}
+
+static int32_t createHost(uint32_t abi, VgHost** out, const VgDockScene* initial)
 {
     if (!out) return VG_INVALID;
     *out = nullptr;
     if (abi != VG_ABI_VERSION) return VG_VERSION;
+    if (initial && initial->version != VG_DOCK_VERSION) return VG_VERSION;
+    if (initial && !validDock(*initial, true)) return VG_INVALID;
     if (inUse.test_and_set()) return VG_BUSY;
     return boundary([&] {
         try {
             auto host = std::make_unique<VgHost>();
+            if (initial) {
+                host->dock = std::make_unique<VgHost::Dock>();
+                host->dock->scene = *initial;
+            }
             host->start();
             *out = host.release();
             return VG_OK;
@@ -243,6 +326,31 @@ extern "C" int32_t __cdecl vg_create(uint32_t abi, VgHost** out)
             throw;
         }
     });
+}
+
+extern "C" int32_t __cdecl vg_create(uint32_t abi, VgHost** out)
+{
+    return createHost(abi, out, nullptr);
+}
+
+extern "C" int32_t __cdecl vg_create_dock(uint32_t abi, const VgDockScene* initial, VgHost** out)
+{
+    if (!initial) return VG_INVALID;
+    return createHost(abi, out, initial);
+}
+
+extern "C" int32_t __cdecl vg_dock_read(VgHost* host, VgDockInventory* out)
+{
+    if (!host || !out || out->size != sizeof(*out)) return VG_INVALID;
+    if (out->version != VG_DOCK_VERSION) return VG_VERSION;
+    return boundary([&] { return host->readDock(*out); });
+}
+
+extern "C" int32_t __cdecl vg_dock_set(VgHost* host, const VgDockScene* scene)
+{
+    if (!host || !scene || !validDock(*scene, false)) return VG_INVALID;
+    if (scene->version != VG_DOCK_VERSION) return VG_VERSION;
+    return boundary([&] { return host->setDock(*scene); });
 }
 
 extern "C" int32_t __cdecl vg_submit(VgHost* host, const VgCmd* cmd)

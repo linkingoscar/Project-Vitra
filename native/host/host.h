@@ -14,6 +14,19 @@
 // The controller owns the opaque handle. All HWND and GPU work stays on native
 // threads. Only copied commands and numeric snapshots cross this boundary.
 struct VgHost {
+    struct Dock {
+        VgDockInventory inventory{sizeof(VgDockInventory), VG_DOCK_VERSION};
+        std::optional<VgDockScene> scene;
+        std::array<uint32_t, 16> edits{};
+        size_t pending{};
+        bool changed{};
+    };
+    std::unique_ptr<Dock> dock;
+    void inventory(const VgDockInventory& next);
+    int readDock(VgDockInventory& out);
+    int setDock(const VgDockScene& scene);
+    std::optional<VgDockScene> takeScene();
+    bool edit(uint32_t reason);
     static constexpr UINT dispatch = WM_APP + 13;
     void start();
     void attach(HWND input);

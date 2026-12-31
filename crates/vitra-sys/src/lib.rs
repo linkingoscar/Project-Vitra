@@ -17,6 +17,8 @@ pub use ffi::{
     VG_REDUCED, VG_REJECTED, VG_RESUME, VG_RETRY, VG_REVOKED, VG_SHUTDOWN, VG_SLEEP, VG_SOLID,
     VG_STALE, VG_STARTING, VG_STATE, VG_STOPPING, VG_SYNC, VG_TIMEOUT, VG_VERSION, VG_WANT_CLEAR,
     VG_WANT_FROST,
+    VG_DOCK_ACTIVE, VG_DOCK_CHANGED, VG_DOCK_EDIT, VG_DOCK_ITEMS, VG_DOCK_PINNED,
+    VgDockItem, VgDockWindow,
 };
 
 /// Unique, thread-affine owner. Native events are polled on the creating thread.
@@ -50,6 +52,53 @@ impl Host {
             raw: NonNull::new(raw).ok_or(VG_FAILED)?,
             owner: PhantomData,
         })
+    }
+
+    pub fn create_dock(items: &[VgDockItem]) -> Result<Self, i32> {
+        let scene = dock_scene(0, items, false)?;
+        let mut raw = ptr::null_mut();
+        // SAFETY: native startup copies the initial scene before spawning the UI thread.
+        check(unsafe { ffi::vg_create_dock(VG_ABI_VERSION, &scene, &mut raw) })?;
+        Ok(Self {
+            raw: NonNull::new(raw).ok_or(VG_FAILED)?,
+            owner: PhantomData,
+        })
+    }
+
+    pub fn dock_read(&mut self) -> Result<(u64, Vec<VgDockWindow>), i32> {
+        let mut inventory = ffi::VgDockInventory {
+            size: size_of::<ffi::VgDockInventory>() as u32,
+            version: ffi::VG_DOCK_VERSION,
+            count: 0,
+            reserved: 0,
+            revision: 0,
+            windows: [VgDockWindow {
+                app: 0,
+                token: 0,
+                active: 0,
+                reserved: 0,
+                label: [0; 64],
+            }; ffi::VG_DOCK_WINDOWS],
+        };
+        // SAFETY: this output buffer is writable for the entire fixed-size inventory.
+        check(unsafe { ffi::vg_dock_read(self.raw.as_ptr(), &mut inventory) })?;
+        if inventory.size as usize != size_of::<ffi::VgDockInventory>()
+            || inventory.version != ffi::VG_DOCK_VERSION
+            || inventory.reserved != 0
+        {
+            return Err(VG_VERSION);
+        }
+        let windows = inventory.windows.get(..inventory.count as usize).ok_or(VG_INVALID)?;
+        if windows.iter().any(|w| w.reserved != 0 || w.active > 1 || !w.label.contains(&0)) {
+            return Err(VG_INVALID);
+        }
+        Ok((inventory.revision, windows.to_vec()))
+    }
+
+    pub fn dock_set(&mut self, revision: u64, items: &[VgDockItem], rollback: bool) -> Result<(), i32> {
+        let scene = dock_scene(revision, items, rollback)?;
+        // SAFETY: the scene has no pointers and the native host copies it synchronously.
+        check(unsafe { ffi::vg_dock_set(self.raw.as_ptr(), &scene) })
     }
 
     /// Success indicates acceptance. Terminal results arrive through poll.
@@ -93,6 +142,22 @@ impl Host {
             Err(code) => Err((self, code)),
         }
     }
+}
+
+fn dock_scene(revision: u64, items: &[VgDockItem], rollback: bool) -> Result<ffi::VgDockScene, i32> {
+    if items.is_empty() || items.len() > VG_DOCK_ITEMS || items.iter().any(|i| !i.label.contains(&0)) {
+        return Err(VG_INVALID);
+    }
+    let mut scene = ffi::VgDockScene {
+        size: size_of::<ffi::VgDockScene>() as u32,
+        version: ffi::VG_DOCK_VERSION,
+        count: items.len() as u32,
+        reserved: if rollback { ffi::VG_DOCK_ROLLBACK } else { 0 },
+        revision,
+        items: [VgDockItem { app: 0, flags: 0, count: 0, label: [0; 64] }; VG_DOCK_ITEMS],
+    };
+    scene.items[..items.len()].copy_from_slice(items);
+    Ok(scene)
 }
 
 impl Drop for Host {

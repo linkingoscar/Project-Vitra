@@ -3,21 +3,19 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let dir = PathBuf::from(env::var_os("DEP_VITRA_HOST_ROOT").expect("missing vitra-sys metadata"));
-    let resource = dir.join("vitra.res");
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .unwrap()
         .join("native/host/demo.manifest");
-    for path in [&resource, &manifest] {
-        assert!(path.is_file(), "missing Windows resource: {}", path.display());
-        println!("cargo::rerun-if-changed={}", path.display());
+    println!("cargo::rerun-if-changed={}", manifest.display());
+    for (bin, file) in [("VitraGlass", "vitra.res"), ("VitraDock", "dock.res")] {
+        let resource = dir.join(file);
+        assert!(resource.is_file(), "missing Windows resource: {}", resource.display());
+        println!("cargo::rerun-if-changed={}", resource.display());
+        println!("cargo::rustc-link-arg-bin={bin}={}", resource.display());
+        println!("cargo::rustc-link-arg-bin={bin}=/MANIFEST:EMBED");
+        println!("cargo::rustc-link-arg-bin={bin}=/MANIFESTINPUT:{}", manifest.display());
+        println!("cargo::rustc-link-arg-bin={bin}=/CETCOMPAT");
     }
-    println!("cargo::rustc-link-arg-bin=VitraGlass={}", resource.display());
-    println!("cargo::rustc-link-arg-bin=VitraGlass=/MANIFEST:EMBED");
-    println!(
-        "cargo::rustc-link-arg-bin=VitraGlass=/MANIFESTINPUT:{}",
-        manifest.display()
-    );
-    println!("cargo::rustc-link-arg-bin=VitraGlass=/CETCOMPAT");
 }

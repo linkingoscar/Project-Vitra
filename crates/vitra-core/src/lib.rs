@@ -1,6 +1,8 @@
 //! Capture policy and optical settings, independent of Win32 and the ABI.
 #![forbid(unsafe_code)]
 
+pub mod dock;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
     Clear,

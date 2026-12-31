@@ -170,7 +170,9 @@ bool Lens::render(const Geometry& g, Material material, ID3D11Texture2D* source,
     renderer->SetOffset(desktop ? POINT{} : POINT{bounds.left, bounds.top});
     if (!desktop) renderer->Poll(); // Never map the desktop luminance grid on the CPU.
     renderer->UpdateBackdrop(source, bounds.left, bounds.top);
-    if (!renderer->HasBackdrop() || !renderer->Present(p, [&](auto* dc) { overlay(dc, g, bounds, desktop); }))
+    if (!renderer->HasBackdrop() || !renderer->Present(p, [&](auto* dc) {
+            if (!g.dock) overlay(dc, g, bounds, desktop);
+        }))
         throw std::runtime_error("glass presentation failed");
     return !renderer->LastPresentBusy();
 }

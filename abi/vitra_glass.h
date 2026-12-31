@@ -29,6 +29,32 @@
 #define VG_FAULT 5u
 #define VG_INTENT 6u
 #define VG_CLOSED 7u
+#define VG_DOCK_CHANGED 8u
+#define VG_DOCK_EDIT 9u
+
+/* Dock scenes have an independent version. Only fixed catalog IDs can launch. */
+#define VG_DOCK_VERSION 0x00010000u
+#define VG_DOCK_ROLLBACK 1u
+typedef struct VgDockWindow {
+    uint64_t app, token;
+    uint32_t active, reserved;
+    uint16_t label[64];
+} VgDockWindow;
+typedef struct VgDockInventory {
+    uint32_t size, version, count, reserved;
+    uint64_t revision;
+    VgDockWindow windows[128];
+} VgDockInventory;
+typedef struct VgDockItem {
+    uint64_t app;
+    uint32_t flags, count; /* flags bit 0 pinned, bit 1 foreground */
+    uint16_t label[64];
+} VgDockItem;
+typedef struct VgDockScene {
+    uint32_t size, version, count, reserved;
+    uint64_t revision;
+    VgDockItem items[40];
+} VgDockScene;
 
 #define VG_SOLID 0u
 #define VG_STARTING 1u
@@ -98,6 +124,9 @@ extern "C" {
 #endif
 
 int32_t __cdecl vg_create(uint32_t abi, VgHost **out);
+int32_t __cdecl vg_create_dock(uint32_t abi, const VgDockScene *initial, VgHost **out);
+int32_t __cdecl vg_dock_read(VgHost *h, VgDockInventory *out);
+int32_t __cdecl vg_dock_set(VgHost *h, const VgDockScene *scene);
 int32_t __cdecl vg_submit(VgHost *h, const VgCmd *cmd);
 int32_t __cdecl vg_poll(VgHost *h, uint32_t timeout_ms, VgEvent *out);
 int32_t __cdecl vg_stop(VgHost *h, uint32_t timeout_ms);

@@ -27,6 +27,15 @@ pub const VG_QUIESCED: u32 = 4;
 pub const VG_FAULT: u32 = 5;
 pub const VG_INTENT: u32 = 6;
 pub const VG_CLOSED: u32 = 7;
+pub const VG_DOCK_CHANGED: u32 = 8;
+pub const VG_DOCK_EDIT: u32 = 9;
+
+pub const VG_DOCK_VERSION: u32 = 0x0001_0000;
+pub const VG_DOCK_ROLLBACK: u32 = 1;
+pub const VG_DOCK_PINNED: u32 = 1;
+pub const VG_DOCK_ACTIVE: u32 = 2;
+pub const VG_DOCK_ITEMS: usize = 40;
+pub const VG_DOCK_WINDOWS: usize = 128;
 
 pub const VG_SOLID: u32 = 0;
 pub const VG_STARTING: u32 = 1;
@@ -98,8 +107,50 @@ pub struct VgEvent {
     pub reason: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VgDockWindow {
+    pub app: u64,
+    pub token: u64,
+    pub active: u32,
+    pub reserved: u32,
+    pub label: [u16; 64],
+}
+
+#[repr(C)]
+pub struct VgDockInventory {
+    pub size: u32,
+    pub version: u32,
+    pub count: u32,
+    pub reserved: u32,
+    pub revision: u64,
+    pub windows: [VgDockWindow; VG_DOCK_WINDOWS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VgDockItem {
+    pub app: u64,
+    pub flags: u32,
+    pub count: u32,
+    pub label: [u16; 64],
+}
+
+#[repr(C)]
+pub struct VgDockScene {
+    pub size: u32,
+    pub version: u32,
+    pub count: u32,
+    pub reserved: u32,
+    pub revision: u64,
+    pub items: [VgDockItem; VG_DOCK_ITEMS],
+}
+
 unsafe extern "C" {
     pub fn vg_create(abi: u32, out: *mut *mut VgHost) -> i32;
+    pub fn vg_create_dock(abi: u32, initial: *const VgDockScene, out: *mut *mut VgHost) -> i32;
+    pub fn vg_dock_read(h: *mut VgHost, out: *mut VgDockInventory) -> i32;
+    pub fn vg_dock_set(h: *mut VgHost, scene: *const VgDockScene) -> i32;
     pub fn vg_submit(h: *mut VgHost, cmd: *const VgCmd) -> i32;
     pub fn vg_poll(h: *mut VgHost, timeout_ms: u32, out: *mut VgEvent) -> i32;
     pub fn vg_stop(h: *mut VgHost, timeout_ms: u32) -> i32;
@@ -137,4 +188,12 @@ const _: () = {
     assert!(offset_of!(VgEvent, state) == 28);
     assert!(offset_of!(VgEvent, blockers) == 32);
     assert!(offset_of!(VgEvent, reason) == 36);
+    assert!(size_of::<VgDockWindow>() == 152);
+    assert!(offset_of!(VgDockWindow, label) == 24);
+    assert!(size_of::<VgDockInventory>() == 19480);
+    assert!(offset_of!(VgDockInventory, windows) == 24);
+    assert!(size_of::<VgDockItem>() == 144);
+    assert!(offset_of!(VgDockItem, label) == 16);
+    assert!(size_of::<VgDockScene>() == 5784);
+    assert!(offset_of!(VgDockScene, items) == 24);
 };

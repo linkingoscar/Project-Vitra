@@ -14,6 +14,7 @@ struct Geometry {
     RECT panel{};
     float scale{};
     float radiusDip{38.f};
+    bool dock{};
 
     void layout(int w, int h, float dpiScale)
     {

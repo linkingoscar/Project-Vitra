@@ -38,15 +38,17 @@ jobs:
           $target = 'x86_64-pc-windows-msvc'
           cargo test --release --locked --workspace --target $target --target-dir build/cargo
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo build --release --locked -p vitra-app --target $target --target-dir build/cargo
+          cargo build --release --locked -p vitra-app --bins --target $target --target-dir build/cargo
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item "build/cargo/$target/release/VitraGlass.exe" build/Release/VitraGlass.exe
-          cargo build --release --locked -p vitra-app --features synthetic --target $target --target-dir build/synthetic
+          Copy-Item "build/cargo/$target/release/VitraDock.exe" build/Release/VitraDock.exe
+          cargo build --release --locked -p vitra-app --bins --features synthetic --target $target --target-dir build/synthetic
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item "build/synthetic/$target/release/VitraGlass.exe" build/Release/VitraGlassSynthetic.exe
+          Copy-Item "build/synthetic/$target/release/VitraDock.exe" build/Release/VitraDockSynthetic.exe
       - name: Verify synthetic frames and window behavior without desktop capture
         run: ctest --test-dir build -C Release --verbose --no-tests=error
-      - name: Verify and stage both portable executables with licenses and checksums
+      - name: Verify and stage portable executables with licenses and checksums
         env:
           VSLANG: '1033'
         run: |
@@ -54,7 +56,7 @@ jobs:
           $dumpbin = & "$pf86\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
           $mt = Get-Item "$pf86\Windows Kits\10\bin\*\x64\mt.exe" | Select-Object -Last 1 -ExpandProperty FullName
           $license = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes('third-party/atrium/LICENSE'))
-          $guides = @{ VitraGlass = 'DESKTOP.md'; VitraGlassDemo = 'DEMO.md' }
+          $guides = @{ VitraGlass = 'DESKTOP.md'; VitraGlassDemo = 'DEMO.md'; VitraDock = 'DOCK.md' }
           foreach ($app in $guides.Keys) {
             $exe = "build\Release\$app.exe"
             Write-Host "Checking $exe"
@@ -78,14 +80,21 @@ jobs:
             $checksums | Set-Content -LiteralPath "$folder/SHA256SUMS.txt" -Encoding ascii
             $checksums
           }
-      - name: Encode synthetic preview as PNG
+      - name: Encode synthetic previews as PNG
         run: |
           Add-Type -AssemblyName System.Drawing
-          foreach ($name in 'preview', 'desktop-preview') {
+          foreach ($name in 'preview', 'desktop-preview', 'dock-preview') {
             $image = [System.Drawing.Image]::FromFile("build/$name.bmp")
             try { $image.Save("build/$name.png", [System.Drawing.Imaging.ImageFormat]::Png) }
             finally { $image.Dispose() }
           }
+      - name: Upload synthetic Dock preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VitraDock-preview
+          path: build/dock-preview.png
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload synthetic desktop material comparison
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -125,6 +134,20 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: build/portable/VitraGlass/VitraGlass.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload portable Dock
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VitraDock-win-x64
+          path: build/portable/VitraDock/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload standalone Dock EXE
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/portable/VitraDock/VitraDock.exe
           archive: false
           if-no-files-found: error
           retention-days: 14

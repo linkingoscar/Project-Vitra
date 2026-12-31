@@ -1,0 +1,242 @@
+// Inspect our own windows only. No screenshots, app selections or OS prompt responses.
+#include <windows.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+void require(bool ok, const char* message)
+{
+    if (!ok) throw std::runtime_error(message);
+}
+
+template<class Predicate>
+void waitFor(HANDLE child, Predicate ready, const char* message)
+{
+    const auto deadline = GetTickCount64() + 6000;
+    while (!ready()) {
+        require(GetTickCount64() < deadline, message);
+        require(WaitForSingleObject(child, 15) == WAIT_TIMEOUT, "Dock exited early");
+    }
+}
+
+HWND visible(DWORD pid, const wchar_t* type)
+{
+    HWND result{};
+    while ((result = FindWindowExW(nullptr, result, type, nullptr))) {
+        DWORD owner{};
+        GetWindowThreadProcessId(result, &owner);
+        if (owner == pid && IsWindowVisible(result)) return result;
+    }
+    return nullptr;
+}
+
+RECT bounds(HWND window)
+{
+    RECT rect{};
+    require(GetWindowRect(window, &rect) && !IsRectEmpty(&rect), "invalid window bounds");
+    return rect;
+}
+
+bool contains(RECT area, RECT rect)
+{
+    return area.left <= rect.left && area.right >= rect.right &&
+           area.top <= rect.top && area.bottom >= rect.bottom;
+}
+
+void excluded(HWND window)
+{
+    // Windows only exposes affinity to the caller for some window styles.
+    DWORD affinity{};
+    if (GetWindowDisplayAffinity(window, &affinity))
+        require(affinity == WDA_EXCLUDEFROMCAPTURE, "Dock layer not excluded");
+}
+
+void send(HWND window, UINT message, WPARAM w, LPARAM l)
+{
+    require(SendMessageTimeoutW(window, message, w, l, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, nullptr) != 0,
+            "Dock message timed out");
+}
+
+void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::filesystem::path& profile)
+{
+    const DWORD pid = child.dwProcessId;
+    HWND panel{}, art{}, surface{};
+    try {
+        waitFor(child.hProcess, [&] {
+            panel = visible(pid, L"VitraDockPanel");
+            art = visible(pid, L"VitraDockArt");
+            surface = visible(pid, L"VitraDockSurface");
+            return panel && art && (!synthetic || surface);
+        }, "missing Dock layers");
+    } catch (...) {
+        // Only this child's status. Do not log the catalog or any other HWND.
+        wchar_t state[100]{};
+        char utf8[400]{};
+        if (panel) GetWindowTextW(panel, state, ARRAYSIZE(state));
+        WideCharToMultiByte(CP_UTF8, 0, state, -1, utf8, sizeof(utf8), nullptr, nullptr);
+        std::fprintf(stderr, "synthetic=%d panel=%d overlay=%d surface=%d prompts=%zu status=%s\n",
+            int(synthetic), !!panel, !!art, !!surface, panel ?
+            reinterpret_cast<size_t>(GetPropW(panel, L"TestConsentRequests")) : 0, utf8);
+        throw;
+    }
+    // Let the UI thread finish positioning all layers before reading their bounds.
+    send(panel, WM_NULL, 0, 0);
+
+    MONITORINFO monitor{sizeof(MONITORINFO)};
+    require(GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor) != FALSE,
+            "primary monitor unavailable");
+    const auto work = monitor.rcWork;
+    const auto bar = bounds(panel);
+    const int dpi = GetDpiForWindow(panel);
+    require(dpi > 0 && contains(work, bar) && work.bottom - bar.bottom <= MulDiv(60, dpi, 96) &&
+            std::abs((bar.left + bar.right) - (work.left + work.right)) <= 2,
+            "Dock not centered near bottom of primary work area");
+    const auto overlay = bounds(art);
+    require(contains(overlay, bar) && (GetWindowLongPtrW(art, GWL_EXSTYLE) & WS_EX_TRANSPARENT),
+            "icon overlay misaligned or blocking input");
+    if (synthetic) {
+        require(contains(bounds(surface), bar), "glass surface misaligned");
+        excluded(panel);
+        excluded(surface);
+        excluded(art);
+    } else {
+        require(!surface, "solid Dock showed glass");
+    }
+
+    // First application, independent of the number of running windows or visible slots.
+    // Small work areas can scale the 80-DIP bar down below the monitor DPI.
+    const int height = bar.bottom - bar.top;
+    const int first = MulDiv(47, height, 80);
+    const LPARAM point = MAKELPARAM(first, height / 2);
+    send(panel, WM_MOUSEMOVE, 0, point);
+    send(panel, WM_RBUTTONUP, 0, point);
+    HWND menu{};
+    waitFor(child.hProcess, [&] { return (menu = visible(pid, L"VitraDockMenu")) != nullptr; },
+            "application menu did not appear");
+    const auto popup = bounds(menu);
+    const int anchor = bounds(panel).left + first;
+    require(GetWindow(menu, GW_OWNER) == panel && contains(work, popup) &&
+            popup.left <= anchor && anchor < popup.right && popup.bottom <= bar.top,
+            "application menu not anchored above the first icon");
+    if (synthetic) excluded(menu);
+    send(menu, WM_KEYDOWN, VK_DOWN, 0);
+    send(menu, WM_KEYDOWN, VK_ESCAPE, 0);
+    waitFor(child.hProcess, [&] { return !visible(pid, L"VitraDockMenu"); }, "Escape left menu open");
+    send(panel, WM_KEYDOWN, VK_HOME, 0);
+    send(panel, WM_KEYDOWN, VK_APPS, 0);
+    waitFor(child.hProcess, [&] { return visible(pid, L"VitraDockMenu") == menu; },
+            "keyboard did not reopen application menu");
+    send(menu, WM_KEYDOWN, VK_ESCAPE, 0);
+    send(panel, WM_KEYDOWN, VK_ESCAPE, 0);
+    require(!visible(pid, L"VitraDockMenu"), "keyboard menu did not close");
+    waitFor(child.hProcess, [&] {
+        // Check actual stacking after activating the input and closing its popup.
+        // The solid background must never obscure the art.
+        HWND cursor = GetWindow(panel, GW_HWNDPREV);
+        for (int i = 0; cursor && i < 1024; ++i, cursor = GetWindow(cursor, GW_HWNDPREV))
+            if (cursor == art) return true;
+        return false;
+    }, "input obscured Dock icons after menu dismissal");
+    require(IsWindowVisible(panel) && IsWindowVisible(art) &&
+            (visible(pid, L"VitraDockSurface") != nullptr) == synthetic, "menu changed presentation mode");
+    require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == (synthetic ? 1u : 0u),
+            "unexpected synthetic consent count");
+
+    // Verify the complete UI -> Rust edit -> atomic commit path in this
+    // child's private profile. Never click a launcher as part of this test.
+    if (bar.right - bar.left >= MulDiv(216, height, 80)) {
+        auto order = profile / L"Vitra" / L"dock-v1.txt";
+        require(!std::filesystem::exists(order), "wrote settings without an edit");
+        const LPARAM second = MAKELPARAM(MulDiv(109, height, 80), height / 2);
+        send(panel, WM_LBUTTONDOWN, MK_LBUTTON, point);
+        send(panel, WM_MOUSEMOVE, MK_LBUTTON, second);
+        send(panel, WM_LBUTTONUP, 0, second);
+        waitFor(child.hProcess, [&] {
+            std::ifstream file(order);
+            int a{}, b{};
+            return (file >> a >> b) && a == 2 && b == 1;
+        }, "drag did not reorder pins");
+    }
+
+    if (synthetic) {
+        send(panel, WM_KEYDOWN, '3', 0);
+        waitFor(child.hProcess, [&] {
+            DWORD affinity{};
+            BYTE alpha{};
+            return !visible(pid, L"VitraDockSurface") && IsWindowVisible(art) &&
+                   IsWindowVisible(panel) && GetLayeredWindowAttributes(panel, nullptr, &alpha, nullptr) &&
+                   alpha == 255 && (!GetWindowDisplayAffinity(panel, &affinity) || affinity == WDA_NONE);
+        }, "pause did not retire glass and restore solid Dock");
+        require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 1u,
+                "pausing prompted for consent again");
+    }
+
+    require(PostMessageW(panel, WM_CLOSE, 0, 0) != FALSE, "WM_CLOSE failed");
+    DWORD code{};
+    require(WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0 &&
+            GetExitCodeProcess(child.hProcess, &code) && code == 0, "unclean Dock exit");
+}
+
+void run(const wchar_t* path, bool synthetic)
+{
+    namespace fs = std::filesystem;
+    const auto file = fs::path(path).filename();
+    require(lstrcmpiW(file.c_str(), synthetic ? L"VitraDockSynthetic.exe" : L"VitraDock.exe") == 0,
+            "unexpected Dock binary");
+    std::wstring command = L"\"" + std::wstring(path) + L"\"";
+    if (!synthetic) command += L" --solid";
+
+    // Process-local override inherited only by the test child. Never read a user's pins.
+    const auto profile = fs::current_path() / (L"dock-test-" + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64()) + (synthetic ? L"-synthetic" : L"-solid"));
+    require(fs::create_directory(profile) && SetEnvironmentVariableW(L"LOCALAPPDATA", profile.c_str()),
+            "could not isolate Dock settings");
+    STARTUPINFOW startup{sizeof(STARTUPINFOW)};
+    PROCESS_INFORMATION child{};
+    require(CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                           &startup, &child) != FALSE, "Dock startup failed");
+    CloseHandle(child.hThread);
+    try {
+        exercise(child, synthetic, profile);
+    } catch (...) {
+        if (WaitForSingleObject(child.hProcess, 0) == WAIT_TIMEOUT) {
+            TerminateProcess(child.hProcess, 1);
+            WaitForSingleObject(child.hProcess, 2000);
+        }
+        CloseHandle(child.hProcess);
+        throw;
+    }
+    CloseHandle(child.hProcess);
+    const auto settings = profile / L"Vitra";
+    DeleteFileW((settings / L"dock-v1.txt").c_str());
+    DeleteFileW((settings / L"dock-v1.bak").c_str());
+    RemoveDirectoryW(settings.c_str());
+    RemoveDirectoryW(profile.c_str());
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv)
+{
+    if (argc != 3) return 2;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    try {
+        run(argv[1], false);
+        std::puts("Solid Dock placement, hover input, menu and shutdown passed");
+        run(argv[2], true);
+        std::puts("Synthetic Dock glass, overlay, menu and shutdown passed");
+        return 0;
+    } catch (const std::filesystem::filesystem_error&) {
+        std::fputs("Dock window: could not prepare test profile\n", stderr);
+        return 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Dock window: %s\n", e.what());
+        return 1;
+    }
+}

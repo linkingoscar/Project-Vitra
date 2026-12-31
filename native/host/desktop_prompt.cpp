@@ -2,6 +2,15 @@
 
 bool vitra::confirmCapture(HWND input)
 {
+    wchar_t name[64]{};
+    GetClassNameW(input, name, ARRAYSIZE(name));
+    if (lstrcmpW(name, L"VitraDockPanel") == 0)
+        return MessageBoxW(input,
+            L"允许 Vitra Dock 采集主显示器，为玻璃应用栏实时取景吗？\n\n"
+            L"范围包括整个主屏幕，可能包含其他应用中的敏感内容。画面只在本机内存中短暂保留，不保存、不上传。"
+            L"Windows 可能显示采集边框。\n\n"
+            L"选“否”仍可在纯色 Dock 启动和切换应用。选“是”后可从右侧 V 菜单选择“纯色 · 停止采集”。",
+            L"Vitra Dock", MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION | MB_TOPMOST) == IDYES;
     return MessageBoxW(input,
         L"允许 Vitra 采集主显示器，为悬浮玻璃实时取景吗？\n\n"
         L"采集范围是整个主屏幕，可能包含其他应用中的敏感内容。画面仅在本机显存中短暂保留，不保存、不上传。"
