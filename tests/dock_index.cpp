@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 
 namespace {
@@ -29,6 +30,89 @@ void shortcut(const fs::path& link, const std::wstring& program, const wchar_t* 
             SUCCEEDED(shell->SetPath(program.c_str())) && SUCCEEDED(shell->SetArguments(args)) &&
             SUCCEEDED(shell.As(&file)) &&
             SUCCEEDED(file->Save(link.c_str(), TRUE)), "fixture shortcut");
+}
+
+void snapshots(const fs::path& root, const std::wstring& target, const std::wstring& other)
+{
+    using namespace vitra::dock::repair;
+    namespace rules = vitra::dock::repair::detail;
+    namespace index = vitra::dock::detail;
+    const std::atomic<bool> run{false}, stop{true};
+    const auto user = root / L"User", common = root / L"Common";
+    fs::create_directories(user / L"Startup");
+    fs::create_directories(common / L"Tools");
+    const index::ProgramRoots roots{{user.native(), common.native()}};
+    const auto deadline = [] { return GetTickCount64() + 10000; };
+    const auto source = user / L"编辑.lnk";
+    const auto moved = common / L"Tools" / source.filename();
+    shortcut(source, target, L"--mode=Work");
+    const auto pin = resolveLaunch(source.native());
+    require(pin && verifiedLinks(*pin, run).coverage == Coverage::Failed &&
+            inspect(*pin).status == Status::Intact, "live source must bypass recovery");
+    require(fs::remove(source), "remove original fixture");
+    const auto catalog = [&](const index::ProgramRoots& scope) {
+        return rules::verifiedPrograms(*pin, run, scope, deadline());
+    };
+    const auto review = [&](const VerifiedCatalog& links) {
+        return inspect(*pin, {links.entries, links.coverage});
+    };
+    require(review(catalog(roots)).status == Status::Invalid, "empty completed search");
+    shortcut(moved, target, L"--mode=work");
+    shortcut(common / source.filename(), other, pin->args.c_str());
+    shortcut(user / L"Startup" / source.filename(), target);
+    { std::ofstream(user / L"unrelated.lnk") << "not a link"; }
+    const auto apps = index::programSnapshot(roots, run, deadline());
+    require(apps.complete && apps.entries.size() == 3, "Programs listing read link contents or included Startup");
+    const auto links = catalog(roots);
+    const auto report = review(links);
+    require(links.coverage == Coverage::Complete && links.entries.size() == 1 &&
+            report.status == Status::Review && report.candidates.size() == 1 &&
+            report.candidates[0].binding.source == moved.native() &&
+            report.candidates[0].changed.args && report.candidates[0].changed.source &&
+            !report.candidates[0].changed.target && report.candidates[0].binding.args == L"--mode=work",
+            "unverified name match or lost argument diff");
+    auto modelPin = *pin;
+    modelPin.model = L"Other.Desktop.Profile";
+    require(rules::verifiedPrograms(modelPin, run, roots, deadline()).entries.empty(), "model mismatch");
+
+    auto denied = roots;
+    denied.error = ERROR_ACCESS_DENIED; // Inject known-folder discovery failure, no ACL changes.
+    const auto partial = index::programSnapshot(denied, run, deadline());
+    require(!partial.complete && partial.entries.size() == apps.entries.size() &&
+            review(catalog(denied)).status == Status::Denied, "access failure promoted partial evidence");
+    auto missing = roots;
+    missing.paths.push_back((root / L"Gone").native());
+    require(!index::programSnapshot(missing, run, deadline()).complete &&
+            review(catalog(missing)).status == Status::Incomplete, "missing root accepted");
+    const auto expired = rules::verifiedPrograms(*pin, run, roots, 0);
+    require(!index::programSnapshot(roots, run, 0).complete && expired.coverage == Coverage::TimedOut &&
+            review(expired).status == Status::Incomplete, "expired scan accepted");
+    const auto cancelled = verifiedLinks(*pin, stop);
+    require(!indexSnapshot(stop).complete && cancelled.coverage == Coverage::Cancelled &&
+            cancelled.entries.empty() && review(cancelled).status == Status::Incomplete, "cancelled scan accepted");
+
+    const auto alternate = user / L"Edit.lnk"; // target stem, different source
+    { std::ofstream(alternate) << "broken"; }
+    require(review(catalog(roots)).status == Status::Incomplete, "unreadable related link ignored");
+    shortcut(alternate, target, pin->args.c_str());
+    require(review(catalog(roots)).status == Status::Ambiguous && review(links).status == Status::Review,
+            "two sources collapsed or prior snapshot mutated");
+    require(fs::remove(alternate), "remove alternate");
+    auto deep = user;
+    for (int level = 0; level < 9; ++level) deep /= L"x";
+    fs::create_directories(deep);
+    shortcut(deep / source.filename(), target);
+    require(!index::programSnapshot(roots, run, deadline()).complete &&
+            catalog(roots).coverage == Coverage::Truncated, "depth limit reported complete");
+    for (int i = 0; i < 65; ++i) {
+        const auto folder = common / std::to_wstring(i);
+        fs::create_directory(folder);
+        fs::copy_file(moved, folder / source.filename());
+    }
+    const auto limited = catalog({{common.native()}});
+    require(limited.coverage == Coverage::Truncated && limited.entries.size() <= 64 &&
+            review(limited).status == Status::Incomplete && !fs::exists(source), "parse cap or original mutation");
+    std::puts("S4: owned COM links, bounded Programs, name collision, argument case, denial, timeout, cancel and caps passed");
 }
 
 // Cases from Lumedesktop 1883ecf dock_target_repair_test.cpp, adapted for
@@ -58,6 +142,7 @@ void repairs(const fs::path& root)
     require(inspect(*pin).status == Status::Invalid, "wrong product, version, channel or suffix");
     install(L"编辑器\\app-1.9\\bin\\Edit.exe");
     const auto newest = install(L"编辑器\\app-1.10\\bin\\Edit.exe");
+    snapshots(root, newest, other);
     auto found = inspect(*pin);
     require(found.status == Status::Review && found.candidates.size() == 1 &&
             found.candidates[0].evidence == Evidence::VersionDirectory &&
