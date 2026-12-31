@@ -3,7 +3,7 @@
 #include "monitor.h"
 #include "session_signal.h"
 
-#include <roapi.h>
+#include "material_apartment.h"
 #include <cstdio>
 #include <thread>
 
@@ -139,7 +139,9 @@ int main() try
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::puts("WGC initializing test window");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    // Match runDesktop. The UI owns a Win32 window, only the capture
+    // worker needs a Windows Runtime apartment and activation factories.
+    winrt::check_hresult(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
     winrt::handle cancel{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     if (!cancel) return failure("CreateEventW");
     WNDCLASSW wc{};
@@ -154,9 +156,8 @@ int main() try
     UpdateWindow(owned);
     int result = 1;
     std::thread worker([&] {
-        const HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
         try {
-            winrt::check_hresult(hr);
+            vitra::MaterialApartment apartment;
             checkLateCallbacks();
             capture(owned, cancel.get());
             std::puts("WGC capture resources released");
@@ -166,7 +167,6 @@ int main() try
         } catch (...) {
             std::printf("WGC window failed HRESULT 0x%08X\n", static_cast<unsigned>(winrt::to_hresult()));
         }
-        if (SUCCEEDED(hr)) RoUninitialize();
         std::printf("WGC worker exit=%d\n", result);
         if (!PostMessageW(owned, WM_CLOSE, 0, 0)) failure("PostMessageW(WM_CLOSE)");
     });
@@ -180,7 +180,7 @@ int main() try
     std::puts("WGC worker joined");
     if (!DestroyWindow(owned)) return failure("DestroyWindow");
     std::puts("WGC test window destroyed");
-    winrt::uninit_apartment();
+    CoUninitialize();
     std::puts("WGC UI apartment released");
     if (message < 0) return 1;
     if (!result) std::puts("WGC window passed");

@@ -2,6 +2,7 @@
 #include "last_frame.h"
 #include "capture_area.h"
 #include "monitor.h"
+#include "material_apartment.h"
 
 #include <utility>
 
@@ -33,14 +34,8 @@ DesktopSession::DesktopSession(HWND owner, HWND surface, HMONITOR monitor, SIZE 
     winrt::check_bool(motion.get());
     worker = std::thread([this, surface, monitor, extent] {
         try {
-            winrt::init_apartment(winrt::apartment_type::multi_threaded);
-            try {
-                run(surface, monitor, extent);
-            } catch (...) {
-                winrt::uninit_apartment();
-                throw;
-            }
-            winrt::uninit_apartment();
+            MaterialApartment apartment;
+            run(surface, monitor, extent);
         } catch (...) {
             if (!cancelled()) failure = winrt::to_hresult();
             cancel();

@@ -221,6 +221,13 @@
         "adapted": [
           "native/host/material_editor.cpp"
         ]
+      },
+      {
+        "source": "native-rebuild/platform/windows/material/material_engine.cpp",
+        "blob": "23830b8187b43b95959551d9302251b5c5f4ac1e",
+        "adapted": [
+          "native/capture/material_apartment.h"
+        ]
       }
     ]
   },

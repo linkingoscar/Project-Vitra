@@ -88,7 +88,10 @@ change audio volume. The sources use the Lume and Atrium revisions above.
 On 2026-12-31 Project Vitra contributors adapted Lume's material_page.cpp
 and material_settings.cpp for the Win32 editor in native/host/material_editor.cpp.
 The editor uses integer slider steps and keeps previews separate from the
-applied profile. Vitra adapted MacDock's src/config/storage.rs for the
+applied profile. The MaterialApartment guard in native/capture adapts
+Lume Desktop's native-rebuild/platform/windows/material/material_engine.cpp
+for capture worker initialization and factory cache cleanup.
+Vitra adapted MacDock's src/config/storage.rs for the
 bounded JSON reader, writer lock and backup in crates/vitra-app/src/materials.rs.
 Vitra stages changes until the renderer acknowledges them. The revisions
 above and third-party/modules.json identify the original sources.

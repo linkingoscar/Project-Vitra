@@ -32,7 +32,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # Fail on the first error. Keep the child exit code for failures
           # before WGC or the CRT can finish writing its console diagnostics.
-          foreach ($attempt in 1..2) {
+          foreach ($attempt in 1..5) {
             & ./build/Release/vitra_wgc_window.exe
             Write-Host "WGC process $attempt exit=$LASTEXITCODE"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
