@@ -823,7 +823,8 @@ int run(HINSTANCE instance, VgHost& host)
                 panel.check();
                 continue;
             }
-            const auto wait = MsgWaitForMultipleObjectsEx(0, nullptr, DWORD(panel.nextCheck - now),
+            const auto timeout = panel.bar->motionWait(DWORD(panel.nextCheck - now));
+            const auto wait = MsgWaitForMultipleObjectsEx(0, nullptr, timeout,
                                                            QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if (wait == WAIT_FAILED) return 1;
             if (wait == WAIT_TIMEOUT || !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) continue;

@@ -29,6 +29,7 @@ public:
     bool protect(DWORD affinity);
     bool excluded() const;
     bool sync(bool poll);
+    DWORD motionWait(DWORD idleWait);
     void windowsChanged() { nextScan = 0; }
     void eventsActive(bool active) { scanInterval = active ? 5000 : 1000; }
     std::optional<LRESULT> handle(UINT msg, WPARAM w, LPARAM l, bool interactive);
@@ -81,7 +82,6 @@ private:
     void popup(std::vector<Row> rows, int index, std::optional<POINT> at = {});
     void perform(Row row);
     void settings(std::optional<POINT> at = {});
-    void animate();
     void target(int hover, int focus, std::optional<double> pointer = {});
     void motionPreference();
     void scheduleMotion();

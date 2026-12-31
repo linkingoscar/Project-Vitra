@@ -14,7 +14,6 @@ using std::min;
 
 namespace vitra::dock {
 namespace {
-constexpr UINT_PTR motionTimer = 42;
 constexpr UINT resumeCycle = WM_APP + 42;
 constexpr UINT afterActivation = WM_APP + 43;
 constexpr UINT raiseIcons = WM_APP + 35;
@@ -143,10 +142,6 @@ std::vector<Window> Bar::scan()
         if (length && IS_HIGH_SURROGATE(window.label[length - 1])) --length;
         std::memcpy(item.label, window.label.data(), length * sizeof(wchar_t));
     }
-    if (!pins.empty()) {
-        const auto& first = pins.begin()->second;
-        observeInventory(input, next, first.target.c_str(), first.model.c_str());
-    }
     if (last.count == next.count &&
         !std::memcmp(last.windows, next.windows, next.count * sizeof(VgDockWindow))) return windows;
     next.revision = last.revision + 1;
@@ -199,6 +194,10 @@ bool Bar::sync(bool poll)
     for (uint32_t i = 0; same && i < next->count; ++i) {
         const auto& a = scene.items[i];
         const auto& b = next->items[i];
+        // A close can follow a focus change while its WinEvent ticket is
+        // still being consumed. Reconcile once more after a cycle settles.
+        if (a.cycle_token && b.cycle_token && a.cycle_token != b.cycle_token && (b.flags & 2))
+            nextScan = std::min(nextScan, GetTickCount64() + 400);
         same = a.app == b.app && !((a.flags ^ b.flags) & 1) &&
                !std::memcmp(a.label, b.label, sizeof(a.label));
     }
@@ -322,7 +321,6 @@ void Bar::hide(bool keepIcons)
     if (keepIcons) icons.suspend();
     else icons.update({}, 1, GetTickCount64());
     for (auto& tile : art.tiles) tile.icon = {};
-    KillTimer(input, motionTimer);
     animating = false;
     menu.close();
     art.hovered = art.focused = art.pressed = -1;
@@ -364,16 +362,21 @@ int Bar::hit(LPARAM l) const
     return layout::hit({GET_X_LPARAM(l), GET_Y_LPARAM(l)}, art, dpi);
 }
 
-void Bar::animate()
+DWORD Bar::motionWait(DWORD idleWait)
 {
+    if (!animating) return idleWait;
+    // Share the UI wait deadline instead of relying on low priority WM_TIMER
+    // while the pointer is moving. A stationary row requires no frame wakeup.
+    constexpr double interval = 16.0;
     const auto now = lume::platform::windows::AnimationSeconds();
-    const bool moving = layout::advance(art, dpi, pointerX, (now - frame) * 1000., reduced || !animating);
+    const double elapsed = (now - frame) * 1000.;
+    if (elapsed < interval) return std::min(idleWait, DWORD(std::ceil(interval - elapsed)));
+    animating = layout::advance(art, dpi, pointerX, elapsed, reduced);
     frame = now;
     if (art.motionChanged) draw();
-    if (!moving && animating) {
-        KillTimer(input, motionTimer);
-        animating = false;
-    }
+    if (!animating) return idleWait;
+    const auto cost = (lume::platform::windows::AnimationSeconds() - now) * 1000.;
+    return std::min(idleWait, DWORD(std::max(1., std::ceil(interval - cost))));
 }
 
 void Bar::motionPreference()
@@ -386,8 +389,7 @@ void Bar::scheduleMotion()
 {
     if (animating) return;
     frame = lume::platform::windows::AnimationSeconds();
-    animating = SetTimer(input, motionTimer, 15, nullptr) != 0;
-    if (!animating) animate();
+    animating = true;
 }
 
 void Bar::target(int hover, int focus, std::optional<double> pointer)
@@ -722,9 +724,6 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     case IconCache::ready:
         if (IsWindowVisible(input) && !IsIconic(input) && refreshIcons()) draw();
         return 0;
-    case WM_TIMER:
-        if (w == motionTimer) { if (animating) animate(); return 0; }
-        break;
     case WM_SETCURSOR:
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return TRUE;

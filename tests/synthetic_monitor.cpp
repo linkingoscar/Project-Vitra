@@ -2,47 +2,8 @@
 #include "monitor.h"
 #include "backdrop.h"
 #include "desktop_prompt.h"
-#include "vitra_glass.h"
-#include "dock_fixture_model.h"
-#include <shobjidl.h>
 
 namespace vitra {
-
-// Pinpoint a failure without collecting titles, paths or any unrelated HWNDs.
-void observeInventory(HWND input, const VgDockInventory& snapshot, const wchar_t* target, const wchar_t* model)
-{
-    const auto probe = FindWindowW(L"VitraDockCycleFixture", nullptr);
-    if (!probe) return;
-    UINT_PTR flags = 1;
-    DWORD pid{};
-    GetWindowThreadProcessId(probe, &pid);
-    if (auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
-        flags |= 2;
-        wchar_t file[1024]{};
-        DWORD n = ARRAYSIZE(file);
-        if (QueryFullProcessImageNameW(process, 0, file, &n) && !_wcsicmp(file, target)) flags |= 4;
-        CloseHandle(process);
-    }
-    if (!wcscmp(model, L"Vitra.Fixture.Cycle")) flags |= 8;
-    Microsoft::WRL::ComPtr<IPropertyStore> store;
-    PROPVARIANT value{};
-    if (SUCCEEDED(SHGetPropertyStoreForWindow(probe, IID_PPV_ARGS(store.GetAddressOf()))) && store &&
-        SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &value)) && value.vt == VT_LPWSTR &&
-        value.pwszVal && !_wcsicmp(value.pwszVal, model)) flags |= 16;
-    PropVariantClear(&value);
-    Microsoft::WRL::ComPtr<IVirtualDesktopManager> desktops;
-    BOOL current{};
-    if (SUCCEEDED(CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
-                                   IID_PPV_ARGS(desktops.GetAddressOf()))) &&
-        SUCCEEDED(desktops->IsWindowOnCurrentVirtualDesktop(probe, &current)) && !current) flags |= 32;
-    for (unsigned i = 0; i < snapshot.count; ++i) {
-        const auto& item = snapshot.windows[i];
-        if (item.app == 16) flags += 256;
-        if (!_wcsicmp(reinterpret_cast<const wchar_t*>(item.label), L"vitra_dock_cycle")) flags += 65536;
-    }
-    const auto scans = (reinterpret_cast<UINT_PTR>(GetPropW(input, L"TestInventory")) >> 24) + 1;
-    SetPropW(input, L"TestInventory", reinterpret_cast<HANDLE>(flags | (scans << 24)));
-}
 
 bool dockPointer(HWND input, POINT& point)
 {

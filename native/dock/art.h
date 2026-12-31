@@ -28,7 +28,7 @@ struct Art {
     std::wstring message;
 
     // A spring can keep settling after the last visible pixel change. Only
-    // the animation timer may skip a paint; icon and status updates still draw.
+    // motion updates may skip a paint. Icon and status updates still draw.
     struct MotionFrame {
         std::array<RECT, motion::HoverRow::capacity + 1> bounds{};
         int count{-1}, hovered{-1}, focused{-1}, pressed{-1};

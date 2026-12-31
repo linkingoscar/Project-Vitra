@@ -3,7 +3,6 @@
 #include <wrl/client.h>
 
 void vitra::observeDock(HWND, uint64_t, uint32_t, bool, uint64_t) {}
-void vitra::observeInventory(HWND, const VgDockInventory&, const wchar_t*, const wchar_t*) {}
 
 bool vitra::dockPointer(HWND, POINT& point)
 {

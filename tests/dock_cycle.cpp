@@ -179,10 +179,6 @@ void exercise(const wchar_t* executable)
         dock.wait([&] { return observed() == 4; }, "fixture pin did not match three windows");
     } catch (...) {
         std::fprintf(stderr, "cycle: fixture match count=%zu\n", observed() ? observed() - 1 : 0);
-        const auto flags = reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestInventory"));
-        std::fprintf(stderr, "cycle: probe=%d readable=%d path=%d model=%d explicit=%d otherDesktop=%d nativeMatched=%zu nativeEnumerated=%zu\n",
-                     !!(flags & 1), !!(flags & 2), !!(flags & 4), !!(flags & 8), !!(flags & 16),
-                     !!(flags & 32), (flags >> 8) & 255, flags >> 16);
         for (auto hwnd : windows) {
             DWORD cloaked{};
             DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
@@ -216,12 +212,11 @@ void exercise(const wchar_t* executable)
         } catch (...) {
             DWORD_PTR result{};
             const bool pumping = SendMessageTimeoutW(panel, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1000, &result) != 0;
-            const auto info = reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestInventory"));
             std::fprintf(stderr, "cycle: visible=%d iconic=%d foregroundStillTarget=%d\n",
                          !!IsWindowVisible(panel), !!IsIconic(panel), GetForegroundWindow() == next);
-            std::fprintf(stderr, "cycle click=%u foregroundChanged=%d panelActive=%d pumping=%d menu=%d observed=%zu tokenChanged=%d scans=%zu\n",
+            std::fprintf(stderr, "cycle click=%u foregroundChanged=%d panelActive=%d pumping=%d menu=%d observed=%zu tokenChanged=%d\n",
                 clicks, next != before, next == panel, pumping, !!dock.visible(L"VitraDockMenu"),
-                observed(), token(count) != old, info >> 24);
+                observed(), token(count) != old);
             throw;
         }
         require(!dock.visible(L"VitraDockMenu"), "primary click opened the menu");

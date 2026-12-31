@@ -93,7 +93,7 @@ inline POINT menuAnchor(RECT panel, int index, const Art& art, float dpi)
 }
 
 // The MacDock curve drives applications. V remains on its own side of the
-// divider and does not move the app row. Stop the timer once both are at rest.
+// divider and does not move the app row. Stop frame wakeups once both are at rest.
 inline bool advance(Art& art, float dpi, std::optional<double> pointerX, double elapsedMs, bool reduced)
 {
     const auto count = int(art.tiles.size());
