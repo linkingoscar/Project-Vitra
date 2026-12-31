@@ -38,7 +38,7 @@ public:
     bool launch(std::uint64_t app);
     bool bind(std::map<std::uint64_t, Launch> pins);
     std::uint64_t builtin(const Launch& pin) const;
-    std::wstring pinSource(std::uint64_t app) const;
+    std::wstring pinSource(std::uint64_t app, std::wstring* model = nullptr) const;
     std::vector<IconSource> iconSources(std::uint64_t app) const;
 
 private:

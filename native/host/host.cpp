@@ -317,11 +317,11 @@ int VgHost::setDock(const VgDockScene& scene)
         std::lock_guard guard(mutex);
         if (!dock) return VG_INVALID;
         if (stopping) return VG_CLOSING;
+        if (scene.reserved == VG_DOCK_ROLLBACK) dock->rollback = true;
         if (scene.revision != dock->inventory.revision) return VG_EXPIRED;
         if (!boundScene(*dock, scene, false)) return VG_INVALID;
-        const bool rollback = dock->scene && dock->scene->reserved == VG_DOCK_ROLLBACK;
         dock->scene = scene;
-        if (rollback) dock->scene->reserved = VG_DOCK_ROLLBACK;
+        if (dock->rollback) dock->scene->reserved = VG_DOCK_ROLLBACK;
     }
     wake();
     return VG_OK;
@@ -331,6 +331,7 @@ std::optional<VgDockScene> VgHost::takeScene()
 {
     std::lock_guard guard(mutex);
     if (!dock || stopping) return {};
+    if (dock->scene && dock->scene->reserved == VG_DOCK_ROLLBACK) dock->rollback = false;
     return std::exchange(dock->scene, std::nullopt);
 }
 

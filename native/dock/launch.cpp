@@ -163,7 +163,10 @@ bool sameLaunch(const Launch& a, const Launch& b)
 
 bool validLaunch(const Launch& launch)
 {
-    const auto current = resolveLaunch(launch.source);
+    auto current = resolveLaunch(launch.source);
+    // For a plain executable a model may be a path-scoped grouping hint from
+    // a live window. Only a shortcut has a stored model to revalidate.
+    if (current && current->target == current->source) current->model = launch.model;
     return current && sameLaunch(*current, launch);
 }
 

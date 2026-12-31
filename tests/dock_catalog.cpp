@@ -182,6 +182,9 @@ void pinning(Catalog& catalog, const Window& running)
         return *app;
     };
     const auto p = shortcut(L'P'), q = shortcut(L'Q');
+    require(catalog.bind({{16, p}}), "profile binding failed");
+    catalog.scan();
+    require(catalog.iconSources(16).size() == 1, "single argument variant claimed a plain process");
     require(!sameLaunch(p, q) && catalog.bind({{16, p}, {17, q}}), "argument variants merged");
     catalog.scan();
     const auto idle = catalog.iconSources(16);
@@ -207,6 +210,18 @@ void pinning(Catalog& catalog, const Window& running)
     const auto a = catalog.iconSources(16), b = catalog.iconSources(17);
     require(a.size() == 2 && b.size() == 2 && a[1].hwnd == profiles[0].hwnd &&
             b[1].hwnd == profiles[1].hwnd && a[1].pid != b[1].pid, "profile windows crossed");
+    Profile another;
+    require(catalog.launch(16), "second launch of the same shortcut failed");
+    waitFor([&] {
+        catalog.scan();
+        const auto group = catalog.iconSources(16);
+        if (group.size() != 3 || group[1].token != a[1].token || group[2].pid == a[1].pid) return false;
+        another.hwnd = group[2].hwnd;
+        return true;
+    }, "new process displaced the original instance");
+    PostMessageW(another.hwnd, WM_APP, 0, 0);
+    waitFor([&] { return !IsWindow(another.hwnd); }, "second instance failed to close");
+    another.hwnd = nullptr;
     PostMessageW(profiles[0].hwnd, WM_APP, 0, 0);
     waitFor([&] { return !IsWindow(profiles[0].hwnd); }, "profile failed to close");
     profiles[0].hwnd = nullptr;

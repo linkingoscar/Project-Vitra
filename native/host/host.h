@@ -21,7 +21,7 @@ struct VgHost {
         std::array<uint32_t, 16> edits{};
         std::map<uint64_t, VgDockPin> bindings;
         size_t pending{};
-        bool changed{};
+        bool changed{}, rollback{};
     };
     std::unique_ptr<Dock> dock;
     void inventory(const VgDockInventory& next);

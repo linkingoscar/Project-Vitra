@@ -1,4 +1,39 @@
 #include "desktop_prompt.h"
+#include <shobjidl.h>
+#include <wrl/client.h>
+
+std::wstring vitra::pickProgram(HWND input)
+{
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IFileOpenDialog> picker;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(picker.GetAddressOf())))) {
+        return {};
+    }
+    const COMDLG_FILTERSPEC filter{L"程序和快捷方式", L"*.exe;*.lnk"};
+    picker->SetTitle(L"选择要固定到 Vitra Dock 的应用");
+    if (FAILED(picker->SetFileTypes(1, &filter)) ||
+        FAILED(picker->SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST |
+                                  FOS_NODEREFERENCELINKS | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT))) {
+        return {};
+    }
+    const auto hr = picker->Show(input);
+    if (FAILED(hr)) return {};
+    ComPtr<IShellItem> item;
+    PWSTR path{};
+    if (SUCCEEDED(picker->GetResult(&item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        const std::wstring source(path);
+        CoTaskMemFree(path);
+        return source;
+    }
+    return {};
+}
+
+bool vitra::confirmPin(HWND input, const std::wstring& review)
+{
+    return MessageBoxW(input, review.c_str(), L"固定到 Vitra Dock",
+                       MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST) == IDYES;
+}
 
 bool vitra::confirmCapture(HWND input)
 {

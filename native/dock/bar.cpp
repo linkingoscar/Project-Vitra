@@ -3,8 +3,7 @@
 #include "layout.h"
 
 #include <shellapi.h>
-#include <shobjidl.h>
-#include <wrl/client.h>
+#include "desktop_prompt.h"
 #include <windowsx.h>
 #include <cstring>
 #include <objidl.h>
@@ -431,42 +430,26 @@ void Bar::appList()
 
 void Bar::browse()
 {
-    using Microsoft::WRL::ComPtr;
-    ComPtr<IFileOpenDialog> picker;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(picker.GetAddressOf())))) {
-        notice(L"无法打开文件选择器");
-        return;
-    }
-    const COMDLG_FILTERSPEC filter{L"程序和快捷方式", L"*.exe;*.lnk"};
-    picker->SetTitle(L"选择要固定到 Vitra Dock 的应用");
-    if (FAILED(picker->SetFileTypes(1, &filter)) ||
-        FAILED(picker->SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST |
-                                  FOS_NODEREFERENCELINKS | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT))) {
-        notice(L"无法设置文件选择器");
-        return;
-    }
     dialog = true;
-    const auto hr = picker->Show(input);
+    const auto source = pickProgram(input);
     dialog = false;
-    if (FAILED(hr) || stopping || !IsWindowVisible(input)) return;
-    ComPtr<IShellItem> item;
-    PWSTR path{};
-    if (SUCCEEDED(picker->GetResult(&item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
-        const std::wstring source(path);
-        CoTaskMemFree(path);
-        addPin(source);
-    }
+    if (!source.empty() && !stopping && IsWindowVisible(input)) addPin(source);
 }
 
-void Bar::addPin(const std::wstring& source)
+void Bar::addPin(const std::wstring& source, const std::wstring& windowModel)
 {
     if (adding) { notice(L"正在保存，请稍后重试"); return; }
     auto app = source.starts_with(L"shell:AppsFolder\\") ? packagedLaunch(source) : resolveLaunch(source);
     if (!app) { notice(L"无法解析，请选择本地程序或有效快捷方式"); return; }
+    // A window ID is only a grouping hint for its process image. It cannot
+    // provide command-line arguments, a file path or a packaged launch.
+    if (!windowModel.empty() && !app->target.empty() && app->source == app->target) app->model = windowModel;
     for (const auto& [_, pin] : pins) {
         if (sameLaunch(pin, *app)) { notice(L"该应用已固定"); return; }
-        if (identity::same(pin.source, app->source)) { notice(L"快捷方式已改变，请先取消固定"); return; }
+        if (app->source != app->target && identity::same(pin.source, app->source)) {
+            notice(L"快捷方式已改变，请先取消固定");
+            return;
+        }
     }
     const auto builtin = catalog.builtin(*app);
     if (builtin && pinned(builtin)) { notice(L"该应用已固定"); return; }
@@ -493,10 +476,9 @@ void Bar::addPin(const std::wstring& source)
     }
     review += L"\n\n请核对来源和启动参数。固定时不会启动应用。";
     dialog = true;
-    const auto result = MessageBoxW(input, review.c_str(), L"固定到 Vitra Dock",
-                                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST);
+    const bool agreed = confirmPin(input, review);
     dialog = false;
-    if (result != IDYES || stopping || !IsWindowVisible(input)) return;
+    if (!agreed || stopping || !IsWindowVisible(input)) return;
     if (builtin) { edit(0x100 + uint32_t(builtin)); return; }
     if (host.propose(data)) adding = data.app;
     else notice(L"暂时无法固定应用");
@@ -532,7 +514,13 @@ void Bar::perform(Row row)
     case Action::Select:
         if (indexed && row.value < entries.size()) addPin(entries[size_t(row.value)].source);
         break;
-    case Action::Running: addPin(catalog.pinSource(row.value)); break;
+    case Action::Running: {
+        std::wstring model;
+        const auto source = catalog.pinSource(row.value, &model);
+        if (source.empty()) notice(L"无法直接固定，请选择程序或快捷方式");
+        else addPin(source, model);
+        break;
+    }
     case Action::Clear: PostMessageW(input, WM_KEYDOWN, '1', 0); break;
     case Action::Frost: PostMessageW(input, WM_KEYDOWN, '2', 0); break;
     case Action::Pause: PostMessageW(input, WM_KEYDOWN, '3', 0); break;

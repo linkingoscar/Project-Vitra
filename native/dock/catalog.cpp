@@ -251,8 +251,27 @@ struct Catalog::State {
     struct Binding {
         Launch pin;
         Id generation;
-        DWORD process{};
-        FILETIME created{};
+        std::map<DWORD, FILETIME> started;
+
+        void remember(DWORD pid, FILETIME created)
+        {
+            if (!pid) return;
+            if (started.size() >= 128) {
+                // Keep no process handles. Drop finished/reused PIDs and bound
+                // this hint table even for apps with many live processes.
+                std::erase_if(started, [](const auto& entry) {
+                    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.first);
+                    if (!process) return true;
+                    FILETIME birth{}, exit{}, kernel{}, user{};
+                    const bool live = GetProcessTimes(process, &birth, &exit, &kernel, &user) &&
+                        CompareFileTime(&birth, &entry.second) == 0 && !exit.dwHighDateTime && !exit.dwLowDateTime;
+                    CloseHandle(process);
+                    return !live;
+                });
+                if (started.size() >= 128) started.erase(started.begin());
+            }
+            started[pid] = created;
+        }
     };
     std::map<Id, Binding> pins;
     Builtins builtins;
@@ -273,11 +292,12 @@ struct Catalog::State {
             if (pin.target.empty()) {
                 if (!info.package.empty() && same(info.package, pin.model)) rank = 3;
             } else if (same(info.file, pin.target)) {
-                if (binding.process == info.process && CompareFileTime(&binding.created, &info.created) == 0)
-                    return id;
+                const auto launched = binding.started.find(info.process);
+                if (launched != binding.started.end() && CompareFileTime(&launched->second, &info.created) == 0 &&
+                    (pin.model.empty() || info.model.empty() || same(pin.model, info.model))) return id;
                 if (!pin.model.empty() && same(pin.model, info.model)) rank = 3;
-                else if (!identity::sharedHost(info.file) && (pin.model.empty() || info.model.empty()))
-                    rank = pin.args.empty() ? 2 : 1;
+                else if (pin.args.empty() && !identity::sharedHost(info.file) &&
+                         info.model.empty() && pin.model.empty()) rank = 2;
             }
             if (rank > score) { best = id; score = rank; }
             else if (rank == score) best = 0;
@@ -316,19 +336,22 @@ bool Catalog::bind(std::map<Id, Launch> pins)
 
 Id Catalog::builtin(const Launch& pin) const
 {
-    if (!pin.args.empty()) return 0;
+    if (!pin.args.empty() || (!pin.target.empty() && !same(pin.source, pin.target))) return 0;
     // A link pointing at a real EXE cannot claim a built-in by setting an ID.
     if (!pin.target.empty())
         return state->builtins.identify(pin.target, pin.model, {}, L"CabinetWClass");
     return state->builtins.identify({}, pin.model, pin.model, {});
 }
 
-std::wstring Catalog::pinSource(Id app) const
+std::wstring Catalog::pinSource(Id app, std::wstring* model) const
 {
     for (const auto& t : state->targets) {
         if (t.app != app || !state->current(t)) continue;
         if (!t.identity.package.empty()) return L"shell:AppsFolder\\" + t.identity.package;
-        if (!identity::sharedHost(t.identity.file)) return t.identity.file;
+        if (!identity::sharedHost(t.identity.file)) {
+            if (model) *model = t.identity.model;
+            return t.identity.file;
+        }
     }
     return {};
 }
@@ -402,7 +425,11 @@ bool Catalog::launch(Id app)
     if (auto it = state->pins.find(app); it != state->pins.end()) {
         auto& binding = it->second;
         if (binding.pin.target.empty()) return startPackaged(binding.pin);
-        return startLaunch(binding.pin, &binding.process, &binding.created);
+        DWORD pid{};
+        FILETIME birth{};
+        if (!startLaunch(binding.pin, &pid, &birth)) return false;
+        binding.remember(pid, birth);
+        return true;
     }
     if (!app || app >= state->builtins.path.size()) return false;
     auto path = state->builtins.path[app];

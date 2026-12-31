@@ -59,7 +59,7 @@ private:
     void scan();
     void bindPins();
     void appList();
-    void addPin(const std::wstring& source);
+    void addPin(const std::wstring& source, const std::wstring& windowModel = {});
     void browse();
     bool refreshIcons();
     void edit(uint32_t code);
