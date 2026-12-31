@@ -167,6 +167,71 @@ void pictures(const fs::path& root)
     }
 }
 
+void organize(Launcher& panel)
+{
+    std::vector<launcher::Placement> saved;
+    bool locked{};
+    require(panel.setLayout(launcher::Layout([&](std::span<const launcher::Placement> patch) {
+        if (locked) return false;
+        saved.assign(patch.begin(), patch.end());
+        return true;
+    })), "inject independent layout writer");
+    std::vector<AppEntry> apps;
+    for (int i = 0; i < 60; ++i)
+        apps.push_back({L"工具" + std::to_wstring(i), L"fixture:" + std::to_wstring(i)});
+    require(panel.show(Launcher::Page::Grid, 1.f, apps, false), "organized grid");
+    const auto hwnd = panel.handle();
+    const auto search = GetDlgItem(hwnd, 101);
+    const auto key = [&](WPARAM w) { SendMessageW(search, WM_KEYDOWN, w, 0); };
+    const auto button = [&](int id) { SendDlgItemMessageW(hwnd, id, BM_CLICK, 0, 0); };
+    const auto first = [&] {
+        wchar_t text[128]{};
+        GetDlgItemTextW(hwnd, 110, text, ARRAYSIZE(text));
+        return std::wstring(text);
+    };
+    button(103);
+    key(VK_RIGHT);
+    button(104);
+    require(first() == L"新分组" && saved.size() == 1 && saved[0].tile.folder, "merge via controls");
+    key(VK_F2);
+    SetWindowTextW(search, L"工作");
+    key(VK_RETURN);
+    require(first() == L"工作" && saved[0].tile.name == L"工作", "rename inline");
+    SetWindowTextW(search, L"工具0");
+    require(first() == L"工具0", "search includes grouped apps");
+    SetWindowTextW(search, L"");
+    key(VK_RETURN);
+    require(first() == L"工具1", "enter group without launching");
+    button(103);
+    key(VK_NEXT);
+    key(VK_RETURN);
+    require(IsWindowEnabled(GetDlgItem(hwnd, 105)) && !saved.empty() &&
+            !saved.front().tile.folder, "extract across pages");
+    button(104);
+    key(VK_PRIOR);
+    require(first() == L"工作" && saved.size() == 1 && saved[0].tile.folder, "undo extraction");
+    locked = true;
+    button(103);
+    key(VK_RIGHT);
+    key(VK_RETURN);
+    require(first() == L"工作" && panel.visible(), "write failure must not publish draft");
+    locked = false;
+    button(104);
+    button(104);
+    require(first() == L"工具0" && saved.empty(), "undo rename and grouping");
+
+    const auto from = GetDlgItem(hwnd, 110);
+    const auto to = GetDlgItem(hwnd, 111);
+    POINT pt{12, 12};
+    MapWindowPoints(to, from, &pt, 1);
+    SendMessageW(from, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, 12));
+    SendMessageW(from, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(pt.x, pt.y));
+    SendMessageW(from, WM_LBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
+    require(first() == L"工具1" && saved.size() == 1 && panel.visible(), "drag reorder, no launch");
+    panel.close();
+    require(panel.setLayout({}), "detach mock layout writer");
+}
+
 struct Owner {
     Launcher panel;
     std::optional<AppEntry> result;
@@ -246,6 +311,8 @@ void controls(const fs::path& root)
     SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
     require(owner.result && owner.result->source == apps.back().source, "grid keyboard activation");
     owner.result.reset();
+    organize(panel);
+    require(!owner.result, "grid edit must never send a launch request");
     require(panel.show(Launcher::Page::Folders, 1.f, {}, false), "show folder stacks");
     SendDlgItemMessageW(panel.handle(), 110, BM_CLICK, 0, 0);
     require(panel.visible() && !owner.result, "stack click browses without launching");
