@@ -117,6 +117,9 @@ void animation()
     check(std::abs(art.row.tiles()[1].size - art.row.tiles()[2].size) < .00001,
           "wave jumped at the midpoint");
     art.pressed = 1;
+    check(!layout::advance(art, 1, 140, 16, true) && art.row.tiles()[1].size > layout::iconSize &&
+          art.row.tiles()[2].size > layout::iconSize, "a click collapsed the wave before dragging");
+    art.hovered = 2;
     check(!layout::advance(art, 1, 140, 0, false), "drag kept timer running");
     for (const auto& tile : art.row.tiles())
         check(tile.size == layout::iconSize, "drag carried stale zoom");

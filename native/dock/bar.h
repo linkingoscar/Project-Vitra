@@ -22,7 +22,7 @@ public:
     bool create();
     void layout(Geometry& g, RECT work, float scale);
     bool show();
-    void hide();
+    void hide(bool keepIcons = false);
     bool interacting() const;
     void notice(const wchar_t* text);
     void status(bool live, bool frost, const wchar_t* message = nullptr);

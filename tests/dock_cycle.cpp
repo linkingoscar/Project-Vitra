@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <dpapi.h>
+#include <dwmapi.h>
+#include "dock_fixture_model.h"
 
 #include <algorithm>
 #include <array>
@@ -32,7 +34,7 @@ std::string profileBytes()
     const auto bytes = fs::path(module).lexically_normal().u8string();
     const std::string_view exe(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     std::string record;
-    for (const auto field : std::array<std::string_view, 7>{"16", "Cycle", exe, exe, "", "", ""}) {
+    for (const auto field : std::array<std::string_view, 7>{"16", "Cycle", exe, exe, "", "", "Vitra.Fixture.Cycle"}) {
         record.append(field);
         record.push_back('\0');
     }
@@ -85,7 +87,9 @@ struct Child {
     template<class Predicate>
     void wait(Predicate ready, const char* what) const
     {
-        const auto deadline = GetTickCount64() + 5000;
+        // Allow the 5s fallback scan plus the controller round trip when
+        // the virtual desktop publishes a window after its creation event.
+        const auto deadline = GetTickCount64() + 8000;
         for (;;) {
             // The controlled app must process cross-thread activation messages.
             MSG msg{};
@@ -126,13 +130,23 @@ void exercise(const wchar_t* executable)
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"VitraDockCycleFixture";
     require(RegisterClassW(&wc) != 0, "fixture class");
-    std::array<HWND, 3> windows{};
+    struct Fixture {
+        std::array<HWND, 3> handles{};
+        ~Fixture() {
+            for (auto hwnd : handles) if (IsWindow(hwnd)) {
+                dock_fixture::setModel(hwnd, {});
+                DestroyWindow(hwnd);
+            }
+        }
+    } group;
+    auto& windows = group.handles;
     for (int i = 0; i != 3; ++i) {
         auto& window = windows[i];
         const wchar_t title[]{L'V', wchar_t(L'A' + i), 0};
         window = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW,
             40 + i * 42, 50 + i * 36, 260, 150, nullptr, nullptr, wc.hInstance, nullptr);
         require(window != nullptr, "fixture window");
+        require(dock_fixture::setModel(window, L"Vitra.Fixture.Cycle"), "could not mark test group");
         // CTest may pass SW_HIDE in STARTUPINFO, overriding the first
         // ShowWindow call. Explicitly show each controlled top-level window.
         require(SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
@@ -160,8 +174,19 @@ void exercise(const wchar_t* executable)
     SetForegroundWindow(first);
     dock.wait([&] { return GetForegroundWindow() == first; }, "fixture did not obtain foreground");
     dock.wait([&] { return GetPropW(panel, L"TestCyclePin") != nullptr; }, "fixture pin was not restored");
-    dock.wait([&] { return reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestCyclePin")) == 4; },
-              "fixture pin did not match three windows");
+    const auto observed = [&] { return reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestCyclePin")); };
+    try {
+        dock.wait([&] { return observed() == 4; }, "fixture pin did not match three windows");
+    } catch (...) {
+        std::fprintf(stderr, "cycle: fixture match count=%zu\n", observed() ? observed() - 1 : 0);
+        for (auto hwnd : windows) {
+            DWORD cloaked{};
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+            std::fprintf(stderr, "fixture visible=%d iconic=%d cloaked=%lu\n",
+                         !!IsWindowVisible(hwnd), !!IsIconic(hwnd), cloaked);
+        }
+        throw;
+    }
     dock.wait([&] { return GetForegroundWindow() == first && token(3); }, "no active three-window cycle token");
     RECT bounds{};
     require(GetClientRect(panel, &bounds) && bounds.bottom > 0, "invalid Dock geometry");
@@ -191,7 +216,7 @@ void exercise(const wchar_t* executable)
     const auto second = click(3);
     const auto third = click(3);
     require(third != first && click(3) == first, "cycle did not visit all three windows");
-    require(DestroyWindow(second), "could not remove next target");
+    require(dock_fixture::setModel(second, {}) && DestroyWindow(second), "could not remove next target");
     for (auto& hwnd : windows) if (hwnd == second) hwnd = nullptr;
     dock.wait([&] { return GetForegroundWindow() == first && token(2); }, "closed window retained in ring");
     require(click(2) == third && click(2) == first, "cycle did not skip closed window");
@@ -216,7 +241,6 @@ void exercise(const wchar_t* executable)
     std::ifstream after(file, std::ios::binary);
     using Reader = std::istreambuf_iterator<char>;
     require(std::string(Reader(after), Reader{}) == profile, "cycle mutated the profile");
-    for (const auto hwnd : windows) if (hwnd) DestroyWindow(hwnd);
 }
 } // namespace
 
@@ -224,6 +248,8 @@ int wmain(int argc, wchar_t** argv)
 {
     if (argc != 2) return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
     try {
         exercise(argv[1]);
         std::puts("Dock cycle: live three-window ring, close, chooser and unchanged profile passed");

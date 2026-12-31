@@ -7,6 +7,7 @@
 #include "catalog.h"
 #include "identity.h"
 #include "icons.h"
+#include "dock_fixture_model.h"
 
 #include <objbase.h>
 #include <dwmapi.h>
@@ -35,22 +36,7 @@ std::wstring name(DWORD parent, wchar_t suffix)
     return L"VitraCatalogFixture-" + std::to_wstring(parent) + suffix;
 }
 
-bool setModel(HWND window, std::wstring model)
-{
-    Microsoft::WRL::ComPtr<IPropertyStore> store;
-    if (FAILED(SHGetPropertyStoreForWindow(window, IID_PPV_ARGS(store.GetAddressOf()))) || !store)
-        return false;
-    PROPVARIANT value{};
-    if (model.empty()) return SUCCEEDED(store->SetValue(PKEY_AppUserModel_ID, value));
-    value.vt = VT_LPWSTR;
-    value.pwszVal = model.data(); // Borrow the string only for SetValue.
-    if (FAILED(store->SetValue(PKEY_AppUserModel_ID, value))) return false;
-    PROPVARIANT read{};
-    const bool applied = SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &read)) &&
-                         read.vt == VT_LPWSTR && read.pwszVal && model == read.pwszVal;
-    PropVariantClear(&read);
-    return applied;
-}
+using dock_fixture::setModel;
 
 LRESULT CALLBACK fixtureProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 {

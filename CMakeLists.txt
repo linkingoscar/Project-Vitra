@@ -141,7 +141,7 @@ if(BUILD_TESTING)
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDock.exe"
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
     add_executable(vitra_dock_cycle tests/dock_cycle.cpp)
-    target_link_libraries(vitra_dock_cycle PRIVATE vitra_modules crypt32)
+    target_link_libraries(vitra_dock_cycle PRIVATE vitra_modules crypt32 ole32 shell32 uuid propsys dwmapi)
     add_test(NAME dock.cycle COMMAND vitra_dock_cycle "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
     set_tests_properties(dock.cycle PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
     set_tests_properties(dock.preview PROPERTIES TIMEOUT 45)

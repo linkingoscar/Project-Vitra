@@ -26,6 +26,7 @@ public:
     explicit IconCache(Loader loader = loadIconPixels) : load(loader) {}
     ~IconCache() { stop(); }
     void start(HWND recipient);
+    void suspend();
     void stop();
     void update(std::span<const IconSource> sources, int pixels, ULONGLONG now);
     atrium::IconImage find(uint64_t app) const;

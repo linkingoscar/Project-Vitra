@@ -170,7 +170,10 @@ bool Bar::sync(bool poll)
     if (dialog || art.pressed >= 0 || IsWindowVisible(menu.window)) return false;
     if (poll) {
         const auto now = GetTickCount64();
-        if (pending && now > pending->expires) pending.reset();
+        if (pending && now > pending->expires) {
+            if (pending->foreground == GetForegroundWindow()) notice(L"窗口列表已变化，请重试");
+            pending.reset();
+        }
         if (until && now >= until) {
             art.message.clear();
             until = 0;
@@ -307,11 +310,12 @@ bool Bar::show()
         SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
-void Bar::hide()
+void Bar::hide(bool keepIcons)
 {
     drop.cancel();
     windowsChanged();
-    icons.update({}, 1, GetTickCount64());
+    if (keepIcons) icons.suspend();
+    else icons.update({}, 1, GetTickCount64());
     for (auto& tile : art.tiles) tile.icon = {};
     KillTimer(input, motionTimer);
     animating = false;
@@ -383,7 +387,7 @@ void Bar::scheduleMotion()
 
 void Bar::target(int hover, int focus, std::optional<double> pointer)
 {
-    if (hover < 0 || hover >= count() || art.pressed >= 0) pointer.reset();
+    if (hover < 0 || hover >= count() || (art.pressed >= 0 && art.pressed != hover)) pointer.reset();
     if (art.hovered == hover && art.focused == focus && pointerX == pointer) return;
     art.hovered = hover;
     art.focused = focus;
@@ -411,6 +415,7 @@ void Bar::edit(uint32_t code)
 
 void Bar::page(int direction)
 {
+    pending.reset();
     const int current = requestedPage < 0 ? start : requestedPage;
     const int next = layout::pageStart(current, slots, int(scene.count), direction);
     if (next == current || art.pressed >= 0) return;
@@ -421,6 +426,7 @@ void Bar::page(int direction)
 
 void Bar::popup(std::vector<Row> rows, int index, std::optional<POINT> at)
 {
+    pending.reset();
     listing = false;
     RECT rect{};
     GetWindowRect(input, &rect);
@@ -666,7 +672,11 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         const auto request = *pending;
         pending.reset();
         if (dialog || art.pressed >= 0 || IsWindowVisible(menu.window) ||
-            request.foreground != GetForegroundWindow() || GetTickCount64() > request.expires) return 0;
+            request.foreground != GetForegroundWindow()) return 0;
+        if (GetTickCount64() > request.expires) {
+            notice(L"窗口列表已变化，请重试");
+            return 0;
+        }
         for (int i = 0; i < count(); ++i) {
             if (art.tiles[i].app == request.app) { choose(i, false, true); break; }
         }
@@ -721,8 +731,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         SetFocus(input);
         SetCapture(input);
         art.pressed = hit(l);
-        target(art.pressed, -1);
-        layout::advance(art, dpi, {}, 0, true);
+        target(art.pressed, -1, GET_X_LPARAM(l));
         draw();
         return 0;
     case WM_LBUTTONUP: {
@@ -752,6 +761,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     case WM_MOUSEWHEEL: page(GET_WHEEL_DELTA_WPARAM(w) < 0 ? 1 : -1); return 0;
     case WM_KILLFOCUS: target(art.hovered, -1, pointerX); break;
     case WM_KEYDOWN: {
+        pending.reset();
         if (w >= '1' && w <= '3') break;
         const int i = art.focused >= 0 ? art.focused : art.hovered;
         const bool repeat = (l & (1LL << 30)) != 0;

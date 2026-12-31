@@ -214,7 +214,7 @@ struct Panel {
         InvalidateRect(input, nullptr, FALSE);
         if (blocked()) ShowWindow(input, SW_HIDE);
         if (bar) {
-            if (blocked() || IsIconic(input)) bar->hide();
+            if (blocked() || IsIconic(input)) bar->hide(tucked && !restricted());
             bar->status(false, false, reason);
         }
         publish(code, hr);
@@ -522,6 +522,7 @@ struct Panel {
         if (!bar || !tucked || restricted() || prompting || host.closing() ||
             dock::primaryFullscreen(input, monitor)) return false;
         // While hidden we have no capture grant. Only show the solid layers.
+        bar->sync(true);
         if (!layout()) return false;
         ++epoch;
         tucked = false;
@@ -530,7 +531,7 @@ struct Panel {
         revealing = true;
         ShowWindow(input, SW_SHOWNOACTIVATE);
         revealing = false;
-        bar->status(false, false, L"纯色 · 按 1 或 2 重新开启玻璃");
+        bar->status(false, false, L"纯色 · 从 V 菜单重新开启玻璃");
         bar->show();
         publish();
         return IsWindowVisible(input) != FALSE;
@@ -603,7 +604,7 @@ struct Panel {
         case WM_SHOWWINDOW:
             if (!w && !blocked() && (session || prompting)) pause(L"采集已暂停");
             if (bar) {
-                if (!w) bar->hide();
+                if (!w) bar->hide(tucked && !restricted());
                 else if (!revealing) PostMessageW(input, dock::Bar::relayout, 0, 0);
             }
             break;

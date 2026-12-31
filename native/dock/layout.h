@@ -98,7 +98,7 @@ inline bool advance(Art& art, float dpi, std::optional<double> pointerX, double 
 {
     const auto count = int(art.tiles.size());
     const int hot = art.hovered >= 0 ? art.hovered : art.focused;
-    const bool dragging = art.pressed >= 0;
+    const bool dragging = art.pressed >= 0 && art.pressed != art.hovered;
     constexpr motion::Grid grid{padding + pitch / 2, iconBottom, iconSize, pitch,
                                 double(maxIconSize) / iconSize, motion::Curve::MacDock, true};
     std::optional<double> focus;
