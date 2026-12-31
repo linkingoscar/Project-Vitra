@@ -59,6 +59,8 @@ void Menu::close(bool returnFocus)
     // Hide and release can synchronously deliver focus and capture changes.
     KillTimer(window, glide);
     rows.clear();
+    list = {};
+    pressed = pointerY = -1;
     prefix.clear();
     ShowWindow(window, SW_HIDE);
     if (GetCapture() == window) ReleaseCapture();

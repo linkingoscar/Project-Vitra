@@ -18,6 +18,7 @@ public:
     bool start(HWND owner, DWORD sourceProcess = 0);
     bool active() const { return owner != nullptr; }
     void stop();
+    bool waiting(WPARAM ticket) const { return ticket && ticket == pending; }
     bool consume(WPARAM ticket);
 
 private:

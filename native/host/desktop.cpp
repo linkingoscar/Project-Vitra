@@ -86,17 +86,18 @@ struct Panel {
     DesktopView view{};
     std::unique_ptr<dock::Bar> bar;
     dock::WindowEvents events;
-    bool refreshPending{};
+    WPARAM refreshPending{};
     std::unique_ptr<DesktopSession> session;
     std::optional<VgCmd> restarting;
     UINT_PTR epoch{1};
     uint64_t awaiting{}, quiescing{};
     int drag{HTTRANSPARENT};
-    bool registered{}, closing{}, prompting{}, locked{}, asleep{}, full{}, live{};
+    bool registered{}, closing{}, prompting{}, locked{}, disconnected{}, asleep{}, full{}, live{};
     bool manual{}, hidden{}, demo{};
     const wchar_t* status = L"纯色 · 采集已关闭";
 
-    bool blocked() const { return locked || asleep || full || hidden || closing; }
+    bool suspended() const { return locked || disconnected || asleep; }
+    bool blocked() const { return suspended() || full || hidden || closing; }
 
     void stopDrag()
     {
@@ -171,7 +172,7 @@ struct Panel {
 
     uint32_t restrictions() const
     {
-        return (manual ? VG_MANUAL : 0) | (locked ? VG_LOCKED : 0) | (asleep ? VG_SLEEP : 0) |
+        return (manual ? VG_MANUAL : 0) | (locked || disconnected ? VG_LOCKED : 0) | (asleep ? VG_SLEEP : 0) |
                (full ? VG_FULLSCREEN : 0) | (demo ? VG_PRESENTATION : 0) |
                (!visual || !registered ? VG_DISPLAY : 0);
     }
@@ -317,7 +318,7 @@ struct Panel {
             if (!blocked()) ShowWindow(input, SW_SHOWNOACTIVATE);
             return;
         }
-        if (cmd.op == VG_SYNC && (cmd.flags & VG_RESUME) && !session && !locked && !asleep && !full) {
+        if (cmd.op == VG_SYNC && (cmd.flags & VG_RESUME) && !session && !suspended() && !full) {
             demo = hidden = false;
             if (!IsWindowVisible(input)) ShowWindow(input, SW_SHOWNOACTIVATE);
         }
@@ -440,6 +441,10 @@ struct Panel {
         if (value) pause(L"已暂停 · 需要重新授权");
         else {
             ++epoch;
+            // A fullscreen app may have moved into the foreground while the
+            // session was locked, disconnected or asleep. Never flash over it.
+            if (&condition != &full && !suspended() && !closing)
+                full = dock::primaryFullscreen(input, monitor);
             if (!blocked()) {
                 layout();
                 ShowWindow(input, SW_SHOWNOACTIVATE);
@@ -494,10 +499,10 @@ struct Panel {
     void listen()
     {
         if (!bar) return;
-        if (locked || asleep || closing) {
+        if (suspended() || closing) {
             events.stop();
             KillTimer(input, refreshWindows);
-            refreshPending = false;
+            refreshPending = 0;
         } else if (!events.active()) {
             events.start(input);
         }
@@ -509,7 +514,11 @@ struct Panel {
     {
         // Hook callbacks never touch the inventory or the capture session.
         // Recheck actual foreground state on the UI thread even on a missed event.
-        if (!closing && !prompting && !locked && !asleep)
+        if (refreshPending) {
+            KillTimer(input, refreshWindows);
+            if (events.consume(std::exchange(refreshPending, 0)) && bar) bar->windowsChanged();
+        }
+        if (!closing && !prompting && !suspended())
             restrict(full, dock::primaryFullscreen(input, monitor));
         reconcile();
         if (bar && !blocked() && !prompting && IsWindowVisible(input) && !IsIconic(input) &&
@@ -599,20 +608,15 @@ struct Panel {
             if (w == epoch || (session && session->done())) reconcile();
             return 0;
         case dock::WindowEvents::changed:
-            if (bar && events.consume(w)) {
-                bar->windowsChanged();
-                // Never postpone the first notification on a continuous event
-                // stream. The normal state timer also covers timer allocation failure.
-                if (!refreshPending)
-                    refreshPending = SetTimer(input, refreshWindows, 60, nullptr) != 0;
+            if (bar && !refreshPending && events.waiting(w)) {
+                // Hold the ticket until the actual refresh, so a stream of
+                // events cannot flood the queue or push the timer back.
+                refreshPending = w;
+                SetTimer(input, refreshWindows, 60, nullptr); // State timer is the fallback.
             }
             return 0;
         case WM_TIMER:
-            if (w == refreshWindows && refreshPending) {
-                KillTimer(input, refreshWindows);
-                refreshPending = false;
-                if (!closing) refresh();
-            }
+            if (w == refreshWindows && refreshPending && !closing) refresh();
             if (w == checkState) {
                 dispatch();
                 if (closing && !session) return 0;
@@ -620,10 +624,13 @@ struct Panel {
             }
             return 0;
         case WM_WTSSESSION_CHANGE:
-            if (w == WTS_SESSION_LOCK || w == WTS_CONSOLE_DISCONNECT || w == WTS_REMOTE_DISCONNECT)
-                restrict(locked, true);
-            if (w == WTS_SESSION_UNLOCK || w == WTS_CONSOLE_CONNECT || w == WTS_REMOTE_CONNECT)
-                restrict(locked, false);
+            if (w == WTS_SESSION_LOCK || w == WTS_SESSION_UNLOCK)
+                restrict(locked, w == WTS_SESSION_LOCK);
+            else if (w == WTS_CONSOLE_DISCONNECT || w == WTS_REMOTE_DISCONNECT)
+                restrict(disconnected, true);
+            else if (w == WTS_CONSOLE_CONNECT || w == WTS_REMOTE_CONNECT)
+                restrict(disconnected, false);
+            else return 0;
             listen();
             return 0;
         case WM_POWERBROADCAST:
@@ -717,8 +724,12 @@ int run(HINSTANCE instance, VgHost& host)
     }
     if (!panel.layout() || !SetTimer(panel.input, checkState, 200, nullptr)) return 1;
     if (!panel.registered || !panel.visual) panel.status = L"窗口保护不可用";
-    ShowWindow(panel.input, panel.bar ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
-    if (panel.bar && !panel.bar->show()) return 1;
+    if (panel.bar && dock::primaryFullscreen(panel.input, panel.monitor)) {
+        panel.full = panel.manual = true;
+    } else {
+        ShowWindow(panel.input, panel.bar ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
+        if (panel.bar && !panel.bar->show()) return 1;
+    }
     UpdateWindow(panel.input);
     host.attach(panel.input);
     panel.publish();

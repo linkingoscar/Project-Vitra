@@ -17,12 +17,14 @@ void require(bool ok, const char* why)
 struct Files : winrt::implements<Files, IDataObject> {
     std::vector<std::wstring> names;
     bool badOffset{};
+    unsigned reads{};
     HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* f) noexcept override
     {
         return f && f->cfFormat == CF_HDROP && (f->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_FORMATETC;
     }
     HRESULT STDMETHODCALLTYPE GetData(FORMATETC* f, STGMEDIUM* result) noexcept override
     {
+        ++reads;
         if (!result || FAILED(QueryGetData(f))) return DV_E_FORMATETC;
         size_t units = 1;
         for (const auto& s : names) units += s.size() + 1;
@@ -62,6 +64,8 @@ void exercise()
     PinDrop receiver;
     require(owner.handle && overlay.handle && receiver.start(owner.handle, overlay.handle), "OLE registration");
     auto target = atrium::drop_target::makeTarget(receiver.callbacks());
+    for (const auto window : {owner.handle, overlay.handle})
+        require(RegisterDragDrop(window, target.get()) == DRAGDROP_E_ALREADYREGISTERED, "missing drop target");
     auto data = winrt::make_self<Files>();
     auto* source = static_cast<IDataObject*>(data.get());
     const POINTL here{50, 50};
@@ -83,12 +87,17 @@ void exercise()
     require(drop(DROPEFFECT_MOVE) == DROPEFFECT_NONE && !receiver.take(), "move-only drag accepted");
     require(drop(DROPEFFECT_COPY | DROPEFFECT_LINK | DROPEFFECT_MOVE) == DROPEFFECT_LINK, "link preferred");
     require(!drop(DROPEFFECT_COPY) && take() == data->names.front() && !receiver.take(), "pending path overwritten");
+    require(data->reads == 1, "move-only or pending drop requested source data");
     data->names = {L"C:\\Test.exe"};
     require(drop(DROPEFFECT_COPY) == DROPEFFECT_COPY && take() == data->names.front(), "executable");
     DWORD over = DROPEFFECT_COPY;
     target->DragEnter(source, MK_LBUTTON, here, &over);
     target->DragOver(MK_LBUTTON, {490, 80}, &over);
     require(!over && SUCCEEDED(target->DragLeave()) && !receiver.take(), "outside or cancelled drag");
+    over = DROPEFFECT_COPY;
+    target->DragEnter(source, MK_LBUTTON, here, &over);
+    require(SUCCEEDED(target->Drop(source, 0, {490, 80}, &over)) && !over && data->reads == 2,
+            "outside drop requested source data");
     data->badOffset = true;
     require(!drop(DROPEFFECT_LINK) && !receiver.take(), "malformed structure accepted");
     data->badOffset = false;
@@ -105,7 +114,13 @@ void exercise()
     receiver.cancel();
     require(take().empty(), "hidden Dock retained a queued pin");
     receiver.stop();
+    const auto reads = data->reads;
     require(!drop(DROPEFFECT_COPY) && !receiver.take(), "revoked callback still accepted a drop");
+    require(data->reads == reads, "revoked target requested source data");
+    for (const auto window : {owner.handle, overlay.handle}) {
+        require(RegisterDragDrop(window, target.get()) == S_OK, "drop registration leaked");
+        require(RevokeDragDrop(window) == S_OK, "probe registration not released");
+    }
     require(receiver.start(owner.handle, overlay.handle), "OLE registration not released");
     receiver.stop();
 }

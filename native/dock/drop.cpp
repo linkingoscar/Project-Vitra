@@ -66,12 +66,13 @@ struct WindowDropTarget : winrt::implements<WindowDropTarget, IDropTarget> {
     {
         if (!effect)
             return E_INVALIDARG;
-        const bool hadFiles = hasFiles;
+        // Check the live destination before requesting cross-process data.
+        // onDrop checks it again in case GetData pumped window messages.
+        const DWORD allowed = ResolveEffect(pt, *effect, false);
         hasFiles = false;
         if (cb.onLeave)
             cb.onLeave();
-        const DWORD allowed = AllowedDropEffect(*effect);
-        if (!hadFiles || allowed == DROPEFFECT_NONE || !data) {
+        if (allowed == DROPEFFECT_NONE || !data) {
             *effect = DROPEFFECT_NONE;
             return S_OK;
         }

@@ -73,7 +73,7 @@ void CALLBACK WindowEvents::received(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
 
 bool WindowEvents::consume(WPARAM ticket)
 {
-    if (!ticket || ticket != pending) return false;
+    if (!waiting(ticket)) return false;
     pending = 0;
     return true;
 }
