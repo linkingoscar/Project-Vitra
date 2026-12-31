@@ -223,22 +223,22 @@ void pages(HWND input, const WNDCLASSW& wc, RECT tile)
 double motionNow{};
 void interruptions(HWND input, const WNDCLASSW& wc, RECT tile)
 {
-    BOOL enabled{};
-    if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled ||
-        vitra::theme::colors().contrast) {
-        std::puts("System animations disabled; DWM turn-back matrix unavailable");
-        return;
-    }
-    WindowEffects effects([] { return motionNow; });
+    // Hosted runners can disable system animation. Supply a preference only
+    // to this fixture, leaving desktop settings and exclusion checks intact.
+    WindowEffects effects([] { return motionNow; }, [] { return true; });
     uint64_t previous{};
-    enum class Interrupt { restore, revoke, destroy, display, external, moved };
-    for (double at : {.020, .220, .380}) {
+    enum class Interrupt { restore, revoke, protectedSource, destroy, display, external, moved };
+    const auto run = [&](double at, bool reverse) {
         for (auto action : {Interrupt::restore, Interrupt::revoke, Interrupt::destroy, Interrupt::display,
-                            Interrupt::external, Interrupt::moved}) {
-            Fixture app{CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"Motion", WS_OVERLAPPEDWINDOW,
+                            Interrupt::external, Interrupt::moved, Interrupt::protectedSource}) {
+            if (!reverse && action == Interrupt::restore) continue;
+            const bool protect = action == Interrupt::protectedSource;
+            Fixture app{CreateWindowExW(WS_EX_TOOLWINDOW | (protect ? WS_EX_LAYERED : 0),
+                                        wc.lpszClassName, L"Motion", WS_OVERLAPPEDWINDOW,
                                         90, 80, 350, 260, nullptr, nullptr, wc.hInstance, nullptr)};
             const auto hwnd = app.window;
             require(hwnd != nullptr, "create motion fixture");
+            if (protect) require(SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) != FALSE, "set opacity");
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             UpdateWindow(hwnd);
             const IconSource source{16, 77, hwnd, GetCurrentProcessId()};
@@ -268,27 +268,30 @@ void interruptions(HWND input, const WNDCLASSW& wc, RECT tile)
             stale = source;
             ++stale.token;
             require(!effects.turnBack(session, stale, tile, 0), "wrong token reversed flight");
-            if (action == Interrupt::moved) {
-                auto shifted = tile;
-                OffsetRect(&shifted, 25, 0);
-                require(!effects.turnBack(session, source, shifted, 0), "followed stale icon");
-            } else {
+            if (reverse) {
                 require(effects.turnBack(session, source, tile, 0) && effects.turnBack(session, source, tile, 0),
                         "turn in flight");
                 motionNow += at / 2;
                 require(!effects.tickMotion() && effects.animating(), "early landing");
-                if (action == Interrupt::revoke) effects.close(); // I's F4 and lock path
-                if (action == Interrupt::destroy) {
-                    DestroyWindow(hwnd);
-                    app.window = nullptr;
-                }
-                if (action == Interrupt::display) {
-                    SendMessageW(popup, WM_DISPLAYCHANGE, 32, MAKELPARAM(1280, 720));
-                    require(!IsWindowVisible(popup), "display change left a cover");
-                }
-                if (action == Interrupt::external) ShowWindow(hwnd, SW_RESTORE);
             }
-            motionNow += at / 2 + .005;
+            if (action == Interrupt::moved) {
+                auto shifted = tile;
+                OffsetRect(&shifted, 25, 0);
+                require(!effects.turnBack(session, source, shifted, 0), "followed stale icon");
+            }
+            if (action == Interrupt::revoke) effects.close(); // I's F4 and lock path
+            if (protect) require(SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != FALSE,
+                                 "protect a source during flight");
+            if (action == Interrupt::destroy) {
+                DestroyWindow(hwnd);
+                app.window = nullptr;
+            }
+            if (action == Interrupt::display) {
+                SendMessageW(popup, WM_DISPLAYCHANGE, 32, MAKELPARAM(1280, 720));
+                require(!IsWindowVisible(popup), "display change left a cover");
+            }
+            if (action == Interrupt::external) ShowWindow(hwnd, SW_RESTORE);
+            motionNow += action == Interrupt::restore ? at / 2 + .005 : .001;
             const auto ready = effects.tickMotion();
             require(!effects.active() && !IsWindow(popup) && !effects.tickMotion() &&
                     !effects.turnBack(session, source, tile, 0), "residual flight or request");
@@ -300,8 +303,12 @@ void interruptions(HWND input, const WNDCLASSW& wc, RECT tile)
             } else require(!ready, "cancellation emitted a stale restore");
             require(minimized == calls + 1, "second minimize after reversal");
         }
+    };
+    for (double at : {.020, .220, .380}) {
+        run(at, false);
+        run(at, true);
     }
-    std::puts("DWM reversals at 20/220/380 ms: owner restore, close, revoke, display, external restore and moved tile passed");
+    std::puts("DWM 39 cases at 20/220/380 ms: both directions, restore, revoke, protection, close, display and moved tile passed");
 }
 
 void windows()
@@ -407,6 +414,11 @@ void windows()
     require(!effect.active(), "hidden source retained a preview");
     ShowWindow(target, SW_SHOWNOACTIVATE);
     require(effect.minimize(input, source, tile, 0, 1), "minimize failed");
+    BOOL enabled{};
+    if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled) {
+        require(!effect.flightSession() && !effect.active(), "ignored system reduced motion");
+        std::puts("System animations disabled: direct minimize with no overlay passed");
+    }
     require(PeekMessageW(&msg, target, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE), "missing minimize command");
     DispatchMessageW(&msg);
     require(minimized == 1 && IsIconic(target), "command did not minimize the test window");

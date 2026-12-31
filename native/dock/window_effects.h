@@ -27,7 +27,9 @@ class WindowEffects {
 public:
     static constexpr UINT selected = WM_APP + 61; // WPARAM = Catalog token, LPARAM = session (legacy 0)
     WindowEffects();
-    explicit WindowEffects(double (*motionTime)()); // UI thread, monotonic seconds
+    // Platform inputs for deterministic owned-window fixtures. The default
+    // constructor always honors the system client-area animation preference.
+    WindowEffects(double (*motionTime)(), bool (*motionEnabled)());
     ~WindowEffects();
     void close();
     bool preview(HWND input, const std::vector<IconSource>& sources, RECT tile, unsigned edge, float dpi,
@@ -62,6 +64,7 @@ private:
     uint64_t lastSession{};
     uint64_t flightSerial{};
     double (*motionTime)();
+    bool (*motionEnabled)();
 };
 
 } // namespace vitra::dock

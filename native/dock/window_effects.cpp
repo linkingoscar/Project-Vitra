@@ -22,6 +22,12 @@ namespace vitra::dock {
 namespace {
 using lume::platform::windows::AnimationSeconds;
 
+bool clientAnimations()
+{
+    BOOL enabled{};
+    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && enabled;
+}
+
 float smooth(float t)
 {
     t = std::clamp(t, 0.f, 1.f);
@@ -632,8 +638,9 @@ struct WindowEffects::State {
     }
 };
 
-WindowEffects::WindowEffects() : WindowEffects(AnimationSeconds) {}
-WindowEffects::WindowEffects(double (*clock)()) : motionTime(clock ? clock : AnimationSeconds) {}
+WindowEffects::WindowEffects() : WindowEffects(AnimationSeconds, clientAnimations) {}
+WindowEffects::WindowEffects(double (*clock)(), bool (*enabled)())
+    : motionTime(clock ? clock : AnimationSeconds), motionEnabled(enabled ? enabled : clientAnimations) {}
 WindowEffects::~WindowEffects() = default;
 void WindowEffects::close() { state.reset(); }
 bool WindowEffects::animating() const { return state && (state->flight || state->entering); }
@@ -743,9 +750,7 @@ bool WindowEffects::minimize(HWND input, IconSource source, RECT tile, unsigned 
                IsWindowEnabled(source.hwnd) && (GetWindowLongPtrW(source.hwnd, GWL_STYLE) & WS_MINIMIZEBOX);
     };
     if (!valid()) return false;
-    BOOL animate{};
-    if (dpi > 0 && dpi <= 8 && edge <= 3 && genie::bounded(tile) && !theme::colors().contrast &&
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0) && animate) {
+    if (dpi > 0 && dpi <= 8 && edge <= 3 && genie::bounded(tile) && !theme::colors().contrast && motionEnabled()) {
         auto next = std::make_unique<State>();
         if (next->create(input, tile, edge, true) && next->prepare(source)) {
             next->motion.begin(motionTime());
