@@ -3,6 +3,8 @@
 #include "visuals.h"
 
 #include <cmath>
+#include <cstring>
+#include <new>
 
 namespace vitra::dock {
 namespace {
@@ -242,6 +244,7 @@ void paintTile(Graphics& g, const Art& art, int index, RECT r, const atrium::Edg
 void bubble(Graphics& g, int width, int height, float scale, const Art& art)
 {
     const bool notice = !art.message.empty();
+    if (art.deferLabel && !notice) return;
     const int index = art.hovered >= 0 ? art.hovered : art.focused;
     if (!notice && (index < 0 || index > int(art.tiles.size()))) return;
     const auto* label = notice ? art.message.c_str() : index < int(art.tiles.size())
@@ -331,29 +334,60 @@ void Art::trackPixels(float dpi)
 {
     const int count = int(tiles.size());
     motionChanged = true;
+    damage = {};
     if (tiles.size() > motion::HoverRow::capacity || !std::isfinite(dpi) || dpi <= 0) {
         previous.count = -1;
         return;
     }
-    motionChanged = previous.count != count || previous.hovered != hovered ||
-                    previous.focused != focused || previous.pressed != pressed;
+    int width = std::lround((layout::ends + metrics.pitch() * count) * dpi);
+    int height = layout::overlayHeight(dpi, metrics);
+    const bool side = layout::vertical(metrics.edge);
+    if (side) std::swap(width, height);
+    const RECT whole{0, 0, width, height};
+    const atrium::EdgeFrame frame(layout::barEdge(metrics.edge), whole);
+    // An order preview rotates a whole range of tiles without changing
+    // their rectangles. Recompose it in full, including its release frame.
+    if (previous.count != count || previous.pressed != pressed ||
+        (pressed >= 0 && previous.hovered != hovered)) damage = whole;
+    const auto label = [](int hover, int focus, bool defer) { return defer ? -1 : (hover >= 0 ? hover : focus); };
+    const int oldLabel = label(previous.hovered, previous.focused, previous.deferLabel);
+    const int newLabel = label(hovered, focused, deferLabel);
+    const LONG pad = std::lround(13 * dpi) + 2;
+    const auto include = [&](RECT r, bool hint) {
+        if (!IsRectEmpty(&damage) && EqualRect(&damage, &whole)) return;
+        auto span = frame.FromArea(r);
+        if (hint && message.empty()) {
+            // The longest possible caption at the *old* and the *new*
+            // anchor. Account for clamping at the ends of the plate.
+            const LONG limit = LONG(frame.Along());
+            const LONG length = std::min(limit, std::lround((side ? 31 : 320) * dpi));
+            const LONG begin = std::clamp((span.left + span.right - length) / 2, 0L, limit - length);
+            span.left = std::min(span.left, begin);
+            span.right = std::max(span.right, begin + length);
+        }
+        const auto region = frame.ToArea(RECT{std::max(0L, span.left - pad), 0,
+            std::min(LONG(frame.Along()), span.right + pad), LONG(frame.Across())});
+        UnionRect(&damage, &damage, &region);
+    };
+    for (int i = 0; i <= count; ++i) {
+        const auto next = tileRect(i, width, height, dpi, *this);
+        auto& prior = previous.bounds[i];
+        if (!EqualRect(&prior, &next) || (i == focused) != (i == previous.focused) ||
+            (oldLabel != newLabel && (i == oldLabel || i == newLabel))) {
+            include(prior, i == oldLabel);
+            include(next, i == newLabel);
+        }
+        prior = next;
+    }
     previous.count = count;
     previous.hovered = hovered;
     previous.focused = focused;
     previous.pressed = pressed;
-    int width = std::lround((layout::ends + metrics.pitch() * count) * dpi);
-    int height = layout::overlayHeight(dpi, metrics);
-    if (layout::vertical(metrics.edge)) std::swap(width, height);
-    for (int i = 0; i <= count; ++i) {
-        const auto next = tileRect(i, width, height, dpi, *this);
-        auto& prior = previous.bounds[i];
-        if (prior.left != next.left || prior.top != next.top || prior.right != next.right)
-            motionChanged = true; // Extents are square.
-        prior = next;
-    }
+    previous.deferLabel = deferLabel;
+    motionChanged = !IsRectEmpty(&damage);
 }
 
-void paintArt(void* pixels, int width, int height, float scale, const Art& art)
+static void paintRegion(void* pixels, int width, int height, float scale, const Art& art, const RECT* dirty)
 {
     using namespace Gdiplus;
     if (!pixels || width <= 0 || height <= 0 || scale <= 0) return;
@@ -373,9 +407,52 @@ void paintArt(void* pixels, int width, int height, float scale, const Art& art)
     const auto& c = theme::colors();
     divider(x, 2 * scale, brush(c.text, 106));
     divider(x + scale, scale, brush(c.panel, 178));
-    for (int i = 0; i <= int(art.tiles.size()); ++i)
-        paintTile(g, art, i, tileRect(i, width, height, scale, art), frame, scale);
+    const LONG pad = std::lround(13 * scale) + 2; // Shadows, focus ring, badge and marker.
+    for (int i = 0; i <= int(art.tiles.size()); ++i) {
+        const auto tile = tileRect(i, width, height, scale, art);
+        if (dirty && (tile.right + pad <= dirty->left || tile.left - pad >= dirty->right ||
+                      tile.bottom + pad <= dirty->top || tile.top - pad >= dirty->bottom)) continue;
+        paintTile(g, art, i, tile, frame, scale);
+    }
     bubble(g, width, height, scale, art);
+}
+
+void paintArt(void* pixels, int width, int height, float scale, const Art& art)
+{
+    paintRegion(pixels, width, height, scale, art, nullptr);
+}
+
+RECT repaintArt(void* pixels, int width, int height, float scale, Art& art, bool full)
+{
+    if (!pixels || width <= 0 || height <= 0 || !std::isfinite(scale) || scale <= 0) return {};
+    const RECT whole{0, 0, width, height};
+    RECT dirty = whole;
+    if (!full && art.previous.count >= 0 && !IntersectRect(&dirty, &whole, &art.damage)) return {};
+    const size_t area = size_t(width) * height;
+    if (!EqualRect(&dirty, &whole)) {
+        // GDI+ SetClip changes the coverage of paths cut by a dirty edge
+        // (including a neighbouring icon's feathered shadow). Rasterize whole
+        // intersecting primitives, then clip the *copy*, never their geometry.
+        try {
+            if (art.scratch.size() < area) art.scratch.resize(area);
+        } catch (const std::bad_alloc&) {
+            // A full paint requires no additional layer.
+        }
+        if (art.scratch.size() >= area) {
+            const size_t bytes = size_t(dirty.right - dirty.left) * 4;
+            for (LONG y = dirty.top; y < dirty.bottom; ++y)
+                std::memset(art.scratch.data() + size_t(y) * width + dirty.left, 0, bytes);
+            paintRegion(art.scratch.data(), width, height, scale, art, &dirty);
+            for (LONG y = dirty.top; y < dirty.bottom; ++y) {
+                const size_t offset = size_t(y) * width + dirty.left;
+                std::memcpy(static_cast<BYTE*>(pixels) + offset * 4, art.scratch.data() + offset, bytes);
+            }
+            return dirty;
+        }
+    }
+    std::memset(pixels, 0, area * 4);
+    paintArt(pixels, width, height, scale, art);
+    return whole;
 }
 
 } // namespace vitra::dock

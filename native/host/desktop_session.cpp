@@ -27,8 +27,9 @@ extern "C" VgCopyPlan __cdecl vg_plan_damage(VgArea frame, VgArea storage, VgAre
 namespace vitra {
 
 DesktopSession::DesktopSession(HWND owner, HWND surface, HMONITOR monitor, SIZE extent,
-                               DesktopView initial, UINT_PTR generation, std::shared_ptr<winrt::handle> cancellation)
-    : stop(std::move(cancellation)), view(initial), input(owner), epoch(generation)
+                               DesktopView initial, UINT_PTR generation, std::shared_ptr<winrt::handle> cancellation,
+                               volatile LONG* groupRequest)
+    : stop(std::move(cancellation)), groupStop(groupRequest), view(initial), input(owner), epoch(generation)
 {
     if (!stop || !stop->get()) throw winrt::hresult_invalid_argument();
     motion.attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -54,7 +55,13 @@ DesktopSession::~DesktopSession()
 }
 
 void DesktopSession::cancel() { SetEvent(stop->get()); }
-bool DesktopSession::cancelled() const { return WaitForSingleObject(stop->get(), 0) != WAIT_TIMEOUT; }
+bool DesktopSession::cancelled() const
+{
+    // A busy satellite UI must not keep consuming frames until it processes
+    // a posted window message. Latch the request on the one-shot session.
+    if (groupStop && InterlockedCompareExchange(groupStop, 0, 0)) SetEvent(stop->get());
+    return WaitForSingleObject(stop->get(), 0) != WAIT_TIMEOUT;
+}
 
 bool DesktopSession::timedOut(ULONGLONG now) const
 {
@@ -84,17 +91,25 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
     CaptureArea region{};
     bool initialized = false;
     ULONGLONG lastComplete{};
-    ULONGLONG busySince{}, waitingSince{};
+    ULONGLONG busySince{}, seedDeadline{};
     while (!cancelled()) {
-        heartbeat = GetTickCount64();
+        const auto tick = GetTickCount64();
+        heartbeat = tick;
         // A heartbeat checks device removal without redrawing static content.
         const HANDLE events[]{stop->get(), source->event(), motion.get()};
-        const DWORD reason = WaitForMultipleObjects(3, events, FALSE, busySince ? 4 : 500);
+        DWORD wait = busySince ? 4 : 500;
+        // Rebuilding a source and processing intervening motion consume part
+        // of the same budget. Never round that deadline up by a heartbeat.
+        if (seedDeadline) {
+            if (tick >= seedDeadline) throw winrt::hresult_error(DXGI_ERROR_WAIT_TIMEOUT);
+            if (seedDeadline - tick < wait) wait = DWORD(seedDeadline - tick);
+        }
+        const DWORD reason = WaitForMultipleObjects(3, events, FALSE, wait);
         if (reason == WAIT_OBJECT_0 || cancelled()) return;
         winrt::check_bool(reason != WAIT_FAILED);
         winrt::check_hresult(lens.gpu().device->GetDeviceRemovedReason());
         if (source->lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
-        if (waitingSince && GetTickCount64() - waitingSince >= 1500)
+        if (seedDeadline && GetTickCount64() >= seedDeadline)
             throw winrt::hresult_error(DXGI_ERROR_WAIT_TIMEOUT);
         if (reason == WAIT_TIMEOUT && !busySince) continue;
 
@@ -134,13 +149,13 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
             // seed without extending this session's cancellation scope.
             cache.clear();
             busySince = lastComplete = 0;
-            waitingSince = GetTickCount64();
+            seedDeadline = GetTickCount64() + 1500;
             source.reset();
             if (cancelled()) return;
             openSource();
             continue;
         }
-        waitingSince = 0;
+        seedDeadline = 0;
         if (cancelled()) return;
         if (!lens.drawDesktop(latest.geometry, latest.material, cache.get(), latest.params, cache.origin())) {
             const auto now = GetTickCount64();

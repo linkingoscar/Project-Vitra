@@ -213,6 +213,15 @@ if(BUILD_TESTING)
     add_test(NAME dock.session COMMAND vitra_material_window
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe" --session)
     set_tests_properties(dock.session PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
+    set_tests_properties(dock.displays PROPERTIES RUN_SERIAL TRUE TIMEOUT 50)
+    add_test(NAME dock.static_edge COMMAND vitra_material_window
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe" --static-edge)
+    set_tests_properties(dock.static_edge PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+    add_executable(vitra_dock_4k tests/dock_4k.cpp)
+    target_include_directories(vitra_dock_4k PRIVATE native/capture)
+    target_link_libraries(vitra_dock_4k PRIVATE vitra_scene advapi32)
+    add_test(NAME dock.4k COMMAND vitra_dock_4k)
+    set_tests_properties(dock.4k PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
     set_tests_properties(desktop.wgc_window PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
     set_tests_properties(demo.window demo.composition desktop.window desktop.wgc_window host.protocol
         PROPERTIES RUN_SERIAL TRUE)

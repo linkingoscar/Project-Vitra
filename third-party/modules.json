@@ -70,8 +70,14 @@
         "blob": "dd0de08cae52a4271253d1d5e3f75f506105fe72",
         "adapted": [
           "native/modules/hover_motion.h",
+          "native/dock/bar.cpp",
           "crates/vitra-core/src/visibility.rs"
         ]
+      },
+      {
+        "source": "src/rendering/gfx/surface.rs",
+        "blob": "1acf96ad926a0dad1fa90f787af77331ec062def",
+        "adapted": ["native/dock/bar.cpp"]
       },
       {
         "source": "src/rendering/gfx.rs",

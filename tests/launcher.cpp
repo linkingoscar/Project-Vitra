@@ -2,15 +2,37 @@
 // touching the user's profile, indexing installed apps or executing a target.
 #include "launcher.h"
 #include "visuals.h"
+#include "vitra_preferences.h"
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <cstdio>
 
 namespace {
 namespace fs = std::filesystem;
 using namespace vitra::dock;
+
+// Exercise two native instances against the exact same opaque version.
+// Rust tests exercise the production writer, lock and staged file replacement.
+fs::path fixtureFile;
+int32_t __cdecl writeFixture(uint32_t kind, const uint8_t* before, uint32_t beforeLen,
+                            const uint8_t* after, uint32_t afterLen)
+{
+    if (kind != VG_LAUNCHER || !after || !afterLen || fixtureFile.empty()) return 0;
+    if (fs::exists(fixtureFile)) {
+        std::ifstream file(fixtureFile, std::ios::binary);
+        using It = std::istreambuf_iterator<char>;
+        const std::vector<uint8_t> latest(It{file}, It{});
+        if (!before || !beforeLen || beforeLen != latest.size() ||
+            !std::equal(latest.begin(), latest.end(), before)) return 0;
+    } else if (beforeLen) return 0;
+    std::ofstream file(fixtureFile, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(after), afterLen);
+    file.close();
+    return file.good();
+}
 
 void require(bool ok, const char* reason)
 {
@@ -24,9 +46,12 @@ struct Fixture {
         root = fs::temp_directory_path() / (L"vitra-launcher-" + std::to_wstring(GetCurrentProcessId()) +
                                             L"-" + std::to_wstring(GetTickCount64()));
         require(fs::create_directory(root), "private fixture");
+        fixtureFile = root / L"launcher.v1";
+        vg_register_preferences(writeFixture);
     }
     ~Fixture()
     {
+        vg_register_preferences(nullptr);
         std::error_code ec;
         for (const auto file : {L"visible.txt", L"secret.txt", L"notepad.png", L"data.cmd", L"child", L"launcher.v1"})
             fs::remove(root / file, ec);
@@ -70,12 +95,17 @@ void models(const fs::path& root)
     require(profile.save(root), "save history");
     decoded = launcher::Library::load(root);
     require(decoded && decoded->tracking && decoded->recent == profile.recent, "history persisted");
-    std::ofstream(root / L"launcher.v1", std::ios::binary | std::ios::trunc) << "invalid";
-    require(!launcher::Library::load(root), "reject corrupted profile");
     profile.tracking = false;
     require(!profile.save(root), "tracking disabled cannot retain history");
     profile.recent.clear();
     require(profile.save(root), "clear history");
+    require(decoded->remember(L"must-not-persist") && !decoded->save(root), "stale revision restored history");
+    const auto good = root / L"launcher.v1.good";
+    fs::rename(fixtureFile, good);
+    std::ofstream(fixtureFile, std::ios::binary | std::ios::trunc) << "invalid";
+    require(!launcher::Library::load(root) && !profile.save(root), "reject corrupted profile");
+    fs::remove(fixtureFile);
+    fs::rename(good, fixtureFile);
 }
 
 void pictures(const fs::path& root)
@@ -166,6 +196,33 @@ void controls(const fs::path& root)
     panel.close();
     auto saved = launcher::Library::load(root);
     require(saved && saved->tracking && saved->recent.size() == 1, "opt-in persists");
+    require(panel.show(Launcher::Page::Recent, 1.f, apps, false), "reopen recent history");
+    Launcher other;
+    require(other.create(hwnd, root) && other.remember(apps[1].source), "second instance recording");
+    // Simulate another app changing an unrelated parameter between the
+    // consent UI being shown and the click. Only the privacy edit may rebase.
+    saved = launcher::Library::load(root);
+    require(saved && saved->recent.size() == 2, "shared history");
+    saved->pictures.clear();
+    require(saved->save(root), "peer pack change");
+    SendDlgItemMessageW(panel.handle(), 103, BM_CLICK, 0, 0);
+    saved = launcher::Library::load(root);
+    require(saved && !saved->tracking && saved->recent.empty() && saved->pictures.empty(),
+            "disable lost a race or overwrote a peer edit");
+    require(other.remember(apps[0].source) && other.remember(apps[1].source), "stale writer should respect disable");
+    saved = launcher::Library::load(root);
+    require(saved && !saved->tracking && saved->recent.empty() && saved->pictures.empty(),
+            "other instance resurrected tracking");
+    SendDlgItemMessageW(panel.handle(), 103, BM_CLICK, 0, 0);
+    require(panel.remember(apps[0].source), "re-enable after clear");
+    Launcher third;
+    require(third.create(hwnd, root), "clear-history peer");
+    require(panel.show(Launcher::Page::Recent, 1.f, apps, false), "opening history for clear");
+    SendDlgItemMessageW(panel.handle(), 104, BM_CLICK, 0, 0);
+    require(!third.remember(apps[1].source), "stale append after clear was replayed");
+    saved = launcher::Library::load(root);
+    require(saved && saved->tracking && saved->recent.empty(), "clear changed opt-in or history was revived");
+    std::puts("Launcher: stale writers rejected, disable and clear win, unrelated settings preserved");
     DestroyWindow(hwnd);
 }
 }

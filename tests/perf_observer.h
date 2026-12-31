@@ -21,18 +21,19 @@ void observeDockFrame(HWND input, bool dragging)
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&frequency);
 
-    // The UI thread is the sole writer. Keep a fixed buffer even for the
-    // eight-hour run. At the 90 Hz rendering cap, 60 s needs 5400 entries.
+    // Reuse one fixed buffer across rounds, outside the UI thread's stack.
+    // A 60 s round at 160 Hz needs 9,600 entries. Cover up to 1,000 Hz
+    // including the observer's three-second grace period.
     static HANDLE current{};
-    static std::array<UINT_PTR, 8192> intervals{};
-    static UINT_PTR n{}, drags{}, hovers{};
+    static std::array<UINT_PTR, 64 * 1024> intervals{};
+    static UINT_PTR n{}, drags{}, hovers{}, firstDrag{};
     static LONGLONG first{}, previous{};
     static bool done{};
     if (round != current) {
         current = round;
         done = false;
         first = now.QuadPart;
-        n = drags = hovers = 0;
+        n = drags = hovers = firstDrag = 0;
     }
     if (done) return;
     const auto micros = [&](LONGLONG start) {
@@ -45,10 +46,21 @@ void observeDockFrame(HWND input, bool dragging)
     }
     if (drags || hovers) intervals[n++] = micros(previous);
     previous = now.QuadPart;
+    if (dragging && !drags) firstDrag = n;
     if (dragging) ++drags;
     else ++hovers;
     if (GetPropW(input, L"TestPerfFinish") != current || !n) return;
     done = true;
+    // The driver sends hover first and drag second. Exclude the one
+    // hand-off interval from the split diagnostics only, not the overall P95.
+    const auto split = [&](UINT_PTR start, UINT_PTR end) -> UINT_PTR {
+        if (end <= start) return 0;
+        auto pos = intervals.begin() + start + (95 * (end - start) - 1) / 100;
+        std::nth_element(intervals.begin() + start, pos, intervals.begin() + end);
+        return *pos;
+    };
+    SetPropW(input, L"TestHoverP95", HANDLE(split(0, firstDrag ? firstDrag - 1 : 0)));
+    SetPropW(input, L"TestDragP95", HANDLE(split(firstDrag, n)));
     auto p95 = intervals.begin() + (95 * n - 1) / 100;
     std::nth_element(intervals.begin(), p95, intervals.begin() + n);
     const auto publish = [&](const wchar_t* key, UINT_PTR value) {

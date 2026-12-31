@@ -11,6 +11,8 @@
 #include "profile_directory.h"
 #include "displays.h"
 #include "window_events.h"
+#include "dock_fade.h"
+#include "lume_dock_spring.h"
 
 #include <windowsx.h>
 #include <wtsapi32.h>
@@ -26,6 +28,7 @@ constexpr auto visualClass = L"VitraDesktopSurface";
 constexpr auto title = L"Vitra Glass";
 constexpr UINT_PTR checkState = 1;
 constexpr UINT_PTR refreshWindows = 2;
+constexpr UINT_PTR edgeProbe = 3;
 constexpr UINT statePeriod = 200;
 
 POINT mouse(LPARAM param) { return {GET_X_LPARAM(param), GET_Y_LPARAM(param)}; }
@@ -101,7 +104,11 @@ struct Panel {
     uint32_t finishing{};
     std::unique_ptr<dock::Bar> bar;
     dock::WindowEvents events;
-    dock::Displays displays;
+    dock::Displays displays{};
+    dock::VisibilityFade fade;
+    LONG groupRound{};
+    std::wstring groupStatus;
+    bool refreshGroupCaption{};
     ULONGLONG rescanAt{};
     WPARAM refreshPending{};
     ULONGLONG nextCheck{};
@@ -262,7 +269,7 @@ struct Panel {
         ++epoch;
         manual = true;
         restarting.reset();
-        if (demo && !closing) reason = L"演示模式 · 按 F4 退出";
+        if (demo && !closing) reason = session ? L"演示 · 正在停止采集" : L"演示模式 · 纯色";
         status = reason;
         captureFault = FAILED(hr) && !demo;
         if (session) session->cancel();
@@ -270,6 +277,12 @@ struct Panel {
         editor.close();
         if (visual) ShowWindow(visual, SW_HIDE);
         live = false;
+        if (bar) {
+            fade = {};
+            bar->visibilityFrames(false);
+            KillTimer(input, edgeProbe);
+            if (tucked && !restricted()) SetTimer(input, edgeProbe, 32, nullptr);
+        }
         // A lock or explicit stop can preempt any preview or pending receipt.
         // Keep the solid Dock at its committed size and position.
         const bool restoreShape = beforeEdit && beforeEdit->size &&
@@ -296,11 +309,13 @@ struct Panel {
         wchar_t caption[96]{};
         swprintf_s(caption, L"%ls · %ls", bar ? L"Vitra Dock" : title, reason);
         SetWindowTextW(input, caption);
+        refreshGroupCaption = !groupStatus.empty();
         SetLayeredWindowAttributes(input, 0, 255, LWA_ALPHA);
         InvalidateRect(input, nullptr, FALSE);
         if (blocked()) ShowWindow(input, SW_HIDE);
         if (bar) {
             if (blocked() || IsIconic(input)) bar->hide(tucked && !restricted());
+            bar->setOpacity(255);
             bar->status(false, false, reason);
         }
         publish(code, hr);
@@ -311,7 +326,7 @@ struct Panel {
 
     void request(Material material)
     {
-        if (!blocked() && !prompting && !demo && !editor.visible() && !finishing &&
+        if (!blocked() && !prompting && !demo && !displays.requested() && !editor.visible() && !finishing &&
             !IsIconic(input) && IsWindowVisible(input))
             host.intent(material == Material::Clear ? VG_WANT_CLEAR : VG_WANT_FROST);
     }
@@ -333,11 +348,46 @@ struct Panel {
     void presentation(bool enabled)
     {
         demo = enabled;
+        if (bar && !displays.satellite()) displays.present(enabled);
         if (bar) bar->presentation(demo);
         // Revoke locally first. The epoch and VG_PRESENTATION blocker invalidate
         // queued work, including any consent response from a nested dialog.
         pause(enabled ? L"演示模式 · 按 F4 退出" : L"已退出演示 · 按 F5 重试玻璃");
         if (!restricted() && tucked) revealDock();
+    }
+
+    void syncPresentation()
+    {
+        if (!bar || closing) return;
+        const auto request = displays.requested();
+        if (request > 0 && (!demo || groupRound != request)) {
+            groupRound = request;
+            presentation(true);
+        } else if (!request && groupRound) {
+            // Only explicit release by the coordinator exits a group session.
+            // The previous grant is never restored.
+            groupRound = 0;
+            presentation(false);
+        }
+        const bool stopped = demo && !session && !prompting && !live && !restarting &&
+            !pendingResume && !resumeEpoch && (!visual || !IsWindowVisible(visual));
+        if (displays.satellite()) {
+            if (stopped && request > 0) displays.acknowledge(request);
+            return;
+        }
+        const auto report = displays.poll(stopped, !suspended());
+        const auto next = report.text();
+        if (next == groupStatus && !refreshGroupCaption) return;
+        refreshGroupCaption = false;
+        const auto previous = L"Vitra Dock · " + groupStatus;
+        groupStatus = next;
+        bar->groupStatus(groupStatus);
+        if (!next.empty()) SetWindowTextW(input, (L"Vitra Dock · " + next).c_str());
+        else if (!live && !session) {
+            wchar_t caption[256]{};
+            GetWindowTextW(input, caption, ARRAYSIZE(caption));
+            if (previous == caption) SetWindowTextW(input, L"Vitra Dock · 纯色");
+        }
     }
 
     void setMaterial(const VgCmd& cmd, bool relayout = false)
@@ -422,8 +472,8 @@ struct Panel {
         prompting = false;
         // A nested message loop may have processed revocation or shutdown.
         if (generation != epoch || closing || host.closing()) return;
-        if (consent == CaptureGrant::Denied || blocked() || demo || scriptedFullscreen(input) ||
-            dock::primaryFullscreen(input, monitor) || IsIconic(input) || !IsWindowVisible(input)) {
+        if (consent == CaptureGrant::Denied || blocked() || demo || displays.requested() || scriptedFullscreen(input) ||
+            dock::primaryFullscreen(input, monitor, true) || IsIconic(input) || !IsWindowVisible(input)) {
             pause(L"纯色 · 采集已关闭", VG_DENIED);
             return;
         }
@@ -463,7 +513,8 @@ struct Panel {
             captureFault = false;
             setMaterial(cmd);
             if (manual) { restoreAffinity(); return; }
-            session = std::make_unique<DesktopSession>(input, visual, monitor, size, renderView(), epoch, cancellation);
+            session = std::make_unique<DesktopSession>(input, visual, monitor, size, renderView(), epoch,
+                                                       cancellation, displays.cancellation());
             status = L"等待桌面首帧";
             SetWindowTextW(input, bar ? L"Vitra Dock · 等待首帧" : L"Vitra Glass · 等待首帧");
             InvalidateRect(input, nullptr, FALSE);
@@ -538,6 +589,7 @@ struct Panel {
                 if (cmd.flags & VG_DEMO) {
                     demo = true;
                     if (bar) bar->presentation(true);
+                    if (bar) displays.present(true);
                 }
             }
             pause(L"纯色 · 已停止采集");
@@ -619,7 +671,7 @@ struct Panel {
             const auto error = session->error();
             if (restarting && SUCCEEDED(error) && !manual && !blocked() && !host.closing() &&
                 restarting->epoch == epoch && IsWindowVisible(input) && !IsIconic(input) &&
-                !dock::primaryFullscreen(input, monitor) && excluded(input) && excluded(visual)) {
+                !displays.requested() && !dock::primaryFullscreen(input, monitor, true) && excluded(input) && excluded(visual)) {
                 session.reset();
                 const auto cmd = *restarting;
                 restarting.reset();
@@ -661,7 +713,8 @@ struct Panel {
         } else if ((!live && session->ready()) || (movingToEdge && movingToEdge == session->presentedSeq())) {
             movingToEdge = 0;
             // Alpha 1 keeps hit testing active. The visual above it is fully click-through.
-            if (!SetLayeredWindowAttributes(input, 0, 1, LWA_ALPHA)) {
+            if (!SetLayeredWindowAttributes(input, 0, 1, LWA_ALPHA) ||
+                (bar && !SetLayeredWindowAttributes(visual, 0, fade.alpha(), LWA_ALPHA))) {
                 pause(L"窗口合成不可用", VG_DEVICE, E_FAIL);
                 return;
             }
@@ -712,7 +765,7 @@ struct Panel {
             // A fullscreen app may have moved into the foreground while the
             // session was locked, disconnected or asleep. Never flash over it.
             if (&condition != &full && !suspended() && !closing)
-                full = dock::primaryFullscreen(input, monitor);
+                full = dock::primaryFullscreen(input, monitor, true);
             if (&condition != &full && !suspended() && displays.enabled())
                 rescanAt = GetTickCount64() + 750;
             if (!blocked()) {
@@ -782,20 +835,47 @@ struct Panel {
         bar->windowsChanged();
     }
 
+    void tickFade()
+    {
+        if (!bar || blocked()) return;
+        fade.sample(lume::platform::windows::AnimationSeconds(), bar->reducedMotion());
+        bar->visibilityFrames(fade.active());
+        if (fade.hiding() && !fade.active()) {
+            tucked = true;
+            pause(L"自动隐藏 · 采集已停止", VG_REVOKED, S_OK, Stop::Retract);
+            return;
+        }
+        const auto alpha = fade.alpha();
+        if (!SetLayeredWindowAttributes(live ? visual : input, 0, alpha, LWA_ALPHA) ||
+            !bar->setOpacity(alpha))
+            pause(L"窗口合成不可用", VG_DEVICE, E_FAIL);
+    }
+
     bool revealDock()
     {
-        if (!bar || !tucked || restricted() || prompting || host.closing() ||
-            dock::primaryFullscreen(input, monitor)) return false;
+        if (!bar || !tucked || revealing || restricted() || prompting || host.closing()) return false;
+        // Shell and virtual desktop calls can pump lock, display or F4
+        // messages. Never let an older reveal undo the resulting stop.
+        const auto generation = epoch;
+        revealing = true;
+        struct Reset { bool& flag; ~Reset() { flag = false; } } reset{revealing};
+        const auto eligible = [&] {
+            return generation == epoch && tucked && !restricted() && !prompting && !host.closing() &&
+                   (demo || !displays.requested());
+        };
+        if (dock::primaryFullscreen(input, monitor, true) || !eligible()) return false;
         // Never reuse a hidden frame, including during rapid edge oscillation.
         bar->sync(true);
-        if (!layout()) return false;
+        if (!eligible() || !layout() || !eligible()) return false;
         ++epoch;
         tucked = false;
+        KillTimer(input, edgeProbe);
+        fade.start(true, lume::platform::windows::AnimationSeconds(), demo || bar->reducedMotion(), true);
+        tickFade();
         keepVisibleUntil = GetTickCount64() + 1500;
         host.activity(VG_DOCK_NEAR);
-        revealing = true;
         ShowWindow(input, SW_SHOWNOACTIVATE);
-        revealing = false;
+        if (blocked() || host.closing() || !IsWindowVisible(input)) return false;
         bar->status(false, false, demo ? L"演示模式 · 按 F4 退出" :
                     pendingResume ? L"正在恢复玻璃" : L"纯色 · 从 V 菜单重新开启玻璃");
         bar->show();
@@ -810,12 +890,22 @@ struct Panel {
         auto& state = host.dock->visibility;
         if (restricted() || prompting || (!tucked && (!IsWindowVisible(input) || IsIconic(input)))) {
             host.activity(VG_DOCK_BLOCKED);
+            if (!blocked() && fade.active()) {
+                fade = {};
+                tickFade();
+            }
             return;
         }
         const auto mode = state.mode();
         if (mode == VG_DOCK_FLOAT) {
             if (tucked) revealDock();
-            else host.activity(0);
+            else {
+                host.activity(0);
+                if (fade.active()) {
+                    if (fade.hiding()) fade.start(true, lume::platform::windows::AnimationSeconds(), bar->reducedMotion());
+                    tickFade();
+                }
+            }
             return;
         }
         const auto foreground = GetForegroundWindow();
@@ -848,6 +938,8 @@ struct Panel {
         }
         POINT p{};
         const bool known = dockPointer(input, p);
+        // An inaccessible pointer (e.g. a desktop switch) is not an edge hit.
+        if (tucked && !known && !demo) return;
         const auto local = relative(p);
         const lume_dock::Screen display{{0, 0, width(screen), height(screen)}, g.area};
         // Lume's work-area edge also reveals a left/right-aligned Dock
@@ -861,9 +953,11 @@ struct Panel {
                                             (maximized ? VG_DOCK_MAXIMIZED : 0));
         if (tucked) {
             if (nearby || (mode == VG_DOCK_AVOID && !maximized)) revealDock();
-        } else if (retract && !nearby) {
-            tucked = true;
-            pause(L"自动隐藏 · 采集已停止", VG_REVOKED, S_OK, Stop::Retract);
+        } else {
+            const bool hide = retract && !nearby;
+            const bool turn = hide != fade.hiding();
+            if (turn) fade.start(!hide, lume::platform::windows::AnimationSeconds(), bar->reducedMotion());
+            if (turn || fade.active()) tickFade();
         }
     }
 
@@ -872,7 +966,7 @@ struct Panel {
         if (bar && !closing) {
             if (rescanAt && GetTickCount64() >= rescanAt) {
                 rescanAt = 0;
-                displays.refresh(!demo && !suspended());
+                displays.refresh(!suspended());
                 if (monitor != displays.screen()) {
                     pause(L"显示器已变化 · 请重新授权");
                     if (displays.connected()) layout();
@@ -892,6 +986,7 @@ struct Panel {
         if (!closing && !prompting && !suspended())
             restrict(full, scriptedFullscreen(input) || dock::primaryFullscreen(input, monitor));
         reconcile();
+        syncPresentation();
         updateVisibility();
         if (bar && !blocked() && !prompting && IsWindowVisible(input) && !IsIconic(input) &&
             bar->sync(true)) layout();
@@ -907,9 +1002,16 @@ struct Panel {
 
     LRESULT handle(UINT msg, WPARAM w, LPARAM l)
     {
+        if (msg == dock::Bar::visibilityFrame) {
+            if (fade.active() && !blocked()) {
+                if (fade.hiding()) updateVisibility();
+                else tickFade();
+            }
+            return 0;
+        }
         if (msg == dock::Displays::stopForPresentation && bar && !closing) {
-            if (!demo) presentation(true);
-            if (!dock::displayKey()) displays.present();
+            if (!displays.satellite() && !demo) presentation(true);
+            syncPresentation();
             return 0;
         }
         if (msg == dock::Bar::configureDisplays && bar && !closing && !dock::displayKey() &&
@@ -921,7 +1023,7 @@ struct Panel {
                 L"关闭其他显示器的 Dock 并回到主屏？各屏设置将保留。",
                 L"多屏独立 Dock", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES &&
                 !demo && !blocked() && !closing) {
-                if (!displays.configure()) bar->notice(L"多屏设置未保存");
+                if (!displays.configure()) bar->notice(L"未保存 · 请检查配置或其他实例的修改");
                 else {
                     if (displays.screen() != monitor) {
                         pause(L"已切换显示器 · 请重新授权");
@@ -939,8 +1041,14 @@ struct Panel {
         if (msg == WM_KEYDOWN && (w == VK_F4 || w == VK_F5)) {
             if (closing || (l & (1LL << 30))) return 0;
             if (w == VK_F4) {
+                if (bar && displays.requested() > 0) {
+                    syncPresentation();
+                    bar->notice(L"请在主 Dock 按 F4 退出演示模式");
+                    return 0;
+                }
                 presentation(!demo);
-                if (bar && demo) displays.present();
+                if (bar && demo && displays.satellite()) displays.present(true);
+                syncPresentation();
                 if (bar && !demo) rescanAt = GetTickCount64() + 500;
             }
             else if (!live && !session && !demo) request(view.material);
@@ -1052,6 +1160,7 @@ struct Panel {
             }
             return 0;
         case WM_TIMER:
+            if (w == edgeProbe && tucked && !restricted()) updateVisibility();
             if (w == refreshWindows && refreshPending && !closing) refresh();
             if (w == checkState && (!bar || GetTickCount64() >= nextCheck)) check();
             return 0;
@@ -1189,6 +1298,7 @@ int run(HINSTANCE instance, VgHost& host)
     // before the first periodic fallback, including a solid-only startup.
     if (panel.bar) panel.check();
     else panel.dispatch();
+    if (panel.bar) panel.displays.ready();
     MSG msg{};
     int result{};
     for (;;) {

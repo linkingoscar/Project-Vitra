@@ -1,5 +1,6 @@
 //! Translate native snapshots and atomically commit user-approved pin profiles.
 pub(crate) mod autohide;
+mod profile;
 mod tray;
 
 use std::collections::BTreeMap;
@@ -402,6 +403,7 @@ impl Dock {
     }
 
     pub(crate) fn start(&self) -> Result<sys::Host, i32> {
+        sys::install_preferences(profile::replace);
         sys::install_tray_preferences(tray::preferences);
         let initial = items(&self.profile.pins, &mut WindowCycles::default(), Vec::new());
         sys::Host::create_dock_with_pins(&initial, &self.profile.launches)

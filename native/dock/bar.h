@@ -25,6 +25,7 @@ public:
     static constexpr UINT reveal = WM_APP + 41;
     static constexpr UINT changeVisibility = WM_APP + 52;
     static constexpr UINT configureDisplays = WM_APP + 53;
+    static constexpr UINT visibilityFrame = WM_APP + 74;
     Bar(VgHost& controller, HWND owner, const MaterialEditor& center)
         : host(controller), input(owner), settingsCenter(center) {}
     ~Bar();
@@ -35,6 +36,10 @@ public:
     void hide(bool keepIcons = false);
     bool interacting() const;
     void notice(const wchar_t* text);
+    void groupStatus(const std::wstring& text) {
+        tray.groupStatus(text);
+        if (!text.empty()) notice(text.c_str());
+    }
     void status(bool live, bool frost, const wchar_t* message = nullptr);
     // pause() publishes status after cancelling and hiding the capture.
     // Never wait on Explorer before the local stop.
@@ -47,6 +52,9 @@ public:
     bool excluded() const;
     bool sync(bool poll);
     DWORD motionWait(DWORD idleWait);
+    bool setOpacity(BYTE value);
+    bool reducedMotion() const { return reduced; }
+    void visibilityFrames(bool active) { fading = active; }
     void windowsChanged() { nextScan = 0; }
     void eventsActive(bool active) { scanInterval = active ? 5000 : 1000; }
     std::optional<LRESULT> handle(UINT msg, WPARAM w, LPARAM l, bool interactive);
@@ -90,8 +98,12 @@ private:
     HGDIOBJ original{};
     void* pixels{};
     SIZE size{};
+    RECT lastLayer{};
+    BYTE opacity{255};
+    bool fading{}, inputChanged{};
     ULONGLONG until{}, nextScan{};
-    double frame{};
+    double frame{}, lastTick{}, period{1. / 60.};
+    HMONITOR clockDisplay{};
     lume::platform::windows::FrameClock clock;
     atrium::TaskbarVolumeWheel pageWheel;
     std::optional<double> pointerX;
@@ -130,7 +142,10 @@ private:
     void motionPreference();
     void scheduleMotion();
     void stepMotion(double now);
-    bool draw();
+    bool needsFrames() const { return animating || fading || effects.animating(); }
+    void advanceFrame(double now);
+    bool upload(RECT layer, const RECT* dirty = nullptr);
+    bool draw(bool motionOnly = false);
 };
 
 } // namespace vitra::dock

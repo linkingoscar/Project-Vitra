@@ -27,7 +27,7 @@ cbuffer GlassParams : register(b0)
     float PartCount;
     float Melt;        // width of the smooth union in px
     float PartMix;     // 0: the parts, 1: the rounded rectangle Shape (the parts' union has seams inside where they meet)
-    float Pad1;
+    float DockScale; // Vitra Dock DIP scale, 0 keeps the original panel material.
     float4 Tail;        // Dock label pointer: tip x, base half width, height below Shape.w, overlap inside the body
     float4 Wave;        // Dock hover: centre x, support half width, upward height, unused (px)
     float4 FromArea;    // EdgeFrame::FromAreaMatrix: _11, _12, _21, _22
@@ -211,10 +211,13 @@ float3 blurred(float2 px)
 
 float3 sharpBackdrop(float2 px, float2 off)
 {
-    float3 sharp;
-    sharp.r = bg(px + off * (1 + Dispersion), 0).r;
-    sharp.g = bg(px + off, 0).g;
-    sharp.b = bg(px + off * (1 - Dispersion), 0).b;
+    // The interior has no offset. All three channels address the same pixel.
+    float3 sharp = bg(px + off, 0);
+    [branch] if (DockScale <= 0 || (Dispersion != 0 && any(off != 0)))
+    {
+        sharp.r = bg(px + off * (1 + Dispersion), 0).r;
+        sharp.b = bg(px + off * (1 - Dispersion), 0).b;
+    }
     return sharp;
 }
 
@@ -251,7 +254,9 @@ float4 PSImpl(VSOut i, bool basic)
     // Inside a melting panel the glow is the last effect that needs a normal.
     // Beyond it, skip four multi-part distance evaluations. Ripples use their own direction.
     float2 n = 0;
-    [branch] if (basic || PartCount < 0.5 || depth <= max(1.6, Edge * 1.6))
+    float rimWidth = 1.6 * max(1.0, DockScale);
+    float bevelEnd = DockScale > 0 ? 2.6 * rimWidth : rimWidth;
+    [branch] if ((DockScale <= 0 && (basic || PartCount < 0.5)) || depth <= max(bevelEnd, Edge * 1.6))
     {
         float e = 1.0;
         float2 g = float2(Dist(px + float2(e, 0), basic) - Dist(px - float2(e, 0), basic), Dist(px + float2(0, e), basic) - Dist(px - float2(0, e), basic));
@@ -296,14 +301,19 @@ float4 PSImpl(VSOut i, bool basic)
     // a softer glow just inside it, and a faint sheen from the top.
     float lit = saturate(dot(n, LightDir));
     float back = saturate(dot(n, -LightDir));
-    float rimLine = 1 - smoothstep(0.0, 1.6, depth);
+    float rimLine = 1 - smoothstep(0.0, rimWidth, depth);
     float glow = saturate(1 - depth / (Edge * 1.6));
-    col += Highlight * rimLine * (0.22 + 0.78 * lit + 0.35 * back);
-    col += Highlight * glow * glow * lit * 0.16;
+    // Use the existing backdrop sample. Preserve detail over bright windows
+    // with a narrow inner bevel, keeping the reflection on the lit edge.
+    float bright = DockScale > 0 ? smoothstep(0.52, 0.94, luma) : 0;
+    float light = Highlight * (1 - 0.64 * bright);
+    col *= 1 - Highlight * bright * (1 - rimLine) * (1 - smoothstep(rimWidth, 2.6 * rimWidth, depth)) * (0.06 + 0.07 * back);
+    col += light * rimLine * (0.22 + 0.78 * lit + 0.35 * back);
+    col += light * glow * glow * lit * 0.16;
     float2 shapeA = toArea(Shape.xy), shapeB = toArea(Shape.zw);
     float shapeTop = min(shapeA.y, shapeB.y), shapeBottom = max(shapeA.y, shapeB.y);
     float sheen = saturate(1 - (px.y - shapeTop) / max(shapeBottom - shapeTop, 1));
-    col += Highlight * 0.045 * sheen * sheen;
+    col += light * 0.045 * sheen * sheen;
 
     // Depth: subtle bevel shade on dark/translucent glass, faded out on light or high-tint panels to avoid a muddy rim.
     float band = smoothstep(0.0, Edge * 0.5, depth) * (1 - smoothstep(Edge * 0.5, Edge * 1.3, depth));

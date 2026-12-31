@@ -21,7 +21,7 @@ public:
     static constexpr UINT changed = WM_APP + 11;
 
     DesktopSession(HWND input, HWND surface, HMONITOR monitor, SIZE extent, DesktopView initial, UINT_PTR epoch,
-                   std::shared_ptr<winrt::handle> cancellation);
+                   std::shared_ptr<winrt::handle> cancellation, volatile LONG* groupStop = nullptr);
     ~DesktopSession();
     void submit(DesktopView next);
     void cancel();
@@ -35,6 +35,8 @@ public:
 private:
     void run(HWND surface, HMONITOR monitor, SIZE extent);
     std::shared_ptr<winrt::handle> stop;
+    // Owned by Displays, which outlives the joined render thread.
+    volatile LONG* groupStop;
     winrt::handle motion;
     std::mutex mutex;
     DesktopView view;

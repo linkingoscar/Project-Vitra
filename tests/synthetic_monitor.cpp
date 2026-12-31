@@ -106,6 +106,7 @@ bool dockPointer(HWND input, POINT& point)
     if (!GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor)) return false;
     const auto& work = monitor.rcWork;
     const auto edge = reinterpret_cast<UINT_PTR>(GetPropW(input, L"TestDockEdge"));
+    if (edge == 5) return false;
     point = {(work.left + work.right) / 2, (work.top + work.bottom) / 2};
     if (edge == 1) point.y = work.bottom - 1;
     if (edge == 2) point.y = work.top;
@@ -181,7 +182,7 @@ bool confirmPin(HWND input, const std::wstring& review)
 struct MonitorCapture::State {
     winrt::handle ready;
     winrt::com_ptr<ID3D11Texture2D> texture;
-    bool delivered{}, lose{}, closed{};
+    bool delivered{}, lose{}, closed{}, staticEdge{};
 };
 
 MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR, int width, int height, HANDLE)
@@ -189,16 +190,24 @@ MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR, int width, int 
 {
     static int sessions = 0; // The second consent exercises an asynchronous Closed event.
     state->lose = ++sessions == 2 && !scriptedPanel.load();
+    const auto panel = scriptedPanel.load();
+    wchar_t mode[2]{};
+    state->staticEdge = panel && GetEnvironmentVariableW(L"VITRA_TEST_STATIC_EDGE", mode, 2) == 1 && mode[0] == '1';
+    state->ready.attach(CreateWaitableTimerW(nullptr, FALSE, nullptr));
+    winrt::check_bool(state->ready.get());
+    if (state->staticEdge) {
+        SetPropW(panel, L"TestStaticSources", reinterpret_cast<HANDLE>(UINT_PTR(sessions)));
+        // A valid, silent event lets the actual worker exercise its deadline.
+        if (GetPropW(panel, L"TestSuppressSeed")) return;
+    }
     auto pixels = makeBackdrop(width, height, 1);
     const D3D11_TEXTURE2D_DESC desc{UINT(width), UINT(height), 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM,
                                     {1, 0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE};
     const D3D11_SUBRESOURCE_DATA data{pixels.data(), UINT(width) * 4, 0};
     winrt::check_hresult(gpu.device->CreateTexture2D(&desc, &data, state->texture.put()));
-    state->ready.attach(CreateWaitableTimerW(nullptr, FALSE, nullptr));
-    winrt::check_bool(state->ready.get());
     LARGE_INTEGER due{};
     due.QuadPart = -1;
-    winrt::check_bool(SetWaitableTimer(event(), &due, scriptedPanel.load() ? 40 : 0, nullptr, nullptr, FALSE));
+    winrt::check_bool(SetWaitableTimer(event(), &due, panel && !state->staticEdge ? 40 : 0, nullptr, nullptr, FALSE));
 }
 
 MonitorCapture::~MonitorCapture() = default;
@@ -208,11 +217,17 @@ bool MonitorCapture::lost() const noexcept { return state->closed; }
 bool MonitorCapture::take(const Consumer& consume)
 {
     if (const auto panel = scriptedPanel.load()) {
+        if (state->staticEdge && (state->delivered || !state->texture))
+            throw winrt::hresult_error(E_UNEXPECTED);
         if (RemovePropW(panel, L"TestDeviceRemoved"))
             throw winrt::hresult_error(DXGI_ERROR_DEVICE_REMOVED);
         static std::atomic<UINT_PTR> reads{};
         SetPropW(panel, L"TestFrameReads", reinterpret_cast<HANDLE>(++reads));
         consume(state->texture.get(), {});
+        if (state->staticEdge) {
+            state->texture = nullptr;
+            state->delivered = true;
+        }
         return true;
     }
     if (state->delivered) {

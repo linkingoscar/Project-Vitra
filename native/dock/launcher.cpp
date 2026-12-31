@@ -7,6 +7,7 @@
 #include "art.h"
 #include "identity.h"
 #include "visuals.h"
+#include "vitra_preferences.h"
 
 #include <commctrl.h>
 #include <shlobj.h>
@@ -16,8 +17,25 @@
 #include <windowsx.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <cmath>
 #include <numeric>
+
+namespace {
+std::atomic<VgReplacePreferences> replaceStore{};
+}
+
+extern "C" void __cdecl vg_register_preferences(VgReplacePreferences callback)
+{
+    replaceStore.store(callback);
+}
+
+bool vitra::preferences::replace(uint32_t kind, std::span<const uint8_t> before, std::span<const uint8_t> after)
+{
+    const auto callback = replaceStore.load();
+    return callback && before.size() <= UINT32_MAX && after.size() <= UINT32_MAX &&
+           callback(kind, before.data(), uint32_t(before.size()), after.data(), uint32_t(after.size())) == 1;
+}
 
 namespace vitra::dock {
 namespace launcher {
@@ -99,7 +117,7 @@ bool Library::addFolder(std::wstring path)
     return true;
 }
 
-bool Library::save(const std::filesystem::path& directory) const
+bool Library::save(const std::filesystem::path& directory)
 {
     if (directory.empty() || folders.size() > maxFolders || recent.size() > maxRecent ||
         (!tracking && !recent.empty())) return false;
@@ -122,21 +140,10 @@ bool Library::save(const std::filesystem::path& directory) const
     const auto ok = CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &sealed.data);
     SecureZeroMemory(input.pbData, input.cbData);
     if (!ok || sealed.data.cbData > maxBytes) return false;
-    std::error_code ec;
-    std::filesystem::create_directories(directory, ec);
-    if (ec) return false;
-    const auto path = directory / filename;
-    const auto temp = directory / (L"launcher-" + std::to_wstring(GetCurrentProcessId()) +
-        L"-" + std::to_wstring(GetTickCount64()) + L".tmp");
-    const auto file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    DWORD bytes{};
-    const bool written = WriteFile(file, sealed.data.pbData, sealed.data.cbData, &bytes, nullptr) &&
-                         bytes == sealed.data.cbData && FlushFileBuffers(file);
-    CloseHandle(file);
-    if (written && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING)) return true;
-    DeleteFileW(temp.c_str());
-    return false;
+    std::vector<uint8_t> bytes(sealed.data.pbData, sealed.data.pbData + sealed.data.cbData);
+    if (!preferences::replace(VG_LAUNCHER, revision, bytes)) return false;
+    revision.swap(bytes);
+    return true;
 }
 
 std::optional<Library> Library::load(const std::filesystem::path& directory)
@@ -144,7 +151,7 @@ std::optional<Library> Library::load(const std::filesystem::path& directory)
     Library value;
     if (directory.empty()) return value;
     const auto path = directory / filename;
-    const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                   FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         const auto error = GetLastError();
@@ -153,7 +160,10 @@ std::optional<Library> Library::load(const std::filesystem::path& directory)
     }
     std::vector<BYTE> bytes(maxBytes + 1);
     DWORD length{};
-    const bool read = ReadFile(file, bytes.data(), DWORD(bytes.size()), &length, nullptr) != FALSE;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool read = GetFileInformationByHandle(file, &info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        ReadFile(file, bytes.data(), DWORD(bytes.size()), &length, nullptr);
     CloseHandle(file);
     if (!read || !length || length > maxBytes) return {};
     DATA_BLOB input{length, bytes.data()};
@@ -182,6 +192,7 @@ std::optional<Library> Library::load(const std::filesystem::path& directory)
     text.remove_prefix(1);
     value.pictures.assign(text);
     if (!value.pictures.empty() && !validKey(value.pictures)) return {};
+    value.revision.assign(bytes.begin(), bytes.begin() + length);
     return value;
 }
 } // namespace launcher
@@ -242,11 +253,8 @@ Launcher::~Launcher()
 bool Launcher::create(HWND parent, std::filesystem::path profile)
 {
     owner = parent;
-    if (auto saved = launcher::Library::load(profile)) {
-        library = std::move(*saved);
-        directory = std::move(profile);
-        if (!library.pictures.empty()) pictures.load(library.pictures);
-    }
+    directory = std::move(profile);
+    reload();
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -264,6 +272,7 @@ int Launcher::px(int value) const { return int(std::lround(value * scale)); }
 bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pending)
 {
     if (!window || modal) return false;
+    if (next == Page::Recent || next == Page::Folders) reload();
     MONITORINFO info{sizeof(info)};
     if (!GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &info)) return false;
     const auto work = info.rcWork;
@@ -353,22 +362,48 @@ void Launcher::close(bool refocus)
     if (refocus && IsWindowVisible(owner)) { SetForegroundWindow(owner); SetFocus(owner); }
 }
 
-bool Launcher::commit(launcher::Library next)
+bool Launcher::reload()
 {
-    if (!next.save(directory)) {
-        message = L"未能保存，请检查配置目录";
-        InvalidateRect(window, nullptr, FALSE);
+    auto fresh = launcher::Library::load(directory);
+    if (!fresh) {
+        // Never present a stale history if the latest opt-in cannot be read.
+        library.tracking = false;
+        library.recent.clear();
         return false;
     }
-    library = std::move(next);
+    if (fresh->pictures != library.pictures && !pictures.load(fresh->pictures)) pictures.load({});
+    library = std::move(*fresh);
     return true;
+}
+
+bool Launcher::commit(launcher::Library next, bool privacy)
+{
+    const bool disable = !next.tracking;
+    // Never replay a stale folder edit, opt-in or recent item. Only the
+    // explicit clear/disable command can be rebased onto another writer's
+    // profile, preserving unrelated fields and any newer opt-out.
+    for (int attempt = 0; ; ++attempt) {
+        if (next.save(directory)) {
+            library = std::move(next);
+            return true;
+        }
+        if (privacy && attempt < 3) Sleep(4);
+        if (!reload() || !privacy || attempt == 3) break;
+        next = library;
+        if (disable) next.tracking = false;
+        next.recent.clear();
+    }
+    if (visible()) rebuild();
+    message = L"配置已变化或暂时无法保存，请重试";
+    InvalidateRect(window, nullptr, FALSE);
+    return false;
 }
 
 bool Launcher::remember(const std::wstring& source)
 {
     if (!library.tracking) return true;
     auto next = library;
-    return !next.remember(source) || commit(std::move(next));
+    return !next.remember(source) || commit(std::move(next)) || !library.tracking;
 }
 
 bool Launcher::choosePack()
@@ -682,7 +717,8 @@ void Launcher::command(int id)
                 next.folders.erase(next.folders.begin() + results[current]);
             }
         } else return;
-        if (commit(std::move(next))) {
+        const bool privacy = page == Page::Recent && (id == secondaryId || !next.tracking);
+        if (commit(std::move(next), privacy)) {
             refreshing = true;
             SetWindowTextW(search, L"");
             refreshing = false;

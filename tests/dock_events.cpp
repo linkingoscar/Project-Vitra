@@ -6,6 +6,7 @@
 #include <oleacc.h>
 #include <cstdio>
 #include <cwchar>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -77,8 +78,54 @@ void waitFor(Predicate ready, const char* reason)
     }
 }
 
+void twoDisplays()
+{
+    using namespace coverage;
+    const RECT a{-3840, 0, 0, 2160}, b{0, 0, 1920, 1080};
+    const MONITORINFO left{sizeof(MONITORINFO), a, {-3840, 0, 0, 2072}};
+    const MONITORINFO right{sizeof(MONITORINFO), b, {0, 0, 1920, 1040}};
+    const Candidate film{a, a, a, WS_POPUP, WS_EX_APPWINDOW, false, true};
+    const Candidate browser{b, b, {0, 48, 1920, 1040}, WS_OVERLAPPEDWINDOW, WS_EX_APPWINDOW, true, true};
+    const auto cover = [](RECT r, DWORD extended = 0u) {
+        return Candidate{r, r, {r.left, r.top+38, r.right, r.bottom}, WS_OVERLAPPEDWINDOW, extended,
+                         false, true};
+    };
+    const auto check = [](const MONITORINFO& screen, std::initializer_list<Candidate> stack) {
+        Survey survey(screen);
+        for (const auto& window : stack) if (survey.visit(window)) break;
+        return survey.fullscreen();
+    };
+    require(check(left, {browser, film}) && !check(right, {browser, film}),
+            "foreground on B changed A or suppressed B");
+    require(check(left, {cover({-400, 120, 800, 560}), cover({-820, 0, -460, 420}), film}),
+            "overlap or floating utility masked movie");
+    const auto first = cover({-3840, 0, -1920, 2072});
+    const auto second = cover({-1920, 0, 0, 2072});
+    require(!check(left, {first, second, film}) && check(left, {first, film, second}) &&
+            !check(left, {cover(left.rcWork), film}), "opaque Z-order or tiled occlusion");
+    require(check(left, {cover(left.rcWork, WS_EX_LAYERED), film}), "transparent front panel hid movie");
+    for (const auto hidden : {Visibility::Hidden, Visibility::Minimized, Visibility::Cloaked,
+                              Visibility::OtherDesktop}) {
+        auto candidate = film;
+        candidate.visibility = hidden;
+        require(!check(left, {browser, candidate}), "inactive window blocked monitor");
+        auto blocker = cover(left.rcWork);
+        blocker.visibility = hidden;
+        require(check(left, {blocker, film}), "inactive window authorized capture");
+    }
+    auto unknown = cover(left.rcWork);
+    unknown.visibility = Visibility::Unknown;
+    auto pending = film;
+    pending.clientKnown = false;
+    pending.visibility = Visibility::Unknown;
+    require(check(left, {unknown, film}) && check(left, {pending}),
+            "uncertain state released fullscreen protection");
+    std::puts("Dock per-display coverage: independent focus, overlap, tiles, cloaking and desktop isolation passed");
+}
+
 void run()
 {
+    twoDisplays();
     const RECT screen{-1920, 0, 0, 1080}, work{-1920, 0, 0, 1040}, overhang{-1928, -8, 8, 1088};
     require(!atrium::IsFullscreenWindowBounds(overhang, work, screen, work, WS_OVERLAPPEDWINDOW, true) &&
             !atrium::IsFullscreenWindowBounds(overhang, screen, screen, screen, WS_OVERLAPPEDWINDOW, true) &&
@@ -163,6 +210,7 @@ void run()
             "fixture could not take foreground");
     require(!primaryFullscreen(owner, monitor), "normal maximized window detected as fullscreen");
     send(cover);
+    require(primaryFullscreen(owner, monitor, true), "capture restart reused stale fullscreen state");
     require(events.consume(next()), "fullscreen transition event lost");
     waitFor([&] { return primaryFullscreen(owner, monitor); }, "borderless fullscreen not detected");
     require(!primaryFullscreen(child.window, monitor) && !primaryFullscreen(owner, nullptr),

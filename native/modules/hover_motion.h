@@ -91,6 +91,22 @@ struct Scale {
             velocity = 0;
         }
     }
+
+    // MacDock track_center. Follow a linearly moving target exactly, so a
+    // burst of input samples or a slow vblank doesn't smear the whole wave.
+    void track(double previous, double goal, double dt)
+    {
+        if (dt <= .00001) return;
+        constexpr double omega = 86.;
+        const double decay = std::exp(-omega * dt);
+        if (previous == goal) return glide(goal, dt, omega, decay);
+        const double speed = (goal - previous) / dt;
+        const double lag = 2 * speed / omega;
+        const double offset = value - previous + lag;
+        const double joint = velocity - speed + omega * offset;
+        velocity = speed + (velocity - speed - omega * joint * dt) * decay;
+        value = goal - lag + (offset + joint * dt) * decay;
+    }
 };
 } // namespace detail
 
@@ -117,16 +133,32 @@ public:
             grid_ = grid;
         }
 
+        // Do not replay a sweep across a blocked compositor or a monitor change.
+        if (seconds > .1 || !std::isfinite(seconds)) last_.reset();
+        const double elapsed = std::isfinite(seconds) ? std::clamp(seconds, 0., .05) : 0;
         const bool active = pointerX && std::isfinite(*pointerX) && !dragging;
         if (active) focus_ = *pointerX;
         const double delta = last_ ? *last_ - focus_ : 0;
-        const bool sweep = active && !reduced && delta != 0 && std::abs(delta) < 3 * grid.pitch;
+        const bool continuous = active && !reduced && last_ && std::abs(delta) < 3 * grid.pitch;
+        const bool sweep = continuous && delta != 0;
+        // MacDock frame.rs: enter with the individual springs, then track a
+        // common centre. Keep hit testing and pointer selection on the grid.
+        if (continuous && grid.fixedSlots && grid.curve == Curve::MacDock) {
+            center_.track(*last_, focus_, elapsed);
+            tracking_ = std::min(.14, tracking_ + elapsed);
+            labelHold_ = std::abs(center_.velocity) > 5.5 * grid.size ?
+                .055 : std::max(0., labelHold_ - elapsed);
+        } else {
+            center_ = {focus_, 0};
+            tracking_ = labelHold_ = 0;
+        }
+        const double f = tracking_ / .14;
+        const double sync = f * f * (3 - 2 * f);
         if (active) last_ = focus_;
         else last_.reset();
 
         // MacDock follow_wave. Bound the number of substeps after a stalled
         // frame. Reduced motion and reordering never replay a pointer path.
-        const double elapsed = std::isfinite(seconds) ? std::clamp(seconds, 0., .1) : 0;
         const int steps = sweep ? std::clamp(int(std::ceil(elapsed * 240)), 1, 12) : 1;
         const double dt = elapsed / steps;
         const double omega = active ? 58 : 34;
@@ -134,26 +166,32 @@ public:
         const double zoom = grid.magnification - 1;
         const double segment = delta / steps;
 
-        bool moving = false;
+        bool moving = labelHold_ > 0 || center_.value != focus_ || center_.velocity != 0;
         double shift = 0;
         for (std::size_t i = 0; i < count; ++i) {
             // Never feed expanded coordinates back into the next sample.
-            const double d = focus_ - (grid.firstCenter + double(i) * grid.pitch);
+            const double rest = grid.firstCenter + double(i) * grid.pitch;
+            const double d = focus_ - rest;
+            const double tracked = center_.value - rest;
             const double target = active ? 1 + zoom * detail::wave(grid, d) : 1;
             auto& scale = scales_[i];
             if (reduced || dragging) {
                 scale = {target, 0};
+            } else if (sync >= 1) {
+                scale = {1 + zoom * detail::wave(grid, tracked), 0};
             } else if (sweep) {
                 for (int j = steps - 1; j >= 0; --j)
                     scale.glide(1 + zoom * detail::swept(grid, d + j * segment, segment), dt, omega, decay);
             } else {
                 scale.glide(target, dt, omega, decay);
             }
+            if (sync > 0 && sync < 1)
+                scale.value = std::lerp(scale.value, 1 + zoom * detail::wave(grid, tracked), sync);
             scale.value = std::clamp(scale.value, 1., grid.magnification);
             moving |= scale.value != target || scale.velocity != 0;
             // MacDock focus_offset. Split the actual expansion around the
             // pointer so the first and last icons keep their resting centres.
-            const double t = std::clamp(-d / grid.pitch, -.5, .5);
+            const double t = std::clamp(-std::lerp(d, tracked, sync) / grid.pitch, -.5, .5);
             const double balance = t * (1 - .096 * (1 - 4 * t * t));
             shift += grid.size * (scale.value - 1) * (balance - .5);
         }
@@ -177,6 +215,7 @@ public:
     }
 
     std::span<const Tile> tiles() const { return {tiles_.data(), count_}; }
+    bool deferLabel() const { return labelHold_ > 0; }
 
     int hit(double x, double y) const
     {
@@ -191,6 +230,8 @@ public:
         scales_.fill({});
         last_.reset();
         focus_ = 0;
+        tracking_ = labelHold_ = 0;
+        center_ = {};
     }
 
 private:
@@ -200,6 +241,8 @@ private:
     std::array<detail::Scale, capacity> scales_{};
     std::optional<double> last_;
     double focus_{};
+    double tracking_{}, labelHold_{};
+    detail::Scale center_{};
 };
 
 } // namespace vitra::motion

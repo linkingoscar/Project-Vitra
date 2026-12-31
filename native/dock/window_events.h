@@ -1,6 +1,8 @@
 #pragma once
 
 #include <windows.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 #include <array>
 
 namespace vitra::dock {
@@ -22,12 +24,44 @@ public:
     bool consume(WPARAM ticket);
 
 private:
+    friend bool primaryFullscreen(HWND own, HMONITOR monitor, bool refresh);
     static void CALLBACK received(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
     HWND owner{};
     std::array<HWINEVENTHOOK, 6> hooks{};
     WPARAM pending{};
+    Microsoft::WRL::ComPtr<IVirtualDesktopManager> desktops;
 };
 
-bool primaryFullscreen(HWND own, HMONITOR primary);
+// Windows supplied in Z order. Stop only on a fullscreen client or proven
+// complete occlusion. A smaller foreground app never clears the rest of the
+// monitor. Unknown visibility can block capture but never proves occlusion.
+namespace coverage {
+enum class Visibility { Visible, Hidden, Minimized, Cloaked, OtherDesktop, Unknown };
+struct Candidate {
+    RECT outer{}, frame{}, client{};
+    DWORD style{}, extended{};
+    bool zoomed{}, clientKnown{};
+    Visibility visibility{Visibility::Visible};
+};
+class Survey {
+public:
+    explicit Survey(const MONITORINFO& bounds);
+    ~Survey();
+    Survey(const Survey&) = delete;
+    Survey& operator=(const Survey&) = delete;
+    // Returns true when no lower window can change the decision.
+    bool visit(const Candidate& candidate);
+    bool fullscreen() const { return blocked; }
+
+private:
+    MONITORINFO info;
+    HRGN exposed{}, patch{};
+    bool blocked{};
+};
+} // namespace coverage
+
+// Request a fresh snapshot when opening a capture source, even if no
+// WinEvent has arrived yet. Regular display ticks can use the cached result.
+bool primaryFullscreen(HWND own, HMONITOR monitor, bool refresh = false);
 
 } // namespace vitra::dock

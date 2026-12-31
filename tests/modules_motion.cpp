@@ -61,7 +61,7 @@ void animation()
         return peak;
     };
     const double reference = sample(240);
-    for (const int hz : {30, 60, 120, 144})
+    for (const int hz : {30, 60, 120, 144, 160})
         require(std::abs(sample(hz) - reference) < .002, "frame rate changed sweep response");
 
     const double forward = vitra::motion::detail::swept(grid, 180, -360);
@@ -78,6 +78,39 @@ void animation()
         require(tile.size >= grid.size && tile.size <= grid.size * grid.magnification, "reversal overshoot");
     require(!row.advance(grid, 7, 150, 0, true) && row.tiles()[3].size == grid.size * grid.magnification,
             "reduced motion kept old velocity");
+}
+
+void tracking()
+{
+    // MacDock motion.rs: shared_wave_keeps_speed_on_uneven_frames.
+    for (double speed : {-1600., 480., 1600.}) {
+        vitra::motion::detail::Scale center{0, 0};
+        double previous = 0;
+        for (int i = 0; i < 120; ++i) {
+            const double dt = i % 2 ? .006 : .021;
+            const double goal = previous + speed * dt;
+            center.track(previous, goal, dt);
+            if (i > 20) require(std::abs(center.velocity - speed) < .01, "uneven vblanks changed wave speed");
+            previous = goal;
+        }
+        for (int i = 0; i < 40; ++i) center.track(previous, previous, .01);
+        require(center.velocity == 0 && center.value == previous, "wave centre did not settle");
+    }
+
+    const Grid grid{47, 64, 44, 62, 60. / 44., Curve::MacDock, true};
+    HoverRow row;
+    for (int i = 0; i < 60; ++i)
+        row.advance(grid, 16, 47 + 10 * i, 1. / 160, false);
+    require(row.deferLabel(), "rapid sweep failed to defer labels");
+    for (int i = 0; i < 80; ++i)
+        row.advance(grid, 16, 637, 1. / 160, false);
+    require(!row.deferLabel() && !row.advance(grid, 16, 637, 1. / 160, false), "label or clock stuck at rest");
+    for (int i = 0; i < 10; ++i)
+        row.advance(grid, 16, 637 - 10 * i, 1. / 160, false);
+    require(row.deferLabel(), "reversal lost wave speed");
+    row.advance(grid, 16, 460, .35, false);
+    require(!row.deferLabel(), "replayed stale motion after stall");
+    require(!row.advance(grid, 16, 140, .01, true) && !row.deferLabel(), "reduced motion delayed label");
 }
 
 void touch()
@@ -122,6 +155,7 @@ int main()
     try {
         geometry();
         animation();
+        tracking();
         touch();
         crop();
         std::puts("Dock motion modules: continuous zoom, hit testing, touch and capture bounds passed");

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <optional>
+#include <string>
 
 namespace vitra::dock {
 
@@ -26,6 +27,7 @@ public:
 
     void start(HWND owner);
     void status(bool live, bool frost, bool presenting = false);
+    void groupStatus(const std::wstring& text);
     void stop();
     std::optional<Event> handle(UINT msg, WPARAM w, LPARAM l);
 
@@ -36,6 +38,7 @@ private:
     HWND window{};
     UINT taskbarCreated{}, retryMs{1000};
     Mode mode{Mode::Solid};
+    std::wstring group;
     bool installed{}, version4{}, waiting{};
 
     NOTIFYICONDATAW data() const;

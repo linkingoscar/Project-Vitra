@@ -13,6 +13,16 @@ SOURCE.txt identifies the revision. The executable embeds this notice,
 the source information and the licenses as RCDATA resources 102 through 108.
 The source archive includes the build workflow and third-party manifests.
 
+## E12 Dock motion, coverage and glass
+
+Vitra adapts the pinned MacDock motion, frame and surface routines for
+pointer tracking and partial layered-window uploads. Lume's frame clock
+also drives opacity and DWM effects. Atrium's easing, preview layout,
+Genie timing and per-monitor window coverage inform the Dock host.
+The MIT glass renderer and shader carry local edits for optional history
+comparison, bounded mip generation, DPI scaling and adaptive edge lighting.
+third-party/atrium.json records both the original and adapted blob IDs.
+
 ## E11 Dock integrations
 
 The Dock adapts Atrium's display enumeration, Launchpad grid, Spotlight

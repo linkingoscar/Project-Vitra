@@ -10,10 +10,10 @@ import sys
 # Pin each reviewed manifest to its directory. Update only after checking the
 # new commit and its Git tree, including the source IDs of partial adaptations.
 MANIFESTS = {
-    "atrium": "124236ccdcd639d610985616f210d06f255e08996fc441ac1b0400ac06fe599e",
-    "atrium-dock": "2dcc7de252583bba12798809dcff8d5e02f0389f606429189321e2947e6250ae",
+    "atrium": "9e9131d8f669b7894d4a735570f784ce35ea8872ac04ce01c375040b35f393a9",
+    "atrium-dock": "4c4685a9a7c74e312ad4c35800206134c616c2246f32ad627ec9948cdf2b261a",
 }
-MODULES_SHA256 = "eec260e560af7254a5392bdcfa7ad96934c9c9545d4e88851bd4dfa1031b21e5"
+MODULES_SHA256 = "d763962e45abc6b4f1dadf1744ec8c58ad4ed469f40c09678fe2cdec4c693370"
 
 
 def check_modules(root, expected, errors):
@@ -70,6 +70,8 @@ def load_manifest(root, name):
         sys.exit(f"Invalid Atrium repository or commit: {name}")
     if manifest["license"] != "MIT" or "LICENSE" not in manifest["blobs"]:
         sys.exit(f"Missing Atrium MIT license entry: {name}")
+    if set(manifest.get("adapted_blobs", {})) - manifest["blobs"].keys():
+        sys.exit(f"Untracked upstream adaptation: {path.name}")
     return manifest
 
 
@@ -77,7 +79,7 @@ def main():
     root = Path(__file__).resolve().parent / "third-party"
     snapshots = {name: load_manifest(root, name) for name in MANIFESTS}
     expected = {
-        f"{name}/{path}": blob
+        f"{name}/{path}": manifest.get("adapted_blobs", {}).get(path, blob)
         for name, manifest in snapshots.items()
         for path, blob in manifest["blobs"].items()
     }

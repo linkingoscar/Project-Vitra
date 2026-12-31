@@ -131,7 +131,9 @@ atrium::GlassParams mapMaterial(const Geometry& g, Material material, const VgCm
     p.tintB = (params.tint_rgb & 255u) / 255.f;
     const float blur = unit(params.blur);
     p.blurMix = std::min(1.f, 4.f * blur);
-    p.blurLod = 1.f + 4.5f * blur;
+    p.dockScale = g.dock ? std::max(1.f, g.scale) : 0.f;
+    // Compensate for physical pixels per DIP without sampling past the ROI guard.
+    p.blurLod = std::min(5.5f, 1.f + 4.5f * blur + (g.dock ? std::log2(p.dockScale) : 0.f));
     p.highlight = unit(params.highlight);
     p.shadow = unit(params.shadow);
     p.radius = float(g.radius(params.radius));
@@ -162,9 +164,9 @@ bool Lens::render(const Geometry& g, Material material, ID3D11Texture2D* source,
         renderer.reset();
         dockPipeline = g.dock;
         if (target)
-            renderer = std::make_unique<Renderer>(device, target, w, h, true, !dockPipeline, true);
+            renderer = std::make_unique<Renderer>(device, target, w, h, true, !dockPipeline, true, !dockPipeline);
         else
-            renderer = std::make_unique<Renderer>(Renderer::Offscreen{}, device, w, h, !dockPipeline, true);
+            renderer = std::make_unique<Renderer>(Renderer::Offscreen{}, device, w, h, !dockPipeline, true, !dockPipeline);
     }
     if (!renderer->Ready())
         return false;

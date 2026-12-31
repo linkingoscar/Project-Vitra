@@ -21,7 +21,16 @@ constexpr UINT raiseIcons = WM_APP + 35;
 constexpr UINT indexReady = WM_APP + 37;
 constexpr UINT frameReady = WM_APP + 48;
 constexpr UINT_PTR previewDelay = 7351, effectClock = 7352;
-constexpr double minFrameSeconds = 1. / 90.;
+double displayPeriod(HMONITOR display)
+{
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (!display || !GetMonitorInfoW(display, &info) ||
+        !EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode)) return 1. / 60.;
+    return layout::framePeriod(mode.dmDisplayFrequency);
+}
 constexpr const wchar_t* apps[] = {
     L"文件资源管理器", L"Microsoft Edge", L"记事本", L"计算器", L"画图", L"设置", L"终端", L"任务管理器"
 };
@@ -337,7 +346,39 @@ void Bar::observe() const
     observeDock(input, item.app, item.count, (item.flags & 2) != 0, item.cycle_token);
 }
 
-bool Bar::draw()
+// MacDock e625164 src/rendering/gfx/surface.rs, present_dirty and
+// present_part_alpha (MIT), Copyright (c) 2026 Jayson Christopher Lim.
+bool Bar::upload(RECT layer, const RECT* dirty)
+{
+    POINT at{layer.left, layer.top}, zero{};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA};
+    if (dirty) {
+        UPDATELAYEREDWINDOWINFO info{sizeof(info)};
+        info.hdcSrc = dc;
+        info.psize = &size;
+        info.pptSrc = &zero;
+        info.pblend = &blend;
+        info.dwFlags = ULW_ALPHA;
+        info.prcDirty = dirty;
+        if (UpdateLayeredWindowIndirect(overlay, &info)) return true;
+    }
+    if (!UpdateLayeredWindow(overlay, nullptr, &at, &size, dc, &zero, 0, &blend, ULW_ALPHA)) {
+        lastLayer = {};
+        return false;
+    }
+    lastLayer = layer;
+    return true;
+}
+
+bool Bar::setOpacity(BYTE value)
+{
+    if (opacity == value) return true;
+    opacity = value;
+    if (!bitmap || !IsWindowVisible(overlay)) return true;
+    return !IsRectEmpty(&lastLayer) && upload(lastLayer);
+}
+
+bool Bar::draw(bool motionOnly)
 {
     RECT rect{};
     if (!GetWindowRect(input, &rect) || !IsWindowVisible(input) || IsIconic(input)) return false;
@@ -363,7 +404,10 @@ bool Bar::draw()
         bitmap = dib;
         size = next;
     }
-    std::memset(pixels, 0, size_t(size.cx) * size.cy * 4);
+    // A synchronous press, notice, or newly decoded icon may draw between
+    // two input samples. Track the rectangles actually committed to the DIB.
+    if (!motionOnly) art.trackPixels(dpi);
+    RECT dirty{};
     const int from = art.pressed, to = art.hovered;
     if (from >= 0 && from < count() && to >= 0 && to < count() && from != to &&
         pinned(art.tiles[from].app) && pinned(art.tiles[to].app)) {
@@ -383,15 +427,25 @@ bool Bar::draw()
             ~Preview() { move(original); }
         } preview{art, from};
         preview.move(to);
-        paintArt(pixels, size.cx, size.cy, dpi, art);
-    } else paintArt(pixels, size.cx, size.cy, dpi, art);
-    POINT at{layer.left, layer.top}, zero{};
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    return UpdateLayeredWindow(overlay, nullptr, &at, &size, dc, &zero, 0, &blend, ULW_ALPHA) != FALSE;
+        dirty = repaintArt(pixels, size.cx, size.cy, dpi, art, true);
+    } else {
+        const bool full = !motionOnly || !EqualRect(&layer, &lastLayer);
+        dirty = repaintArt(pixels, size.cx, size.cy, dpi, art, full);
+    }
+    if (IsRectEmpty(&dirty)) return true;
+    const bool partial = dirty.left || dirty.top || dirty.right != size.cx || dirty.bottom != size.cy;
+    return upload(layer, partial ? &dirty : nullptr);
 }
 
 bool Bar::show()
 {
+    // The input HWND has now been placed on the target monitor, including
+    // the first show of a satellite Dock on a mixed-refresh desktop.
+    const auto display = MonitorFromWindow(input, MONITOR_DEFAULTTONEAREST);
+    if (clockDisplay != display) {
+        period = displayPeriod(display);
+        clockDisplay = display;
+    }
     // During resize previews, lifted icons must stay behind the settings buttons.
     return draw() && SetWindowPos(overlay, aboveIcons(), 0, 0, 0, 0,
         SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -410,6 +464,7 @@ void Bar::hide(bool keepIcons)
     pageWheel.Reset();
     clock.Pause();
     animating = false;
+    fading = false;
     tracking = false;
     menu.close();
     art.hovered = art.focused = art.pressed = -1;
@@ -453,35 +508,60 @@ int Bar::hit(LPARAM l) const
 
 DWORD Bar::motionWait(DWORD idleWait)
 {
-    if (!animating) return idleWait;
+    if (stopping || !needsFrames() || !IsWindowVisible(input) || IsIconic(input)) {
+        if (clock.Running()) clock.Pause();
+        return idleWait;
+    }
+    // A snapped reorder can settle after every mouse sample. If a full
+    // refresh is already due, consume it before restarting the clock. Keep
+    // input and vblank on the same budget, allowing for a little jitter.
+    const double sample = lume::platform::windows::AnimationSeconds();
+    if (animating && inputChanged && (reduced || sample - lastTick >= period * .90)) {
+        advanceFrame(sample);
+        if (!needsFrames()) return idleWait;
+    }
     // A focus or pointer event can be sent while the shell is dispatching
     // another call. Start the worker only after returning to the UI pump.
-    if (!reduced && !clockFailed && !clock.Running() && !stopping && IsWindowVisible(input)) {
+    if (!reduced && !clockFailed && !clock.Running()) {
         try { clock.Start(input, frameReady); }
         catch (const std::system_error&) {
             clock.Pause();
             clockFailed = true;
         }
     }
-    // VBlank, a new pointer sample and the UI wait share one paint budget.
-    // A virtual output may deliver ticks late or in pairs. Do not miss
-    // several refreshes waiting for another tick after a snapped reorder.
-    const double interval = reduced ? 0. : 1000. * minFrameSeconds;
-    const auto now = lume::platform::windows::AnimationSeconds();
-    const double elapsed = (now - frame) * 1000.;
-    if (elapsed < interval) return std::min(idleWait, DWORD(std::ceil(interval - elapsed)));
-    stepMotion(now);
-    if (!animating) return idleWait;
-    const auto cost = (lume::platform::windows::AnimationSeconds() - now) * 1000.;
-    return std::min(idleWait, DWORD(std::max(1., std::ceil(interval - cost))));
+    // Lume's clock coalesces vblanks for this specific monitor. The timed
+    // wait is a watchdog only. Neither pointer messages nor it create an
+    // independent fixed-rate stream of draws between real refreshes.
+    const double interval = period * (clock.Running() && clock.LastVBlank() ? 1.10 : 1.);
+    const double now = lume::platform::windows::AnimationSeconds();
+    if ((reduced && animating) || now - lastTick >= interval) advanceFrame(now);
+    if (!needsFrames()) return idleWait;
+    const double left = lastTick + interval - lume::platform::windows::AnimationSeconds();
+    return std::min(idleWait, DWORD(std::max(1., std::ceil(1000 * left))));
+}
+
+void Bar::advanceFrame(double now)
+{
+    lastTick = now;
+    if (animating) stepMotion(now);
+    if (effects.animating()) {
+        if (presenting || settingsCenter.visible() || IsWindowVisible(menu.window) || launcherPanel.visible())
+            cancelEffects();
+        else {
+            effects.tick();
+            if (!effects.active()) KillTimer(input, effectClock);
+        }
+    }
+    if (fading) PostMessageW(input, visibilityFrame, 0, 0);
+    if (!needsFrames()) clock.Pause();
 }
 
 void Bar::stepMotion(double now)
 {
+    inputChanged = false;
     animating = layout::advance(art, dpi, pointerX, (now - frame) * 1000., reduced);
     frame = now;
-    if (!animating) clock.Pause();
-    if (art.motionChanged && draw()) observeDockFrame(input, art.pressed >= 0);
+    if (art.motionChanged && draw(true)) observeDockFrame(input, art.pressed >= 0);
 }
 
 void Bar::motionPreference()
@@ -491,7 +571,10 @@ void Bar::motionPreference()
         (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled));
     if (next == reduced) return;
     reduced = next;
-    if (reduced) clock.Pause();
+    if (reduced) {
+        clock.Pause();
+        if (effects.animating()) cancelEffects();
+    }
     if (!art.tiles.empty() && IsWindowVisible(input)) scheduleMotion();
 }
 
@@ -500,7 +583,7 @@ void Bar::scheduleMotion()
     if (animating) return;
     // A snapped drag can settle on every sample. Keep the previous frame's
     // timestamp and cap the integration step on the first frame after idle.
-    frame = std::max(frame, lume::platform::windows::AnimationSeconds() - .016);
+    frame = std::max(frame, lume::platform::windows::AnimationSeconds() - std::min(.016, period));
     animating = true;
 }
 
@@ -511,6 +594,7 @@ void Bar::target(int hover, int focus, std::optional<double> pointer)
     art.hovered = hover;
     art.focused = focus;
     pointerX = pointer;
+    inputChanged = true;
     // Coalesce high-rate motion to the newest pointer sample per frame.
     scheduleMotion();
 }
@@ -919,7 +1003,7 @@ void Bar::previewWindows()
         if (s.hwnd && catalog.resolve(s.token)) sources.push_back(s);
         if (sources.size() == 4) break;
     }
-    if (!sources.empty() && effects.preview(input, sources, screenTile(index), art.metrics.edge, dpi) &&
+    if (!sources.empty() && effects.preview(input, sources, screenTile(index), art.metrics.edge, dpi, reduced) &&
         !SetTimer(input, effectClock, 80, nullptr)) cancelEffects();
 }
 
@@ -932,7 +1016,7 @@ void Bar::minimize(uint64_t token, int index)
     }
     cancelEffects();
     if (!presenting && !reduced && !settingsCenter.visible() &&
-        SetTimer(input, effectClock, 16, nullptr) &&
+        SetTimer(input, effectClock, 80, nullptr) &&
         effects.minimize(input, *source, screenTile(index), art.metrics.edge, dpi)) return;
     cancelEffects();
     const auto current = catalog.resolve(token);
@@ -973,16 +1057,16 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         }
         return 0;
     }
-    // Frame consumption and software-paint limit adapted from Lume Desktop
+    // Frame consumption and coalescing adapted from Lume Desktop
     // 1883ecf, dock_window.cpp. A delayed message cannot restart motion.
     if (msg == frameReady) {
         clock.Consumed();
-        if (!animating || !interactive || stopping || !IsWindowVisible(input)) {
+        if (!needsFrames() || !interactive || stopping || !IsWindowVisible(input) || IsIconic(input)) {
             clock.Pause();
             return 0;
         }
         const auto now = lume::platform::windows::AnimationSeconds();
-        if (now - frame >= minFrameSeconds) stepMotion(now);
+        if (now - lastTick >= period * .65) advanceFrame(now);
         return 0;
     }
     // Coalesce previously posted show/page requests until release. Display
@@ -1017,6 +1101,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         }
         return 0;
     }
+    if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) clockDisplay = nullptr;
     if (msg == WM_SETTINGCHANGE) motionPreference();
     if ((!interactive || !IsWindowVisible(input)) && msg != WM_DESTROY) return {};
     switch (msg) {
@@ -1087,10 +1172,12 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             tracking = TrackMouseEvent(&track) != FALSE;
         }
         const auto index = hit(l);
-        if (behavior == 2 && !presenting && index != art.hovered && art.pressed < 0) {
+        if (behavior == 2 && !presenting && index != art.hovered && art.pressed < 0 &&
+            (!effects.active() || effects.previewing())) {
+            const bool switching = effects.previewing();
             cancelEffects();
             if (index >= 0 && index < count() && art.tiles[index].count)
-                SetTimer(input, previewDelay, 420, nullptr);
+                SetTimer(input, previewDelay, switching ? 130 : 330, nullptr);
         }
         target(index, -1, layout::vertical(art.metrics.edge) ? GET_Y_LPARAM(l) : GET_X_LPARAM(l));
         return 0;
