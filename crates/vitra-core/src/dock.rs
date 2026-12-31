@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod window_cycle;
+
 const LABELS: [&str; 8] = [
     "文件资源管理器",
     "Microsoft Edge",
@@ -102,6 +104,12 @@ impl Pins {
         Self::from_catalog(ids, custom)
     }
 
+    fn accept_window(&self, window: &Window, seen: &mut BTreeSet<u64>) -> bool {
+        (window.app >= 256 || builtin(window.app).is_some() || self.custom.contains_key(&window.app))
+            && window.token != 0
+            && seen.insert(window.token)
+    }
+
     /// Window snapshots carry only identity, state and application labels.
     /// Window titles remain in the native chooser and never enter the pin file.
     pub fn groups(&self, windows: impl IntoIterator<Item = Window>, limit: usize) -> Vec<Group> {
@@ -109,9 +117,7 @@ impl Pins {
         let mut seen = BTreeSet::new();
         for window in windows {
             let app = window.app;
-            if (app < 256 && builtin(app).is_none() && !self.custom.contains_key(&app))
-                || window.token == 0 || !seen.insert(window.token)
-            {
+            if !self.accept_window(&window, &mut seen) {
                 continue;
             }
             let group = live.entry(app).or_insert_with(|| Group {

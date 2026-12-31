@@ -2,7 +2,9 @@
 
 Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目标是提供一条悬浮应用栏（Dock），让用户启动应用、切换窗口、自由调节玻璃材质，同时保留熟悉的系统任务栏。
 
-**开发状态**　v0.1 已进入 E3 阶段。玻璃 Dock 会跟随窗口变化刷新，在主屏全屏时隐藏并停采。可以拖入本地 EXE 或快捷方式固定应用，从通知区域打开菜单。Rust 管理分组、固定配置和采集授权。C++ 处理 Windows 交互、采集与渲染。
+**开发状态**　v0.1 已进入 E4 阶段。日用交互沿用 E3。玻璃 Dock 会跟随窗口变化刷新，在主屏全屏时隐藏并停采。可以拖入本地 EXE 或快捷方式固定应用，从通知区域打开菜单。
+
+项目采用 [AGPL-3.0-only](LICENSE)。上游代码分别保留[原许可和署名](NOTICES.md)。每次 Windows 构建同时提供对应的 `Project-Vitra-source.zip`，包含构建脚本、源码、许可和文件清单。便携包中的 `SOURCE.txt` 标明构建提交。
 
 ## 体验 Windows 版本
 
@@ -14,7 +16,7 @@ Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目�
 
 ## 云端构建与测试
 
-发往 `main` 的拉取请求和合并后的提交都会触发检查，也可以手动运行工作流。云端使用 Visual Studio 2022、Windows SDK、CMake、Python 和 fxc 构建原生静态库，再由 Cargo 链接桌面版单文件 EXE。MSVC 运行库静态链接。
+发往 `main` 的拉取请求和合并后的提交都会触发检查，也可以手动运行工作流。云端先从当前提交生成源码包，解压到独立目录，再从该目录校验、编译和测试。使用 Visual Studio 2022、Windows SDK、CMake、Python 和 fxc 构建原生静态库，再由 Cargo 链接桌面版单文件 EXE。MSVC 运行库静态链接。
 
 在 **Link Rust controller and run workspace tests** 中查看 [控制策略](crates/vitra-core)、[宿主封装](crates/vitra-sys)和[主程序](crates/vitra-app)的测试结果。[C 与 Rust 接口](abi/) 只传递按值复制的命令和事件。宿主会拒绝过期的恢复请求，允许高优先级撤权抢占材质提交。只有原生线程退出后才能销毁句柄。桌面纹理始终由渲染线程持有。
 
@@ -24,7 +26,21 @@ Dock 的原生测试包括布局与动画（`dock.layout`）、异步图标与�
 
 E3 的 `dock.events` 用受控子进程验证 WinEvent 监听与全屏判断。`dock.drop` 注册两个窗口的 OLE 拖放目标，用内存数据对象验证投放。`dock.tray` 模拟通知区域回调和 Explorer 重启。`dock.menu` 检查长列表导航、滚动和菜单位置。合成 Dock 通过会话消息模拟锁屏和重连，检查停采、隐藏与恢复。
 
-## Atrium 源码复用
+## E4 独立模块
+
+以下代码已纳入 [Rust 核心库](crates/vitra-core/src) 或 [C++ 头文件库](native/modules)，通过独立用例验证。运行中的 Dock 仍使用原来的悬停、窗口菜单与授权流程。自动隐藏、连续放大、跨进程归组和托盘整理尚未启用。
+
+| 上游 | 提取范围 |
+| --- | --- |
+| MacDock | 组内窗口轮换、启动器归组候选、显隐与工作区条带、背景变化区域判定、连续放大与快速滑过补偿 |
+| Atrium Desktop | 连续放大曲线、触控手势、采集裁剪边界 |
+| Seelen UI | 矩形插值与重定位、托盘图标标识、排序和折叠偏好 |
+| Lume Desktop | 弹簧、灵动岛形状、组件吸附、弹窗边界与屏幕边缘判断 |
+| ZenDesktop | 组件定位、角点缩放、资源计数与刷新间隔 |
+
+[E4 来源清单](third-party/modules.json) 区分原样复制和局部适配。`verify.py` 离线核对清单指纹、原文件、许可及适配路径。Rust 单元测试与 `modules.motion`、`modules.lume`、`modules.zen` 使用受控输入，不修改工作区、不注册 AppBar、不访问其他程序的托盘。构建不依赖本地参考仓库。
+
+## 已用于渲染器和 Dock 的 Atrium 源码
 
 玻璃渲染保留 [Atrium Desktop 原有版本](https://github.com/wynter-yaxley/atrium-desktop/tree/faf3d9ed193ee2be855d8cd949109300a7730557)。Dock 共享其中的 `motion.h`，从[另一固定版本](https://github.com/wynter-yaxley/atrium-desktop/tree/8fda9ca385d057d7ec5875beffcb4621e05ae43d)引入工作区定位、图标像素和缓存模块，并适配只读窗口识别与对话框选择逻辑。两份源码保留同一份 [MIT 许可](third-party/atrium/LICENSE)。
 

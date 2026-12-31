@@ -1,4 +1,4 @@
-"""Check both vendored Atrium snapshots offline, without a Git checkout."""
+"""Check pinned sources, adaptation paths and licenses without a Git checkout."""
 
 from hashlib import sha1, sha256
 import json
@@ -13,6 +13,47 @@ MANIFESTS = {
     "atrium": "124236ccdcd639d610985616f210d06f255e08996fc441ac1b0400ac06fe599e",
     "atrium-dock": "c19b3e623f178cfdfbd0ab196c41614b55e6aeb24b119a7d85e91168ac3e1ea4",
 }
+MODULES_SHA256 = "4e815014bb7e6a614ca2cdb4df07c60ecb6c95a3bab4104e5134eba49cfc3626"
+
+
+def check_modules(root, expected, errors):
+    data = (root / "modules.json").read_bytes()
+    if sha256(data).hexdigest() != MODULES_SHA256:
+        sys.exit("Unexpected modules.json. Review upstream paths and revisions before updating the pin.")
+    inventory = json.loads(data)
+    targets = set()
+    for name, module in inventory.items():
+        copies = adaptations = 0
+        for item in module["files"]:
+            if "copy" in item:
+                target = item["copy"]
+                targets.add(target)
+                if target.startswith("third-party/"):
+                    expected[target.removeprefix("third-party/")] = item["blob"]
+                else:
+                    check_blob(root.parent / target, item["blob"], errors)
+                copies += 1
+            else:
+                for target in item["adapted"]:
+                    path = root.parent / target
+                    if not path.is_file() or path.is_symlink():
+                        errors.append(f"Missing or linked adaptation: {target}")
+                    targets.add(target)
+                adaptations += 1
+        print(f"{name} {module['commit']}: {copies} exact copies incl. license, {adaptations} adapted sources")
+    for path in (root.parent / "native/modules").rglob("*"):
+        if path.is_symlink() or (path.is_file() and path.relative_to(root.parent).as_posix() not in targets):
+            errors.append(f"Unlisted module or link: {path}")
+
+
+def check_blob(path, expected, errors):
+    if path.is_symlink() or not path.is_file():
+        errors.append(f"Missing or linked copy: {path}")
+        return
+    data = path.read_bytes()
+    blob = sha1(f"blob {len(data)}\0".encode("ascii") + data, usedforsecurity=False)
+    if blob.hexdigest() != expected:
+        errors.append(f"Git blob mismatch: {path}")
 
 
 def load_manifest(root, name):
@@ -42,7 +83,8 @@ def main():
     }
     files = {}
     errors = []
-    manifests = {f"{name}.json" for name in MANIFESTS}
+    check_modules(root, expected, errors)
+    manifests = {f"{name}.json" for name in MANIFESTS} | {"modules.json"}
     for path in root.rglob("*"):
         name = path.relative_to(root).as_posix()
         if path.is_symlink():
@@ -56,11 +98,7 @@ def main():
         elif name not in files:
             errors.append(f"Missing file: {name}")
         else:
-            data = files[name].read_bytes()
-            # Git blob IDs cover the object header as well as the unmodified bytes.
-            blob = sha1(f"blob {len(data)}\0".encode("ascii") + data, usedforsecurity=False)
-            if blob.hexdigest() != expected[name]:
-                errors.append(f"Git blob mismatch: {name}")
+            check_blob(files[name], expected[name], errors)
     dock = snapshots["atrium-dock"]
     for path, shared in dock["shared_blobs"].items():
         if path in dock["blobs"] or expected.get(shared["source"]) != shared["blob"]:

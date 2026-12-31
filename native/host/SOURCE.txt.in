@@ -1,0 +1,7 @@
+Project Vitra (AGPL-3.0-only) is distributed without warranty.
+Corresponding source including build scripts and notices is provided alongside
+the binaries as Project-Vitra-source.zip in the same GitHub Actions run.
+Repository: https://github.com/linkingoscar/Project-Vitra
+Build revision: @VITRA_SOURCE_REVISION@
+https://github.com/linkingoscar/Project-Vitra/tree/@VITRA_SOURCE_REVISION@
+See NOTICES.md and the included licenses for individual third-party terms.

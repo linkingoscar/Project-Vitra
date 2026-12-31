@@ -1,7 +1,13 @@
 #include <winresrc.h>
 
 101 ICON "vitra.ico"
-102 RCDATA "LICENSE"
+102 RCDATA "Atrium-LICENSE.txt"
+103 RCDATA "Vitra-AGPL.txt"
+104 RCDATA "MacDock-LICENSE.txt"
+105 RCDATA "Lumedesktop-LICENSE.txt"
+106 RCDATA "ZenDesktop-LICENSE.txt"
+107 RCDATA "NOTICES.md"
+108 RCDATA "SOURCE.txt"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION 0,1,0,0
@@ -17,6 +23,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "Project Vitra"
+            VALUE "Comments", "AGPL-3.0-only. Source and notices in RCDATA 102-108."
             VALUE "FileVersion", "0.1.0.0 preview"
 #ifdef VITRA_GRID_DEMO
             VALUE "FileDescription", "Vitra Glass Demo"
