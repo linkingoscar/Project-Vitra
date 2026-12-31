@@ -17,6 +17,7 @@ extern "C" uint32_t __cdecl vg_confirm_recovery(uint32_t dock)
 
 bool vitra::scriptedDockMotion(HWND) { return false; }
 bool vitra::scriptedFullscreen(HWND) { return false; }
+bool vitra::scriptedMaximized(HWND) { return false; }
 void vitra::observeDockFrame(HWND, bool) {}
 void vitra::observeDock(HWND, uint64_t, uint32_t, bool, uint64_t) {}
 void vitra::observeMaterial(HWND, float) {}

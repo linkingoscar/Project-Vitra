@@ -638,6 +638,38 @@ void session(const wchar_t* exe, const fs::path& dir)
     require(prompts() == 3, "presentation reused grant");
     post(panel, WM_CLOSE, 0);
     require(WaitForSingleObject(app.child.hProcess, 5000) == WAIT_OBJECT_0, "session exit");
+    // Start a different process with the narrower option. A valid profile
+    // must never be enough to recreate the previous process's broader grant.
+    require(SetEnvironmentVariableW(L"VITRA_TEST_ALLOW_REVEAL", L"1"), "narrow policy");
+    Host reveal(exe, true);
+    reveal.start(895);
+    panel = reveal.panel;
+    mark(L"TestDockEdge", 3);
+    editor = reveal.open(895);
+    send(GetDlgItem(editor, Editor::DockPage), BM_CLICK);
+    require(send(GetDlgItem(editor, Editor::EdgeLeft), BM_GETCHECK) == BST_CHECKED &&
+            send(GetDlgItem(editor, Editor::Thumbnails), BM_GETCHECK) == BST_CHECKED,
+            "new process did not restore side and window policy");
+    send(GetDlgItem(editor, Editor::Avoid), BM_CLICK);
+    post(GetDlgItem(editor, Editor::Apply), BM_CLICK, 0);
+    reveal.wait([&] { return !reveal.visible(Editor::className) && value(L"TestSavedVisibility") == 3; },
+                "maximized avoidance not saved");
+    RemovePropW(panel, L"TestDockEdge");
+    mark(L"TestMaximized");
+    reveal.wait([&] { return !IsWindowVisible(panel) && !reveal.visible(reveal.surface); },
+                "maximized window did not trigger stop");
+    const auto pausedAt = reads();
+    RemovePropW(panel, L"TestMaximized");
+    reveal.wait([&] { return reveal.showing(895) && reads() > pausedAt; }, "maximized avoidance did not resume");
+    mark(L"TestFullscreen");
+    reveal.wait([&] { return !IsWindowVisible(panel) && !reveal.visible(reveal.surface); }, "fullscreen stop");
+    RemovePropW(panel, L"TestFullscreen");
+    reveal.wait([&] { return IsWindowVisible(panel); }, "fullscreen release");
+    const auto frozen = reads();
+    Sleep(500);
+    require(frozen == reads() && !reveal.visible(reveal.surface) && prompts() == 1, "narrow grant covered fullscreen");
+    reveal.close();
+    std::puts("Dock reveal policy: restart, maximized avoidance and fullscreen isolation passed");
     fs::remove(file);
     fs::remove(file.wstring() + L".bak");
     fs::remove(file.wstring() + L".lock");

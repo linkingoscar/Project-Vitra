@@ -14,6 +14,7 @@ bool confirmPin(HWND input, const std::wstring& review);
 bool dockPointer(HWND input, POINT& point);
 bool scriptedDockMotion(HWND input);
 bool scriptedFullscreen(HWND input);
+bool scriptedMaximized(HWND input);
 void observeDockFrame(HWND input, bool dragging);
 void observeMaterial(HWND input, float transparency);
 void observeStyle(HWND input, uint32_t iconDip);

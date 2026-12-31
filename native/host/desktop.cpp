@@ -819,9 +819,10 @@ struct Panel {
             return;
         }
         const auto foreground = GetForegroundWindow();
-        const bool maximized = mode == VG_DOCK_AVOID && foreground && foreground != input &&
+        const bool maximized = mode == VG_DOCK_AVOID && (scriptedMaximized(input) ||
+            (foreground && foreground != input &&
             IsWindowVisible(foreground) && !IsIconic(foreground) && IsZoomed(foreground) &&
-            MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) == monitor;
+            MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) == monitor));
         const auto& g = view.geometry;
         RECT zone = g.panel;
         const LONG halo = std::lround(12 * g.scale);

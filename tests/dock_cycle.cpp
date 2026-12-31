@@ -5,6 +5,7 @@
 #include <dpapi.h>
 #include <dwmapi.h>
 #include "dock_fixture_model.h"
+#include "material_editor.h"
 
 #include <algorithm>
 #include <array>
@@ -68,6 +69,8 @@ struct Profile {
         if (!launcher.empty()) DeleteFileW(launcher.c_str());
         const auto settings = folder / L"Vitra";
         DeleteFileW((settings / L"dock-v1.txt").c_str());
+        DeleteFileW((settings / L"dock-materials.json").c_str());
+        DeleteFileW((settings / L"dock-materials.json.lock").c_str());
         RemoveDirectoryW(settings.c_str());
         RemoveDirectoryW(folder.c_str());
     }
@@ -259,6 +262,27 @@ void exercise(const wchar_t* executable, bool grouped)
     }, "secondary click lost the window chooser");
     post(menu, WM_KEYDOWN, VK_ESCAPE, 0);
     dock.wait([&] { return !IsWindowVisible(menu); }, "chooser did not close");
+    if (grouped) {
+        using Editor = vitra::MaterialEditor;
+        HWND editor{};
+        post(panel, WM_KEYDOWN, VK_F2, 0);
+        dock.wait([&] {
+            editor = dock.visible(Editor::className);
+            return editor && IsWindowVisible(GetDlgItem(editor, Editor::Titles));
+        }, "missing multi-window interaction settings");
+        post(GetDlgItem(editor, Editor::Titles), BM_CLICK, 0, 0);
+        post(GetDlgItem(editor, Editor::Apply), BM_CLICK, 0, 0);
+        dock.wait([&] {
+            return !IsWindowVisible(editor) && fs::exists(directory / L"Vitra" / L"dock-materials.json");
+        }, "click-list setting not saved");
+        post(panel, WM_LBUTTONDOWN, MK_LBUTTON, point);
+        post(panel, WM_LBUTTONUP, 0, point);
+        dock.wait([&] { return dock.visible(L"VitraDockMenu") == menu; },
+                  "list preference still cycled windows on primary click");
+        post(menu, WM_KEYDOWN, VK_ESCAPE, 0);
+        dock.wait([&] { return !IsWindowVisible(menu); }, "primary chooser did not close");
+        std::puts("Dock click policy: changed cycle to title list without capture");
+    }
     require(!GetPropW(panel, L"TestConsentRequests"), "unexpected capture request");
     post(panel, WM_CLOSE, 0, 0);
     DWORD code{};

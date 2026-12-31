@@ -21,6 +21,7 @@ extern "C" uint32_t __cdecl vg_confirm_recovery(uint32_t dock)
 namespace vitra {
 static std::atomic<HWND> scriptedPanel{};
 bool scriptedFullscreen(HWND input) { return GetPropW(input, L"TestFullscreen") != nullptr; }
+bool scriptedMaximized(HWND input) { return GetPropW(input, L"TestMaximized") != nullptr; }
 
 // The desktop and other processes are never used as image sources. Render
 // the editor's own controls on its UI thread, keeping WDA exclusion active.
