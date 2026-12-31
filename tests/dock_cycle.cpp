@@ -336,6 +336,20 @@ void exercise(const wchar_t* executable, bool grouped)
         };
         append(3, 4);
         append(5, 5);
+        const auto position = [&](const wchar_t* value) {
+            wchar_t name[96]{};
+            const auto current = popup();
+            return current && GetWindowTextW(current, name, ARRAYSIZE(name)) && std::wstring_view(name).ends_with(value);
+        };
+        // Deliver hover and leave only to the synthetic owner, without
+        // changing the runner's physical cursor position.
+        require(SetPropW(panel, L"TestPerfEnabled", panel) != FALSE, "enable hover fixture");
+        post(panel, WM_MOUSEMOVE, 0, point);
+        dock.wait([&] { return position(L"1/5"); }, "hover did not open the full group");
+        post(panel, WM_MOUSELEAVE, 0, 0);
+        key(VK_ESCAPE);
+        dock.wait([&] { return !popup(); }, "hover dismissal");
+        RemovePropW(panel, L"TestPerfEnabled");
         const auto open = [&] {
             key(VK_UP);
             dock.wait([&] { return popup() || IsWindowVisible(menu); }, "missing keyboard preview");
@@ -362,11 +376,15 @@ void exercise(const wchar_t* executable, bool grouped)
             key(VK_HOME);
             require(open(), "refresh preview missing");
             key(VK_END);
+            dock.wait([&] { return position(L"32/32"); }, "last preview did not take keyboard focus");
+            const auto priorTitle = popup();
             require(SetWindowTextW(windows[32], L"Renamed"), "rename fixture");
+            dock.wait([&] { return position(L"32/32") && popup() != priorTitle; }, "rename lost keyboard focus");
             const auto old = popup();
             require(DestroyWindow(windows[32]), "retire last fixture");
             windows[32] = nullptr;
-            dock.wait([&] { return observed() == 32 && popup() && popup() != old; }, "preview not refreshed");
+            dock.wait([&] { return observed() == 32 && popup() != old && position(L"请重新选择"); },
+                      "preview not refreshed");
             append(32, 32);
             key(VK_RETURN);
             const auto before = GetTickCount64();
@@ -374,7 +392,7 @@ void exercise(const wchar_t* executable, bool grouped)
             require(popup() && GetForegroundWindow() != windows[32], "stale focus selected replacement");
             key(VK_ESCAPE);
             dock.wait([&] { return !popup(); }, "stale picker remained");
-            std::puts("Dock preview: 5th, 32nd, Escape, title changes and same-position replacement passed");
+            std::puts("Dock preview: hover, 5th, 32nd, Escape, title changes and same-position replacement passed");
         } else {
             post(menu, WM_KEYDOWN, VK_ESCAPE, 0);
             dock.wait([&] { return !IsWindowVisible(menu); }, "title fallback did not close");

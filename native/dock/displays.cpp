@@ -345,7 +345,7 @@ bool Displays::start(HWND owner)
         home = profile->managed ? profile->links.home : savedHome();
         if (home) {
             generation = GetTickCount64() | 1;
-            if (!SetPropW(input, group, HANDLE(generation))) home = 0;
+            if (!SetPropW(input, group, HANDLE(generation))) return false;
         }
     }
     refresh(false);

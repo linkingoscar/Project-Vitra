@@ -1335,9 +1335,9 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     case WM_MOUSEMOVE: {
         // TME_LEAVE remains armed until the pointer leaves the client.
         // Avoid submitting the same request on every high-rate mouse sample.
-        if (!tracking && !scriptedDockMotion(input)) {
+        if (!tracking) {
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, input, 0};
-            tracking = TrackMouseEvent(&track) != FALSE;
+            tracking = scriptedDockMotion(input) || TrackMouseEvent(&track) != FALSE;
         }
         const auto index = hit(l);
         if (behavior == 2 && !presenting && index != art.hovered && art.pressed < 0 &&

@@ -283,6 +283,16 @@ struct WindowEffects::State {
         InvalidateRect(popup, &card.box, FALSE);
     }
 
+    void announcePosition() const
+    {
+        // Expose the keyboard position without copying app captions into
+        // the top-level window title or retaining anything after close.
+        wchar_t name[96]{};
+        swprintf_s(name, L"琉境 · 窗口预览 %zu/%zu%ls", cursor.index + 1, cursor.total,
+                   confirmMove ? L" · 窗口已变化，请重新选择" : L"");
+        SetWindowTextW(popup, name);
+    }
+
     void bindPage()
     {
         // Seelen's visible set is scoped to a page. A release from the prior
@@ -291,6 +301,7 @@ struct WindowEffects::State {
         clearThumbs();
         count = cursor.count();
         hot = cursor.focused();
+        announcePosition();
         preview::Visible visible;
         for (int i = 0; i < count; ++i) {
             const auto& item = items[cursor.first() + i];
@@ -419,8 +430,11 @@ struct WindowEffects::State {
         if (choose) {
             if (!confirmMove) select(hot);
         } else {
-            if (confirmMove) InvalidateRect(popup, nullptr, FALSE);
-            confirmMove = false;
+            if (confirmMove) {
+                confirmMove = false;
+                InvalidateRect(popup, nullptr, FALSE);
+                announcePosition();
+            }
             if (cursor.first() != first) bindPage();
             else hover(cursor.focused());
         }
@@ -493,6 +507,7 @@ struct WindowEffects::State {
         if (index < 0 || hot == index) return;
         cursor.index = cursor.first() + index;
         hot = index;
+        announcePosition();
         InvalidateRect(popup, nullptr, FALSE);
     }
 
