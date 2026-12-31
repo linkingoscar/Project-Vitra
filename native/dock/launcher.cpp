@@ -144,6 +144,16 @@ bool Library::addFolder(std::wstring path)
     return true;
 }
 
+bool Library::replaceFolder(const std::wstring& expected, std::wstring path)
+{
+    const auto old = std::find(folders.begin(), folders.end(), expected);
+    if (old == folders.end() || !localProgramFolder(path) ||
+        std::any_of(folders.begin(), folders.end(), [&](const auto& item) { return identity::same(item, path); }))
+        return false;
+    *old = std::move(path);
+    return true;
+}
+
 bool Library::save(const std::filesystem::path& directory)
 {
     if (directory.empty() || folders.size() > maxFolders || recent.size() > maxRecent ||
@@ -200,8 +210,17 @@ std::optional<Library> Library::load(const std::filesystem::path& directory)
 
 namespace {
 constexpr int queryId = 101, closeId = 102, primaryId = 103, secondaryId = 104;
-constexpr int prevId = 105, nextId = 106, categoryId = 107, firstTile = 110, maxTiles = 24;
+constexpr int prevId = 105, nextId = 106, categoryId = 107, replaceId = 108, firstTile = 110, maxTiles = 24;
 constexpr int top = 113, bottom = 62;
+
+struct SettingRow {
+    const wchar_t* title;
+    launcher::SettingsPage page;
+};
+constexpr SettingRow settingRows[] = {
+    {L"琉境 · 材质设置", launcher::SettingsPage::Material},
+    {L"琉境 · Dock 设置", launcher::SettingsPage::Dock}
+};
 
 void cancelTilePress(HWND window)
 {
@@ -296,6 +315,8 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
     scale = std::min({dpi, (work.right - work.left) / 440.f, (work.bottom - work.top) / 322.f});
     if (scale < .7f) return false;
     page = next;
+    scope = Scope::Apps;
+    setting.reset();
     openGroup.reset();
     moving.reset();
     member.reset();
@@ -312,7 +333,7 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
 #endif
     refreshing = true;
     for (int id = queryId; id < firstTile + maxTiles; ++id) {
-        if (id > categoryId && id < firstTile) continue;
+        if (id > replaceId && id < firstTile) continue;
         if (GetDlgItem(window, id)) continue;
         const bool edit = id == queryId;
         const auto child = CreateWindowExW(0, edit ? L"EDIT" : L"BUTTON", L"", WS_CHILD | WS_TABSTOP |
@@ -345,6 +366,7 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
     };
     place(closeId, L"关闭", width - px(82), px(13), 62);
     place(categoryId, L"分类预览", width - px(184), px(13), 94);
+    place(replaceId, L"重选目录", width - px(184), px(13), 94);
     place(prevId, L"上页", width - px(146), height - px(48), 60);
     place(nextId, L"下页", width - px(80), height - px(48), 60);
     place(primaryId, L"", px(20), height - px(48), 105);
@@ -472,6 +494,12 @@ bool Launcher::choosePack()
 void Launcher::update(std::vector<AppEntry> entries)
 {
     if (!visible() || !loading || page == Page::Folders) return;
+    if (scope != Scope::Apps) {
+        // No application row participates in either of these selections.
+        catalog = std::move(entries);
+        loading = false;
+        return;
+    }
     // A newly indexed prefix match can reorder the results under a pressed
     // tile. Cancel its pending click and keep keyboard focus on the same app.
     cancelTilePress(window);
@@ -495,6 +523,24 @@ void Launcher::update(std::vector<AppEntry> entries)
     }
 }
 
+void Launcher::changeScope(Scope next)
+{
+    if (page != Page::Search || composing) return;
+    scope = next;
+    trail.clear();
+    answerText.clear();
+    const auto title = scope == Scope::Settings ? L"琉境 · 设置" :
+                       scope == Scope::Files ? L"琉境 · 文件名搜索" : L"琉境 · 搜索应用";
+    const auto hint = scope == Scope::Settings ? L"查找材质或 Dock 设置" :
+                      scope == Scope::Files ? L"选择堆栈，在当前目录按文件名查找" :
+                      L"搜索应用，也可以输入 =2+3 或 1 小时转分钟";
+    SetWindowTextW(window, title);
+    SendMessageW(search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(hint));
+    if (scope == Scope::Files && !reload()) library.folders.clear();
+    rebuild();
+    SetFocus(search);
+}
+
 void Launcher::rebuild()
 {
 #if defined(VITRA_L_STACKS)
@@ -504,10 +550,10 @@ void Launcher::rebuild()
     serial += items.size() + 1;
     items.clear();
     folders = 0;
-    if (page == Page::Folders) {
+    if (browsing()) {
         if (trail.empty()) {
             for (const auto& path : library.folders)
-                items.push_back({std::filesystem::path(path).filename().native(), path});
+                items.push_back({scope == Scope::Files ? path : std::filesystem::path(path).filename().native(), path});
             folders = items.size();
 #if defined(VITRA_L_STACKS)
         } else if (!stackPanel.begin(window, trail.front(), trail.back(), items)) {
@@ -528,7 +574,7 @@ void Launcher::rebuild()
             });
             if (entry != catalog.end()) items.push_back(*entry);
         }
-    } else {
+    } else if (scope == Scope::Apps) {
         organized = page == Page::Grid && !loading && organization && organization->refresh(catalog);
         filtered = false;
         items = organized ? organization->entries({}) : catalog;
@@ -544,7 +590,17 @@ void Launcher::filterItems()
         committed = query;
         reselect = false;
     }
-    const bool apps = page == Page::Grid || page == Page::Search;
+    if (scope == Scope::Settings) {
+        results.clear();
+        for (size_t i = 0; i < ARRAYSIZE(settingRows); ++i) {
+            if (committed.empty() || FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
+                    settingRows[i].title, -1, committed.data(), int(committed.size()), nullptr, nullptr, nullptr, 0) >= 0)
+                results.push_back(i);
+        }
+        display(0);
+        return;
+    }
+    const bool apps = scope == Scope::Apps && (page == Page::Grid || page == Page::Search);
     // A calculation never becomes an AppEntry. There is no default launch
     // target behind the answer, even while a catalog refresh is pending.
     if (apps && !committed.empty()) {
@@ -564,7 +620,14 @@ void Launcher::filterItems()
         answerText.clear();
         SetWindowTextW(window, page == Page::Search ? L"琉境 · 搜索应用" : L"琉境 · 启动台");
     }
-    results = launcher::matches(items, committed, apps ? ranker : nullptr, serial, ++querySerial);
+    // Root selection is explicit. Preserve the typed filename through the
+    // chooser and compare it only with direct child names, never their paths.
+    const bool picking = scope == Scope::Files && trail.empty();
+    results = launcher::matches(items, picking ? L"" : committed, apps ? ranker : nullptr, serial, ++querySerial);
+#if defined(VITRA_L_STACKS)
+    if (scope == Scope::Files && !picking)
+        std::erase_if(results, [&](size_t i) { return stackPanel.view.folder(i); });
+#endif
     display(0);
 }
 
@@ -593,15 +656,16 @@ void Launcher::display(int index)
             ShowWindow(child, SW_HIDE);
             continue;
         }
-        const auto& item = items[results[first + i]];
-        if (page != Page::Folders && !groupTile(results[first + i])) {
+        const auto record = results[first + i];
+        if (scope == Scope::Apps && !browsing() && !groupTile(record)) {
+            const auto& item = items[record];
             const auto system = builtinId(item.source);
             IconSource source{system ? system : uint64_t(16 + i), serial + results[first + i], nullptr, 0,
                               system ? std::wstring{} : item.source};
             pictures.decorate(source, item.label);
             if (!system || source.style == IconSource::Style::Pack) sources.push_back(std::move(source));
         }
-        SetWindowTextW(child, item.label.c_str());
+        SetWindowTextW(child, scope == Scope::Settings ? settingRows[record].title : items[record].label.c_str());
 #if defined(VITRA_L_STACKS)
         if (stackPanel.placement) {
             stackPanel.place(window, child, i);
@@ -626,6 +690,11 @@ void Launcher::display(int index)
     };
     button(categoryId, arranging() && layoutCatalog && categories && !openGroup && !moving &&
            !renaming && !organization->previewing() && count ? L"分类预览" : nullptr);
+#if defined(VITRA_L_STACKS)
+    button(replaceId, browsing() && trail.size() == 1 && stackPanel.unavailable ? L"重选目录" : nullptr);
+#else
+    button(replaceId, nullptr);
+#endif
     if (arranging() && organization->previewing()) {
         button(primaryId, openGroup ? L"返回预览" : L"应用分类");
         button(secondaryId, L"取消预览");
@@ -639,6 +708,13 @@ void Launcher::display(int index)
     } else if (page == Page::Folders) {
         button(primaryId, trail.empty() ? L"＋ 添加堆栈" : L"返回上层");
         button(secondaryId, trail.empty() ? (count ? L"移除所选" : nullptr) : L"刷新");
+    } else if (page == Page::Search && answerText.empty()) {
+        button(primaryId, scope == Scope::Apps ? L"琉境设置" : L"搜索应用");
+#if defined(VITRA_L_STACKS)
+        button(secondaryId, scope != Scope::Files ? L"文件名搜索" : trail.empty() ? L"刷新目录" : L"更换范围");
+#else
+        button(secondaryId, nullptr);
+#endif
     } else {
         button(primaryId, nullptr);
         button(secondaryId, nullptr);
@@ -672,11 +748,12 @@ void Launcher::paint(HDC dc) const
         SetTextColor(dc, ink);
         DrawTextW(dc, value.c_str(), -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | flags);
     };
-    const auto heading = page == Page::Grid ? L"启动台" : page == Page::Search ? L"搜索应用" :
+    const auto heading = scope == Scope::Settings ? L"琉境设置" : scope == Scope::Files ? L"文件搜索" :
+                         page == Page::Grid ? L"启动台" : page == Page::Search ? L"搜索应用" :
                          page == Page::Folders ? L"文件夹堆栈" : L"最近使用";
     text(heading, {px(24), px(12), px(115), px(47)}, c.accent);
     std::wstring info = answerText.empty() ? message : L"仅显示结果 · 不会启动应用";
-    if (reselect) info = L"原应用已失效，请用方向键重新选择";
+    if (reselect && !browsing()) info = L"原应用已失效，请用方向键重新选择";
     if (info.empty()) {
         if (arranging()) {
             if (organization->previewing()) info = openGroup ? L"分类预览 · " + organization->tiles()[*openGroup].name :
@@ -686,6 +763,13 @@ void Launcher::paint(HDC dc) const
             else if (openGroup) info = organization->tiles()[*openGroup].name + L" · Esc 返回上层";
             else if (!results.empty() && groupTile(results[current])) info = L"Enter 打开组 · F2 改名 · Ctrl+U 解组";
             else info = L"拖动排序 · Ctrl 拖动合组 · Ctrl+Z 撤销 · F8 改固定项图标";
+        } else if (scope == Scope::Settings) {
+            info = L"Enter 打开所选设置页";
+        } else if (scope == Scope::Files) {
+            info = trail.empty() ? L"先选一个堆栈 · 仅查当前目录" : L"仅定位 · " + trail.front();
+#if defined(VITRA_L_STACKS)
+            if (stackPanel.pending) info = L"正在核对所选文件…";
+#endif
         } else if (page == Page::Folders) {
             if (trail.empty()) info = results.empty() ? L"仅保存在本机" : items[results[current]].source;
 #if defined(VITRA_L_STACKS)
@@ -698,10 +782,12 @@ void Launcher::paint(HDC dc) const
         else if (page == Page::Recent) info = L"仅记录从琉境启动的应用，最多 16 条";
         else info = std::to_wstring(results.size()) + L" 个应用 · 方向键选择 · Enter 启动 · F8 改固定项图标";
     }
-    const int right = IsWindowVisible(GetDlgItem(window, categoryId)) ? 190 : 87;
+    const int right = IsWindowVisible(GetDlgItem(window, categoryId)) ||
+                      IsWindowVisible(GetDlgItem(window, replaceId)) ? 190 : 87;
     text(info, {px(119), px(12), width - px(right), px(47)}, message.empty() ? c.secondary : c.destructive);
     if (results.empty()) {
         std::wstring empty = answerText.empty() ? L"没有匹配项" : answerText;
+        if (scope == Scope::Files && trail.empty()) empty = L"请先到文件夹堆栈添加本地目录";
         if (!GetWindowTextLengthW(search)) {
             if (page == Page::Folders) empty = trail.empty() ? L"添加本地文件夹，快速浏览其中的内容" : L"没有可显示的项目";
             else if (page == Page::Recent) empty = library.tracking ? L"还没有可用的记录" : L"最近使用已关闭。开启后仅在本机加密保存。";
@@ -712,7 +798,7 @@ void Launcher::paint(HDC dc) const
     const auto index = n ? current / grid.capacity() + 1 : 0;
     text(std::to_wstring(index) + L" / " + std::to_wstring(n),
          {px(16), height - px(48), width - px(159), height - px(14)}, c.secondary, DT_RIGHT);
-    if (!arranging() && (page == Page::Grid || page == Page::Search))
+    if (!arranging() && (page == Page::Grid || (page == Page::Search && !answerText.empty())))
         text(L"PgUp / PgDn 翻页  ·  Esc 关闭", {px(24), height - px(48), width - px(255), height - px(14)}, c.secondary);
     RestoreDC(dc, saved);
 }
@@ -782,18 +868,18 @@ void Launcher::draw(const DRAWITEMSTRUCT& item) const
     wchar_t label[260]{};
     GetWindowTextW(item.hwndItem, label, ARRAYSIZE(label));
     UINT flags = DT_CENTER;
-    if (tile) {
+    if (tile && scope != Scope::Settings) {
         const auto record = results[index];
         const auto& entry = items[record];
         const bool list = page == Page::Search;
         const int x = list ? px(14) : (r.right - iconSize) / 2;
         const int y = (r.bottom - iconSize - (list ? 0 : px(24))) / 2;
         Tile image;
-        image.app = page == Page::Folders ? (record < folders ? 1 : 3) : builtinId(entry.source);
+        image.app = browsing() ? (record < folders ? 1 : 3) : builtinId(entry.source);
 #if defined(VITRA_L_STACKS)
         if (stackPanel.view.snapshot) image.app = stackPanel.view.folder(record) ? 1 : 3;
 #endif
-        if (page != Page::Folders) image.icon = icons.find(image.app ? image.app : uint64_t(16 + offset));
+        if (!browsing()) image.icon = icons.find(image.app ? image.app : uint64_t(16 + offset));
         if (groupTile(record)) {
             image.app = 1;
             image.icon = {};
@@ -815,7 +901,16 @@ void Launcher::choose(int index, bool customize)
 {
     if (composing || index < 0 || index >= int(results.size())) return;
     const auto record = results[index];
-    if (customize && (page == Page::Folders || reselect || moving || refreshing ||
+    if (scope == Scope::Settings) {
+        if (customize || reselect || record >= ARRAYSIZE(settingRows) || !visible() || refreshing || modal) return;
+        const auto requested = settingRows[record].page;
+        close(true);
+        setting = requested;
+        SendMessageW(owner, settingsRequested, 0, 0);
+        setting.reset();
+        return;
+    }
+    if (customize && (browsing() || reselect || moving || refreshing ||
                       (arranging() && organization->previewing()) ||
                       renaming || lifted || groupTile(record))) return;
     const auto item = items[record];
@@ -833,16 +928,24 @@ void Launcher::choose(int index, bool customize)
         }
         if (organization->previewing()) return;
     }
-    if (page != Page::Folders) {
+    if (!browsing()) {
         close(true);
         choice = item;
         SendMessageW(owner, customize ? customizeIcon : selected, 0, 0);
         choice.reset();
 #if defined(VITRA_L_STACKS)
     } else if (!trail.empty()) {
-        if (current != index) display(index);
+        if (scope == Scope::Files && !launcher::CanValidateFile<stack::Batch, stack::Entry>) {
+            message = L"当前版本仅预览文件名，无法核对文件身份";
+            InvalidateRect(window, nullptr, FALSE);
+            return;
+        }
+        if (current != index) {
+            stackPanel.pending.reset();
+            display(index);
+        }
         if (stackPanel.pending) return;
-        if (!stackPanel.verify(window, item, stackPanel.view.folder(record)))
+        if (!stackPanel.verify(window, item, stackPanel.view.folder(record), scope == Scope::Files))
             message = L"暂时无法核对，请稍后重试";
         InvalidateRect(window, nullptr, FALSE);
 #endif
@@ -852,9 +955,10 @@ void Launcher::choose(int index, bool customize)
 void Launcher::enterStack(const AppEntry& item, bool folder)
 {
     if (folder) {
+        if (scope == Scope::Files && !trail.empty()) return;
         trail.push_back(item.source);
         refreshing = true;
-        SetWindowTextW(search, L"");
+        if (scope != Scope::Files) SetWindowTextW(search, L"");
         refreshing = false;
         rebuild();
         SetFocus(search);
@@ -867,11 +971,39 @@ void Launcher::enterStack(const AppEntry& item, bool folder)
 }
 
 #if defined(VITRA_L_STACKS)
+void Launcher::replaceRoot()
+{
+    if (!browsing() || trail.size() != 1 || !stackPanel.unavailable || composing) return;
+    const auto old = trail.front();
+    auto draft = library;
+    modal = true;
+    const auto path = pickFolder(window, L"为断开的堆栈选择本地目录");
+    modal = false;
+    if (path.empty() || !visible()) return;
+    if (!draft.replaceFolder(old, path)) {
+        message = L"请选择未添加的本地目录，原引用已保留";
+        InvalidateRect(window, nullptr, FALSE);
+        return;
+    }
+    const auto prompt = L"将堆栈从\n" + old + L"\n改为\n" + path + L"\n\n仅更新引用，保留两处的文件。";
+    modal = true;
+    const auto answer = MessageBoxW(window, prompt.c_str(), L"琉境 · 确认更换目录",
+                                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+    modal = false;
+    if (answer != IDYES || !visible() || trail.size() != 1 || trail.front() != old) return;
+    // On conflict commit reloads the latest library. Never retry a stale
+    // replacement against a different revision or read the uncommitted path.
+    trail.clear();
+    if (!commit(std::move(draft))) return;
+    rebuild();
+    SetFocus(search);
+}
+
 void Launcher::readStack()
 {
     using Result = launcher::StackPanel::View::Result;
     auto& state = stackPanel;
-    if (!visible() || page != Page::Folders || trail.empty() || refreshing || modal || composing) return;
+    if (!visible() || !browsing() || trail.empty() || refreshing || modal || composing) return;
     if (state.view.request) {
         if (auto batch = state.reader->take(state.view.request)) {
             const auto error = batch->error;
@@ -884,7 +1016,8 @@ void Launcher::readStack()
             if (result == Result::Failed || result == Result::Invalid || result == Result::Limited) {
                 state.reader->cancel();
                 state.pending.reset();
-                message = result == Result::Limited ? L"已显示前 8,192 项" : state.error(error);
+                state.unavailable = result == Result::Failed;
+                message = result == Result::Limited ? L"仅查前 8,192 项 · 仅定位 · " + trail.back() : state.error(error);
             } else message.clear();
             filter();
             if (!previous.empty()) {
@@ -893,24 +1026,29 @@ void Launcher::readStack()
                 if (it != results.end()) {
                     display(int(it - results.begin()));
                     if (tile) SetFocus(GetDlgItem(window, firstTile + current % grid.capacity()));
+                } else {
+                    state.pending.reset();
+                    reselect = true;
+                    SetFocus(search);
                 }
             }
         }
     }
     if (state.pending && state.ready()) {
         const auto selection = std::exchange(state.pending, std::nullopt);
-        bool valid = false;
+        auto status = stack::Error::Read;
         try {
-            valid = state.check.get();
+            status = state.check.get();
         } catch (...) {
             // No invocation if the worker could not validate the directory.
         }
         if (state.view.snapshot && selection->request == state.view.snapshot->request &&
             !results.empty() && selection->item.source == items[results[current]].source) {
-            if (!valid) {
+            if (status != stack::Error::None) {
                 state.cancel(window);
+                state.unavailable = true;
                 items.clear();
-                message = state.error(stack::Error::Changed);
+                message = state.error(status);
                 filter();
                 return;
             }
@@ -928,6 +1066,9 @@ void Launcher::pageBy(int delta)
     const int pageIndex = current / grid.capacity();
     const int next = std::clamp(pageIndex + delta, 0, grid.pages(int(results.size())) - 1);
     if (next == pageIndex) return;
+#if defined(VITRA_L_STACKS)
+    stackPanel.pending.reset();
+#endif
     reselect = false;
     const bool focused = GetDlgCtrlID(GetFocus()) >= firstTile;
     display(next * grid.capacity());
@@ -1065,13 +1206,22 @@ void Launcher::editGrid(int action)
 
 void Launcher::command(int id)
 {
+    if (composing || !IsWindowVisible(GetDlgItem(window, id))) return;
     if (id >= firstTile && id < firstTile + grid.capacity()) {
         choose(current / grid.capacity() * grid.capacity() + id - firstTile);
     } else if (id == closeId) close(true);
     else if (id == prevId || id == nextId) pageBy(id == nextId ? 1 : -1);
     else if (id == categoryId && arranging()) editGrid(id);
+#if defined(VITRA_L_STACKS)
+    else if (id == replaceId) replaceRoot();
+#endif
     else if (id == primaryId || id == secondaryId) {
         if (arranging()) return editGrid(id);
+        if (page == Page::Search) {
+            if (id == secondaryId) changeScope(Scope::Files);
+            else changeScope(scope == Scope::Apps ? Scope::Settings : Scope::Apps);
+            return;
+        }
         auto next = library;
         if (page == Page::Recent) {
             if (id == primaryId) next.tracking = !next.tracking;
@@ -1168,8 +1318,8 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
     }
     if (w == VK_NEXT || w == VK_PRIOR) { pageBy(w == VK_NEXT ? 1 : -1); return true; }
     if (w == VK_BACK && (child != search || !GetWindowTextLengthW(search)) &&
-        page == Page::Folders && !trail.empty()) {
-        command(primaryId);
+        browsing() && !trail.empty()) {
+        command(scope == Scope::Files ? secondaryId : primaryId);
         return true;
     }
     if (w < VK_LEFT || w > VK_DOWN || results.empty()) return false;
@@ -1181,6 +1331,9 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
     const int next = grid.move(current, int(results.size()), (w == VK_RIGHT) - (w == VK_LEFT),
                                 (w == VK_DOWN) - (w == VK_UP));
     if (next != current || reselect) {
+#if defined(VITRA_L_STACKS)
+        stackPanel.pending.reset();
+#endif
         reselect = false;
         display(next);
     }
@@ -1225,7 +1378,13 @@ bool Launcher::gridMouse(HWND child, UINT msg, WPARAM w, LPARAM l)
 LRESULT CALLBACK Launcher::childProc(HWND child, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data)
 {
     auto& panel = *reinterpret_cast<Launcher*>(data);
-    if (child == panel.search && msg == WM_IME_STARTCOMPOSITION) panel.composing = true;
+    if (child == panel.search && msg == WM_IME_STARTCOMPOSITION) {
+        panel.composing = true;
+#if defined(VITRA_L_STACKS)
+        panel.stackPanel.pending.reset();
+#endif
+        cancelTilePress(panel.window);
+    }
     if (child == panel.search && msg == WM_IME_ENDCOMPOSITION) {
         const auto result = DefSubclassProc(child, msg, w, l);
         panel.composing = false;
@@ -1243,6 +1402,9 @@ LRESULT CALLBACK Launcher::childProc(HWND child, UINT msg, WPARAM w, LPARAM l, U
         if (panel.renaming) return DefSubclassProc(child, msg, w, l);
         const auto index = panel.current / panel.grid.capacity() * panel.grid.capacity() + GetDlgCtrlID(child) - firstTile;
         if (index != panel.current && index < int(panel.results.size())) {
+#if defined(VITRA_L_STACKS)
+            panel.stackPanel.pending.reset();
+#endif
             const int previous = panel.current;
             panel.current = index;
             InvalidateRect(GetDlgItem(panel.window, firstTile + previous % panel.grid.capacity()), nullptr, FALSE);

@@ -126,6 +126,16 @@ void models(const fs::path& root)
     profile.recent.clear();
     require(profile.save(root), "clear history");
     require(decoded->remember(L"must-not-persist") && !decoded->save(root), "stale revision restored history");
+    const auto old = profile.folders[0];
+    const auto child = (root / L"child").native();
+    auto candidate = profile;
+    require(!candidate.replaceFolder(old, old) && !candidate.replaceFolder(old, L"C:\\") &&
+            !candidate.replaceFolder(L"stale", child) && candidate.folders == profile.folders,
+            "invalid root replacement changed library");
+    require(decoded->replaceFolder(old, child) && !decoded->save(root), "stale root replacement");
+    auto unchanged = Library::load(root);
+    require(unchanged && unchanged->folders == profile.folders && !unchanged->tracking &&
+            unchanged->recent.empty(), "root conflict restored history or changed scope");
     const auto good = root / L"launcher.v1.good";
     fs::rename(fixtureFile, good);
     std::ofstream(fixtureFile, std::ios::binary | std::ios::trunc) << "invalid";
@@ -291,8 +301,19 @@ struct Owner {
     Launcher panel;
     std::optional<AppEntry> result;
     std::optional<AppEntry> icon;
+    std::optional<launcher::SettingsPage> page;
+    int requests{};
+    bool invalid{};
     static LRESULT CALLBACK proc(HWND window, UINT msg, WPARAM w, LPARAM l)
     {
+        if (msg == Launcher::settingsRequested) {
+            auto owner = reinterpret_cast<Owner*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+            ++owner->requests;
+            owner->page = owner->panel.takeSettings();
+            owner->invalid |= w || l || owner->panel.visible() || !owner->page ||
+                              owner->panel.takeSettings().has_value() || owner->panel.take().has_value();
+            return 0;
+        }
         if (msg == Launcher::selected || msg == Launcher::customizeIcon) {
             auto owner = reinterpret_cast<Owner*>(GetWindowLongPtrW(window, GWLP_USERDATA));
             (msg == Launcher::selected ? owner->result : owner->icon) = owner->panel.take();
@@ -301,6 +322,58 @@ struct Owner {
         return DefWindowProcW(window, msg, w, l);
     }
 };
+
+void settingControls(Owner& owner)
+{
+    static_assert(Launcher::settingsRequested == WM_APP + 75);
+    using launcher::SettingsPage;
+    auto& panel = owner.panel;
+    const auto hwnd = panel.handle();
+    const auto search = GetDlgItem(hwnd, 101);
+    const auto button = [&](int id) { SendDlgItemMessageW(hwnd, id, BM_CLICK, 0, 0); };
+    const auto press = [&](WPARAM w) { SendMessageW(search, WM_KEYDOWN, w, 0); };
+    const std::vector<AppEntry> apps{{L"材质设置", launcher::builtin(1)}};
+    require(panel.show(Launcher::Page::Search, 1.f, apps, true), "setting scope");
+    SetWindowTextW(search, L"材质");
+    button(103);
+    SendMessageW(search, WM_IME_STARTCOMPOSITION, 0, 0);
+    SetWindowTextW(search, L"Dock");
+    panel.update(apps);
+    press(VK_RETURN);
+    button(110);
+    SendMessageW(search, WM_IME_ENDCOMPOSITION, 0, 0);
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 1LL << 30);
+    press(VK_F8);
+    require(panel.visible() && !owner.requests && !owner.icon && !owner.result, "IME or customization routed");
+    for (auto input : {L"ms-settings:display", L"C:\\Dock.exe", L"Dock --start", L"=1+1"}) {
+        SetWindowTextW(search, input);
+        press(VK_RETURN);
+        button(110);
+        require(panel.visible() && !owner.requests && !owner.result, "untrusted settings input");
+    }
+    SetWindowTextW(search, L"材质");
+    const auto tile = GetDlgItem(hwnd, 110);
+    SendMessageW(tile, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+    SetWindowTextW(search, L"DOCK");
+    SendMessageW(tile, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+    require(panel.visible() && !owner.requests, "stale click routed a different settings page");
+    press(VK_RETURN);
+    require(!panel.visible() && owner.page == SettingsPage::Dock && !owner.invalid &&
+            owner.requests == 1 && !panel.takeSettings() && !owner.result, "synchronous single consumption");
+    button(110);
+    require(owner.requests == 1 && panel.show(Launcher::Page::Search, 1.f, apps, false), "replay after close");
+    button(103);
+    button(110);
+    require(!owner.invalid && owner.requests == 2 && owner.page == SettingsPage::Material &&
+            !panel.takeSettings() && !owner.result, "material page dispatch");
+    require(panel.show(Launcher::Page::Search, 1.f, apps, false), "app scope");
+    SetWindowTextW(search, L"材质设置");
+    press(VK_RETURN);
+    require(owner.requests == 2 && owner.result && owner.result->source == apps.front().source,
+            "settings shadowed an app with the same label");
+    owner.result.reset();
+    std::puts("L5: typed settings, synchronous consume once, IME refresh, expired click and app isolation passed");
+}
 
 #if defined(VITRA_L_STACKS)
 // Exercise only a temporary root and owned HWNDs. No file is ever activated.
@@ -349,6 +422,23 @@ void streaming(Launcher& panel, const fs::path& root)
         require(!GetWindowTextLengthW(search), "parent identity check and descent");
     };
 
+    require(panel.show(Launcher::Page::Folders, 1.f, {}, false), "verify stale selection");
+    press(VK_RETURN);
+    SetWindowTextW(search, L"child");
+    wait(L"child");
+    press(VK_RETURN);
+    // Return to the identical visible name before pumping the worker. A
+    // matching label or request alone must never resurrect the old selection.
+    SetWindowTextW(search, L"visible");
+    SetWindowTextW(search, L"child");
+    const auto settle = GetTickCount64() + 250;
+    do {
+        MSG msg{};
+        while (PeekMessageW(&msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE)) DispatchMessageW(&msg);
+        Sleep(2);
+    } while (GetTickCount64() < settle);
+    require(GetWindowTextLengthW(search) == 5, "changed query replayed pending descent");
+    press(VK_ESCAPE);
     open();
     press(VK_ESCAPE);
     require(!panel.visible(), "cancel while reading");
@@ -371,6 +461,79 @@ void streaming(Launcher& panel, const fs::path& root)
     press(VK_ESCAPE);
     require(!panel.visible() && fs::exists(child / L"项目1000.txt"), "back or dismiss deleted an item");
     std::puts("L3: real S2 reader, close/reopen, 513/1000, filter, keyboard paging and return passed");
+
+    const auto button = [&](int id) { SendDlgItemMessageW(hwnd, id, BM_CLICK, 0, 0); };
+    const auto selectRoot = [&](const wchar_t* query) {
+        require(panel.show(Launcher::Page::Search, 1.f, {{L"visible.txt", launcher::builtin(1)}}, true),
+                "open filename scope");
+        SetWindowTextW(search, query);
+        button(104);
+        press(VK_RETURN);
+        panel.update({{L"visible.txt", launcher::builtin(2)}});
+    };
+    selectRoot(L"VISIBLE.TXT");
+    wait(L"visible.txt");
+    press(VK_F8);
+    for (auto text : {L"child", L"项目513.txt", L"\\visible.txt", L"secret.txt"}) {
+        SetWindowTextW(search, text);
+        require(panel.visible() && !IsWindowVisible(GetDlgItem(hwnd, 110)),
+                "folder, descendant, path or hidden item leaked into name-only results");
+    }
+    press(VK_ESCAPE);
+    auto profile = launcher::Library::load(root);
+    require(profile && profile->folders.size() == 1, "owned scope");
+    const auto original = profile->folders.front();
+    const auto missing = root / L"offline";
+    require(fs::create_directory(missing) && profile->replaceFolder(original, missing.native()) &&
+            profile->save(root) && fs::remove(missing), "disconnected fixture");
+    const auto offline = profile->folders.front();
+    selectRoot(L"");
+    const auto deadline = GetTickCount64() + 6000;
+    while (!IsWindowVisible(GetDlgItem(hwnd, 108)) && GetTickCount64() < deadline) {
+        MSG msg{};
+        while (PeekMessageW(&msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE)) DispatchMessageW(&msg);
+        Sleep(2);
+    }
+    require(IsWindowVisible(GetDlgItem(hwnd, 108)), "missing stack has no repair action");
+    press(VK_ESCAPE);
+    auto persisted = launcher::Library::load(root);
+    require(persisted && persisted->folders.front() == offline && persisted->replaceFolder(offline, child.native()) &&
+            persisted->save(root), "reference retained until explicit replacement");
+    selectRoot(L"项目1000.txt");
+    press(VK_ESCAPE);
+    selectRoot(L"项目1000.txt");
+    wait(L"项目1000.txt");
+    SendMessageW(search, WM_IME_STARTCOMPOSITION, 0, 0);
+    SetWindowTextW(search, L"项目513.txt");
+    press(VK_RETURN);
+    SendMessageW(search, WM_IME_ENDCOMPOSITION, 0, 0);
+    wait(L"项目513.txt");
+    require(panel.visible() && GetFocus() == search, "file IME or publication stole focus");
+    button(104);
+    require(!IsWindowVisible(GetDlgItem(hwnd, 108)), "old error survived scope switch");
+    press(VK_ESCAPE);
+
+    // Use the same worker as a real selection, with no Explorer callback.
+    launcher::StackPanel probe;
+    stack::Reader reader;
+    const auto dir = persisted->folders.front();
+    const auto request = reader.open(dir);
+    const auto until = GetTickCount64() + 6000;
+    while (!(probe.view.snapshot = reader.take(request)) && GetTickCount64() < until) Sleep(2);
+    require(probe.view.snapshot && probe.view.snapshot->error == stack::Error::None, "private directory identity");
+    const AppEntry file{L"项目513.txt", dir + L"\\项目513.txt"};
+    require(!probe.verify(hwnd, file, true, true) && !probe.verify(hwnd, {file.label, original}, false, true) &&
+            probe.verify(hwnd, file, false, true), "reject folders and foreign paths before S5");
+    const auto verified = probe.check.get();
+    constexpr bool hasS5 = launcher::CanValidateFile<stack::Batch, stack::Entry>;
+    require(hasS5 ? verified == stack::Error::None : verified == stack::Error::Invalid,
+            "file result must require S5 validation");
+    probe.cancel(hwnd);
+    reader.cancel();
+    require(!probe.pending && persisted->replaceFolder(dir, original) && persisted->save(root),
+            "file search wrote preferences or retained selection");
+    std::puts(hasS5 ? "L5: S5 file validation passed" : "L5: no S5, file reveal refused");
+    std::puts("L5: name-only scope, offline repair, 1000 files, close/reopen and IME passed");
 }
 #endif
 
@@ -447,6 +610,7 @@ void controls(const fs::path& root)
     owner.result.reset();
     organize(panel);
     require(!owner.result, "grid edit must never send a launch request");
+    settingControls(owner);
     require(panel.show(Launcher::Page::Folders, 1.f, {}, false), "show folder stacks");
     SendDlgItemMessageW(panel.handle(), 110, BM_CLICK, 0, 0);
     require(panel.visible() && !owner.result, "stack click browses without launching");
@@ -454,7 +618,7 @@ void controls(const fs::path& root)
     require(!panel.visible(), "escape dismisses panel");
 #if defined(VITRA_L_STACKS)
     streaming(panel, root);
-    require(!owner.result, "browsing sent a launch request");
+    require(!owner.result && !owner.icon && owner.requests == 2, "browsing sent another action");
 #endif
     require(panel.show(Launcher::Page::Recent, 1.f, apps, false), "show history");
     SendDlgItemMessageW(panel.handle(), 103, BM_CLICK, 0, 0);

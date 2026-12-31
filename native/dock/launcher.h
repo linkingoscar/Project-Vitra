@@ -18,6 +18,7 @@ namespace vitra::dock {
 
 namespace launcher {
 enum class Page { Grid, Search, Folders, Recent };
+enum class SettingsPage { Material, Dock };
 
 struct Grid {
     int columns, rows;
@@ -35,6 +36,7 @@ struct Library {
     std::wstring pictures;
     bool remember(const std::wstring& key);
     bool addFolder(std::wstring path);
+    bool replaceFolder(const std::wstring& expected, std::wstring path);
     bool save(const std::filesystem::path& directory);
     static std::optional<Library> load(const std::filesystem::path& directory);
 
@@ -66,6 +68,7 @@ class Launcher {
 public:
     static constexpr UINT selected = WM_APP + 58;
     static constexpr UINT customizeIcon = WM_APP + 62;
+    static constexpr UINT settingsRequested = WM_APP + 75;
     using Page = launcher::Page;
     ~Launcher();
     bool create(HWND parent, std::filesystem::path profile);
@@ -87,6 +90,7 @@ public:
     const IconPack& pack() const { return pictures; }
     bool remember(const std::wstring& source);
     std::optional<AppEntry> take() { return std::exchange(choice, std::nullopt); }
+    std::optional<launcher::SettingsPage> takeSettings() { return std::exchange(setting, std::nullopt); }
 
 private:
     HWND owner{}, window{}, search{};
@@ -110,12 +114,18 @@ private:
     void filterItems();
     std::filesystem::path directory;
     std::optional<AppEntry> choice;
+    std::optional<launcher::SettingsPage> setting;
+    enum class Scope { Apps, Settings, Files };
+    Scope scope{};
+    bool browsing() const { return page == Page::Folders || scope == Scope::Files; }
+    void changeScope(Scope next);
     Page page{};
     launcher::Grid grid{1, 1};
 #if defined(VITRA_L_STACKS)
     launcher::Grid defaultGrid{1, 1};
     launcher::StackPanel stackPanel;
     void readStack();
+    void replaceRoot();
 #endif
     std::vector<AppEntry> catalog, items;
     std::vector<size_t> results;
