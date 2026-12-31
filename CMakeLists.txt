@@ -115,6 +115,7 @@ if(BUILD_TESTING)
         target_link_libraries(vitra_${test} PRIVATE vitra_scene)
     endforeach()
     add_dependencies(vitra_demo_window VitraGlassDemo)
+    target_link_libraries(vitra_dock_preview PRIVATE advapi32)
     target_link_libraries(vitra_demo_preview PRIVATE vitra_desktop)
     add_test(NAME demo.geometry COMMAND vitra_geometry)
     add_test(NAME demo.preview COMMAND vitra_demo_preview)
@@ -189,6 +190,14 @@ if(BUILD_TESTING)
         "${CMAKE_BINARY_DIR}/material-preview.bmp"
         "${CMAKE_BINARY_DIR}/settings-preview.bmp")
     set_tests_properties(material.window PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+    add_test(NAME desktop.recovery COMMAND vitra_material_window
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe" --recovery)
+    set_tests_properties(desktop.recovery PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
+    add_executable(vitra_perf tests/perf.cpp)
+    target_link_libraries(vitra_perf PRIVATE vitra_modules psapi dxgi version)
+    add_test(NAME dock.performance COMMAND vitra_perf
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe" --smoke)
+    set_tests_properties(dock.performance PROPERTIES RUN_SERIAL TRUE TIMEOUT 65)
     set_tests_properties(desktop.wgc_window PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
     set_tests_properties(demo.window demo.composition desktop.window desktop.wgc_window host.protocol
         PROPERTIES RUN_SERIAL TRUE)

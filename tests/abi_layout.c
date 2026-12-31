@@ -13,7 +13,9 @@
 #define CHECK_OFFSET(type, field, offset) \
     VG_ASSERT(offsetof(type, field) == (offset), #type "." #field " offset")
 
-VG_ASSERT(VG_ABI_VERSION == 0x00010000u, "ABI version");
+VG_ASSERT(VG_ABI_VERSION == 0x00020000u, "ABI version");
+VG_ASSERT(sizeof(VgDockStyle) == 28, "VgDockStyle size");
+CHECK_OFFSET(VgDockStyle, theme, 24);
 
 VG_ASSERT(sizeof(VgCmd) == 72, "VgCmd size");
 VG_ASSERT(VG_ALIGNOF(VgCmd) == 8, "VgCmd alignment");

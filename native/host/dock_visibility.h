@@ -7,7 +7,6 @@
 struct DockVisibility {
     std::atomic<uint32_t> sample{VG_DOCK_BLOCKED};
     std::atomic<uint32_t> retractFor{};
-    std::atomic<bool> saveFailed{};
 
     uint32_t mode() const { return sample.load() & VG_DOCK_MODE; }
 

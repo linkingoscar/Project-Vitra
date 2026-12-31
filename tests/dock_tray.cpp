@@ -116,6 +116,12 @@ void run(HWND owner)
     expect({NIM_MODIFY}, "mode change should modify only once");
     require(shell.tip.find(L"清透玻璃") != std::wstring::npos && !(shell.flags & NIF_ICON),
             "tooltip changed the icon or retained the old mode");
+    tray.status(false, false, true);
+    tray.status(false, false, true);
+    expect({NIM_MODIFY}, "presentation duplicated tray updates");
+    tray.handle(recreated, 0, 0);
+    expect({NIM_ADD, NIM_SETVERSION}, "presentation lost after shell restart");
+    require(shell.tip.find(L"演示模式") != std::wstring::npos, "presentation tip missing after shell restart");
     shell.modify = false;
     tray.status(false, false);
     expect({NIM_MODIFY}, "missed transition to solid");

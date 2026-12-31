@@ -8,7 +8,9 @@
 
 namespace vitra::dock {
 
-enum class Action { Window, Pin, New, Apps, Browse, Index, Refresh, Select, Running, Clear, Frost, Pause, Focus, Quit, More, Previous, Visibility, Tray, Settings, MaterialEditor, UndoMaterial };
+enum class Action { Window, Pin, New, Apps, Browse, Index, Refresh, Select, Running, Clear, Frost, Pause,
+                    Focus, Quit, More, Previous, Visibility, Tray, Settings, MaterialEditor, UndoMaterial,
+                    Presentation, RetryGlass };
 struct Row {
     std::wstring text;
     Action action;
@@ -32,11 +34,11 @@ private:
     std::vector<Row> rows;
     menu_layout::List list;
     int pad{}, pressed{-1}, pointerY{-1};
-    bool highContrast{}, reduced{};
+    bool reduced{};
     std::wstring prefix;
     ULONGLONG typed{};
     HFONT font{};
-    void paint();
+    void paint(HDC dc, RECT r) const;
     void select(int index);
     void type(wchar_t key);
     void animate(bool moving);

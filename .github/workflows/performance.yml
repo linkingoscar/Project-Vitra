@@ -1,0 +1,61 @@
+name: Dock performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Windows synthetic Dock workload"
+        type: choice
+        options:
+          - three-hosted-rounds
+          - one-hosted-machine
+          - eight-hour-cloud-soak
+        default: three-hosted-rounds
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    # Never route a pull request to a dedicated machine. The optional long
+    # run requires a disposable, isolated Windows cloud runner with this label.
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    strategy:
+      fail-fast: false
+      matrix:
+        round: ${{ fromJSON(inputs.profile == 'three-hosted-rounds' && '[1,2,3]' || '[1]') }}
+    runs-on: ${{ inputs.profile == 'eight-hour-cloud-soak' && 'vitra-isolated-windows-cloud' || 'windows-2022' }}
+    timeout-minutes: ${{ inputs.profile == 'eight-hour-cloud-soak' && 540 || 100 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build the benchmark and the synthetic host only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python verify.py
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON "-DVITRA_SOURCE_REVISION=$env:GITHUB_SHA"
+          cmake --build build --config Release --target vitra_host vitra_res vitra_synthetic vitra_perf --parallel 4
+          $env:VITRA_NATIVE_DIR = (Resolve-Path build/Release).Path
+          $target = 'x86_64-pc-windows-msvc'
+          cargo build --release --locked -p vitra-app --bins --features synthetic --target $target --target-dir build/synthetic
+          Copy-Item "build/synthetic/$target/release/VitraDock.exe" build/Release/VitraDockSynthetic.exe
+      - name: Measure idle CPU, resident memory and overlay timing
+        shell: pwsh
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          $mode = switch ($env:PROFILE) {
+            'three-hosted-rounds' { '--round' }
+            'one-hosted-machine' { '--protocol' }
+            'eight-hour-cloud-soak' { '--soak' }
+            default { throw 'Unknown measurement profile' }
+          }
+          & ./build/Release/vitra_perf.exe ./build/Release/VitraDockSynthetic.exe $mode | Tee-Object -FilePath build/performance.txt
+          $code = $LASTEXITCODE
+          "### Synthetic Dock ($mode) at $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+          Get-Content -LiteralPath build/performance.txt | Where-Object { $_ -match '^Perf (environment|adapter|control|idle|hour|soak|synthetic|handles)' -or ($mode -ne '--soak' -and $_ -match '^Perf animation') } | ForEach-Object { "    $_" >> $env:GITHUB_STEP_SUMMARY }
+          exit $code

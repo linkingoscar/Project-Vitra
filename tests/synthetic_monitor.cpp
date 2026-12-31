@@ -3,11 +3,24 @@
 #include "backdrop.h"
 #include "desktop_prompt.h"
 #include "material_editor.h"
+#include "perf_observer.h"
+#include "theme.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <vector>
 
+// Linked instead of the production prompt. No Windows consent UI is driven.
+static bool recovering{};
+extern "C" uint32_t __cdecl vg_confirm_recovery(uint32_t dock)
+{
+    recovering = dock <= 1;
+    return recovering;
+}
+
 namespace vitra {
+static std::atomic<HWND> scriptedPanel{};
+bool scriptedFullscreen(HWND input) { return GetPropW(input, L"TestFullscreen") != nullptr; }
 
 // The desktop and other processes are never used as image sources. Render
 // the editor's own controls on its UI thread, keeping WDA exclusion active.
@@ -71,6 +84,8 @@ void observeMaterial(HWND input, float transparency)
 
 void observeStyle(HWND input, uint32_t iconDip)
 {
+    if (recovering) SetPropW(input, L"TestRecovery", input);
+    SetPropW(input, L"TestTheme", reinterpret_cast<HANDLE>(UINT_PTR(theme::mode()) + 1));
     const auto ticks = UINT_PTR(iconDip) + 1;
     if (reinterpret_cast<UINT_PTR>(GetPropW(input, L"TestPrintDockSettings")) == ticks) {
         RemovePropW(input, L"TestPrintDockSettings");
@@ -114,6 +129,11 @@ bool confirmCapture(HWND input)
     static UINT_PTR count{};
     ++count;
     SetPropW(input, L"TestConsentRequests", reinterpret_cast<HANDLE>(count));
+    wchar_t mode[2]{};
+    if (GetEnvironmentVariableW(L"VITRA_SYNTHETIC_RECOVERY", mode, 2) == 1 && mode[0] == '1') {
+        scriptedPanel = input;
+        return true;
+    }
     return count <= 2;
 }
 
@@ -159,7 +179,7 @@ MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR, int width, int 
     : state(std::make_unique<State>())
 {
     static int sessions = 0; // The second consent exercises an asynchronous Closed event.
-    state->lose = ++sessions == 2;
+    state->lose = ++sessions == 2 && !scriptedPanel.load();
     auto pixels = makeBackdrop(width, height, 1);
     const D3D11_TEXTURE2D_DESC desc{UINT(width), UINT(height), 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM,
                                     {1, 0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE};
@@ -169,7 +189,7 @@ MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR, int width, int 
     winrt::check_bool(state->ready.get());
     LARGE_INTEGER due{};
     due.QuadPart = -1;
-    winrt::check_bool(SetWaitableTimer(event(), &due, 0, nullptr, nullptr, FALSE));
+    winrt::check_bool(SetWaitableTimer(event(), &due, scriptedPanel.load() ? 40 : 0, nullptr, nullptr, FALSE));
 }
 
 MonitorCapture::~MonitorCapture() = default;
@@ -178,6 +198,14 @@ bool MonitorCapture::lost() const noexcept { return state->closed; }
 
 bool MonitorCapture::take(const Consumer& consume)
 {
+    if (const auto panel = scriptedPanel.load()) {
+        if (RemovePropW(panel, L"TestDeviceRemoved"))
+            throw winrt::hresult_error(DXGI_ERROR_DEVICE_REMOVED);
+        static std::atomic<UINT_PTR> reads{};
+        SetPropW(panel, L"TestFrameReads", reinterpret_cast<HANDLE>(++reads));
+        consume(state->texture.get(), {});
+        return true;
+    }
     if (state->delivered) {
         state->closed = true;
         throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);

@@ -17,7 +17,8 @@ public:
         MaterialPage = 2200, DockPage,
         IconSize = 2210, Spacing, Margin, Intensity,
         AlignCenter = 2220, AlignLeft, AlignRight,
-        Always = 2230, AutoHide, Avoid
+        Always = 2230, AutoHide, Avoid,
+        ThemeLight = 2240, ThemeDark, ThemeSystem
     };
 
     MaterialEditor() = default;
@@ -34,6 +35,8 @@ public:
     VgCmd value() const { return comparing ? original : draft; }
     VgDockStyle styleValue() const { return comparing ? savedStyle : draftStyle; }
     void finish(bool success);
+    void refreshTheme();
+    void setStatus(const wchar_t* message);
 
 private:
     HWND window{}, panel{};
@@ -46,7 +49,7 @@ private:
     float scale{1.f};
     VgCmd original{}, draft{}, preset{};
     VgDockStyle savedStyle{}, draftStyle{};
-    bool hasDock{}, live{}, dockPage{};
+    bool hasDock{}, live{}, dockPage{}, canvasDark{}, canvasContrast{};
     bool comparing{}, saving{}, confirming{};
 
     static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);

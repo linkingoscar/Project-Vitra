@@ -2,6 +2,7 @@
 // automate system dialogs. All settings live under a fresh test profile.
 #include "material_editor.h"
 #include <commctrl.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -70,13 +71,14 @@ struct Host {
     const wchar_t* panelClass;
     const wchar_t* surface;
 
-    Host(const wchar_t* path, bool dock) : panelClass(dock ? L"VitraDockPanel" : L"VitraDesktopPanel"),
+    Host(const wchar_t* path, bool dock, bool safe = false) : panelClass(dock ? L"VitraDockPanel" : L"VitraDesktopPanel"),
                                          surface(dock ? L"VitraDockSurface" : L"VitraDesktopSurface")
     {
         require(lstrcmpiW(fs::path(path).filename().c_str(),
                           dock ? L"VitraDockSynthetic.exe" : L"VitraGlassSynthetic.exe") == 0,
                 "expected a synthetic host");
         std::wstring command = L"\"" + std::wstring(path) + L"\"";
+        if (safe) command += L" --safe-mode";
         STARTUPINFOW startup{sizeof(STARTUPINFOW)};
         require(CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
                                &startup, &child) != FALSE, "synthetic startup failed");
@@ -174,6 +176,8 @@ struct Host {
         RECT rect{};
         MONITORINFO info{sizeof(info)};
         const int dpi = int(GetDpiForWindow(panel));
+        if (reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestTheme")) != UINT_PTR(customized ? 2 : 1))
+            return false;
         if (reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestDockIconSize")) != UINT_PTR(size + 1) ||
             !dpi || !GetWindowRect(panel, &rect) ||
             !GetMonitorInfoW(MonitorFromWindow(panel, MONITOR_DEFAULTTONEAREST), &info)) return false;
@@ -190,6 +194,12 @@ struct Host {
     void customize(HWND editor, bool print) const
     {
         send(GetDlgItem(editor, Editor::DockPage), BM_CLICK);
+        if (print) {
+            send(GetDlgItem(editor, Editor::ThemeSystem), BM_CLICK);
+            wait([&] { return reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestTheme")) == 3; },
+                 "system theme did not preview");
+        }
+        send(GetDlgItem(editor, Editor::ThemeDark), BM_CLICK);
         send(GetDlgItem(editor, Editor::AlignRight), BM_CLICK);
         slide(editor, Editor::Spacing, 20);
         slide(editor, Editor::Margin, 20);
@@ -299,9 +309,10 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
                    saved.find("\"transparency\": 0.625") != std::string::npos;
         }, "first Apply did not commit JSON and close the editor");
         if (dock) {
-            require(app.layout(true) && saved.find("\"version\": 2") != std::string::npos &&
+            require(app.layout(true) && saved.find("\"version\": 3") != std::string::npos &&
+                    saved.find("\"theme\": 1") != std::string::npos &&
                     saved.find("\"intensity\": 68") != std::string::npos &&
-                    saved.find("\"visibility\": 0") != std::string::npos, "Dock settings missing in v2");
+                    saved.find("\"visibility\": 0") != std::string::npos, "Dock settings missing in v3");
         }
 
         editor = app.open(first);
@@ -404,11 +415,132 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
     std::puts("Material preset isolation, dirty close, frost reset and startup selection passed");
 }
 
+// All fault flags are interpreted by tests/synthetic_monitor.cpp only.
+// Reuse the same process harness and settings editor as the transaction tests.
+void recovery(const wchar_t* exe, const fs::path& dir)
+{
+    require(fs::create_directory(dir) && SetEnvironmentVariableW(L"VITRA_SYNTHETIC_RECOVERY", L"1"),
+            "could not isolate recovery script");
+    const auto marker = dir / L"dock-startup.pending";
+    const auto config = dir / L"dock-materials.json";
+    const auto close = [](Host& app) {
+        post(app.panel, WM_CLOSE, 0);
+        DWORD code{};
+        require(WaitForSingleObject(app.child.hProcess, 5000) == WAIT_OBJECT_0 &&
+                GetExitCodeProcess(app.child.hProcess, &code) && !code, "recovery shutdown failed");
+    };
+    { std::ofstream(marker) << '2'; }
+    for (bool manual : {false, true}) {
+        Host app(exe, true, manual);
+        app.wait([&] {
+            app.panel = app.visible(app.panelClass);
+            return app.panel && GetPropW(app.panel, L"TestRecovery") && !fs::exists(marker);
+        }, "safe mode did not start through recovery");
+        const auto editor = app.open(0, true);
+        require(!app.visible(app.surface) && !GetPropW(app.panel, L"TestConsentRequests"),
+                "safe mode requested capture");
+        send(editor, WM_COMMAND, IDCANCEL);
+        close(app);
+    }
+    std::puts("Recovery: two failed starts and explicit safe mode stayed solid");
+
+    Host app(exe, true);
+    app.start(895);
+    HWND panel = app.panel;
+    const auto property = [&](const wchar_t* name) { return reinterpret_cast<UINT_PTR>(GetPropW(panel, name)); };
+    const auto stopped = [&] {
+        DWORD affinity{};
+        BYTE alpha{};
+        return !app.visible(app.surface) && GetLayeredWindowAttributes(panel, nullptr, &alpha, nullptr) &&
+               alpha == 255 && (!GetWindowDisplayAffinity(panel, &affinity) || affinity == WDA_NONE);
+    };
+    const auto resume = [&] {
+        auto approvals = property(L"TestConsentRequests");
+        post(panel, WM_KEYDOWN, VK_F5);
+        app.wait([&] { return app.showing(895) && property(L"TestConsentRequests") == approvals + 1; },
+                 "explicit retry did not obtain a fresh source");
+    };
+    const auto hold = [&](const wchar_t* name) {
+        require(SetPropW(panel, name, panel), "could not arm synthetic event");
+    };
+    auto editor = app.open(895);
+    app.customize(editor, false);
+    post(editor, WM_KEYDOWN, VK_F4);
+    app.wait([&] { return stopped() && !app.visible(Editor::className); }, "F4 did not retire the draft and source");
+    const auto reads = property(L"TestFrameReads");
+    require(reads && !fs::exists(config), "presentation saved a draft or lacked prior frames");
+    send(panel, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK);
+    send(panel, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK);
+    send(panel, WM_KEYDOWN, '1');
+    send(panel, WM_KEYDOWN, VK_F5);
+    const auto until = GetTickCount64() + 500;
+    app.wait([&] { return GetTickCount64() >= until; }, "could not observe presentation mode");
+    require(stopped() && reads == property(L"TestFrameReads") && property(L"TestConsentRequests") == 1,
+            "presentation read a frame or reopened a source");
+    send(panel, WM_KEYDOWN, VK_F4);
+    require(stopped(), "presentation exit did not stay solid");
+    resume();
+    std::puts("Recovery: presentation survived unlock, no new frame reads, explicit resume passed");
+
+    ULONGLONG slowest{};
+    for (int i = 0; i < 10; ++i) {
+        for (int event = 0; event < 5; ++event) {
+            const auto start = GetTickCount64();
+            const auto approvals = property(L"TestConsentRequests");
+            switch (event) {
+            case 0: hold(L"TestDeviceRemoved"); break;
+            case 1: send(panel, WM_POWERBROADCAST, PBT_APMSUSPEND); break;
+            case 2: send(panel, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK); break;
+            case 3: send(panel, WM_DISPLAYCHANGE, 32); break;
+            case 4: hold(L"TestFullscreen"); break;
+            }
+            app.wait([&] { return !app.visible(app.surface); }, "fault left old surface visible");
+            slowest = std::max(slowest, GetTickCount64() - start);
+            require(slowest <= 2000, "clearing old pixels exceeded 2 seconds");
+            app.wait(stopped, "session failed to retire after a blocker");
+            const auto stoppedReads = property(L"TestFrameReads");
+            const auto released = GetTickCount64();
+            if (event == 1) send(panel, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+            if (event == 2) send(panel, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK);
+            if (event == 4) RemovePropW(panel, L"TestFullscreen");
+            app.wait([&] { return IsWindowVisible(panel) && app.visible(L"VitraDockArt") && app.layout(false); },
+                     "solid Dock did not recover its committed position");
+            require(GetTickCount64() - released <= 2000 && stopped() && stoppedReads == property(L"TestFrameReads") &&
+                    approvals == property(L"TestConsentRequests"), "stale frame, delayed reveal or implicit consent");
+            resume();
+        }
+    }
+    std::printf("Recovery: device, sleep, lock, display and fullscreen x10, worst clear=%llu ms\n", slowest);
+    editor = app.open(895);
+    app.preview(editor, 625);
+    post(GetDlgItem(editor, Editor::Apply), BM_CLICK, 0);
+    app.wait([&] { return !app.visible(Editor::className) && !readProfile(config).empty(); }, "baseline save failed");
+    close(app);
+    const auto saved = readProfile(config);
+    for (int i = 0; i < 10; ++i) {
+        Host victim(exe, true);
+        victim.start(625);
+        auto edit = victim.open(625);
+        victim.preview(edit, 750);
+        require(TerminateProcess(victim.child.hProcess, 90) &&
+                WaitForSingleObject(victim.child.hProcess, 4000) == WAIT_OBJECT_0 &&
+                readProfile(config) == saved, "killed preview overwrote committed configuration");
+    }
+    Host finalApp(exe, true);
+    finalApp.start(625);
+    close(finalApp);
+    std::puts("Recovery: killed synthetic preview x10 preserved committed configuration");
+    fs::remove(config);
+    fs::remove(config.wstring() + L".bak");
+    fs::remove(config.wstring() + L".lock");
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv)
 {
-    if (argc != 5) return 2;
+    const bool recover = argc == 3 && !lstrcmpW(argv[2], L"--recovery");
+    if (argc != 5 && !recover) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
@@ -417,6 +549,12 @@ int wmain(int argc, wchar_t** argv)
         require(fs::create_directory(root) && SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()),
                 "could not isolate material profiles");
         const auto settings = root / L"Vitra";
+        if (recover) {
+            recovery(argv[1], settings);
+            fs::remove(settings);
+            fs::remove(root);
+            return 0;
+        }
         run(argv[1], true, settings, argv[3], argv[4]);
         std::puts("Unified settings: joint preview, layout rollback, visibility, restart and solid editing passed");
         std::puts("Dock material preview, compare, cancel, apply, undo, restart, failed save and stop passed");

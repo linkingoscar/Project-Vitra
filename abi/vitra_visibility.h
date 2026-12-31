@@ -13,9 +13,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-int32_t __cdecl vg_dock_visibility_init(VgHost *host, uint32_t mode);
 uint32_t __cdecl vg_dock_activity(VgHost *host);
-int32_t __cdecl vg_dock_visibility_reply(VgHost *host, uint32_t sample, uint32_t retract, uint32_t save_error);
+int32_t __cdecl vg_dock_visibility_reply(VgHost *host, uint32_t sample, uint32_t retract);
 #ifdef __cplusplus
 }
 #endif

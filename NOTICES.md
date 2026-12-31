@@ -105,6 +105,17 @@ src/config/codec.rs, src/dock/layout.rs and src/dock/preferences.rs inform
 the profile migration, geometry and deferred icon resizing during preview.
 The paths and pinned blobs are listed in third-party/modules.json.
 
+## E10 changes
+
+Project Vitra contributors adapted the Windows color preference and mixing
+logic from Lume Desktop, popup roles from Atrium Desktop and luminance and
+palette selection from Seelen UI in native/dock/theme.h. The settings shell,
+menus and Dock share that palette. The UI also uses Lume's DockSummonEdge
+at the work-area boundary. MacDock's temporary-file handling informs
+crates/vitra-app/src/dock.rs. The synthetic benchmark uses ZenDesktop CPU
+sampling. See third-party/modules.json for the corresponding source files,
+Git revisions and licenses. The benchmark is excluded from the portable apps.
+
 ## Rust dependencies
 
 These license texts accompany the versions locked in Cargo.lock.

@@ -19,6 +19,7 @@ constexpr UINT afterActivation = WM_APP + 43;
 constexpr UINT raiseIcons = WM_APP + 35;
 constexpr UINT indexReady = WM_APP + 37;
 constexpr UINT frameReady = WM_APP + 48;
+constexpr double minFrameSeconds = 1. / 90.;
 constexpr const wchar_t* apps[] = {
     L"文件资源管理器", L"Microsoft Edge", L"记事本", L"计算器", L"画图", L"设置", L"终端", L"任务管理器"
 };
@@ -319,13 +320,23 @@ bool Bar::draw()
     const int from = art.pressed, to = art.hovered;
     if (from >= 0 && from < count() && to >= 0 && to < count() && from != to &&
         pinned(art.tiles[from].app) && pinned(art.tiles[to].app)) {
-        // Preview without changing the IDs used by the drop or by cancellation.
-        auto preview = art;
-        auto moving = std::move(preview.tiles[from]);
-        preview.tiles.erase(preview.tiles.begin() + from);
-        preview.tiles.insert(preview.tiles.begin() + to, std::move(moving));
-        preview.pressed = to;
-        paintArt(pixels, size.cx, size.cy, dpi, preview);
+        // Paint the proposed order without allocating another row, copying
+        // labels or retaining icons. Restore before any layered-window call.
+        struct Preview {
+            Art& view;
+            int original;
+            void move(int dest)
+            {
+                auto first = view.tiles.begin();
+                const int source = view.pressed;
+                if (source < dest) std::rotate(first + source, first + source + 1, first + dest + 1);
+                else std::rotate(first + dest, first + source, first + source + 1);
+                view.pressed = dest;
+            }
+            ~Preview() { move(original); }
+        } preview{art, from};
+        preview.move(to);
+        paintArt(pixels, size.cx, size.cy, dpi, art);
     } else paintArt(pixels, size.cx, size.cy, dpi, art);
     POINT at{rect.left, rect.bottom - size.cy}, zero{};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
@@ -350,6 +361,7 @@ void Bar::hide(bool keepIcons)
     pageWheel.Reset();
     clock.Pause();
     animating = false;
+    tracking = false;
     menu.close();
     art.hovered = art.focused = art.pressed = -1;
     art.resetMotion();
@@ -374,7 +386,7 @@ void Bar::notice(const wchar_t* text)
 
 void Bar::status(bool live, bool frost, const wchar_t* message)
 {
-    tray.status(live, frost);
+    tray.status(live, frost, presenting);
     art.live = live;
     art.frost = frost;
     if (message) notice(message);
@@ -402,9 +414,10 @@ DWORD Bar::motionWait(DWORD idleWait)
             clockFailed = true;
         }
     }
-    // Lume queues one frame per display refresh. Only use a timer to recover
-    // from a stalled output or if the worker could not start.
-    const double interval = reduced ? 0. : clock.Running() ? 50. : 16.;
+    // VBlank, a new pointer sample and the UI wait share one paint budget.
+    // A virtual output may deliver ticks late or in pairs. Do not miss
+    // several refreshes waiting for another tick after a snapped reorder.
+    const double interval = reduced ? 0. : 1000. * minFrameSeconds;
     const auto now = lume::platform::windows::AnimationSeconds();
     const double elapsed = (now - frame) * 1000.;
     if (elapsed < interval) return std::min(idleWait, DWORD(std::ceil(interval - elapsed)));
@@ -419,14 +432,14 @@ void Bar::stepMotion(double now)
     animating = layout::advance(art, dpi, pointerX, (now - frame) * 1000., reduced);
     frame = now;
     if (!animating) clock.Pause();
-    if (art.motionChanged) draw();
+    if (art.motionChanged && draw()) observeDockFrame(input, art.pressed >= 0);
 }
 
 void Bar::motionPreference()
 {
     BOOL enabled{};
-    const bool next = !art.metrics.strength ||
-        !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled;
+    const bool next = !art.metrics.strength || (!scriptedDockMotion(input) &&
+        (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled));
     if (next == reduced) return;
     reduced = next;
     if (reduced) clock.Pause();
@@ -436,7 +449,9 @@ void Bar::motionPreference()
 void Bar::scheduleMotion()
 {
     if (animating) return;
-    frame = lume::platform::windows::AnimationSeconds();
+    // A snapped drag can settle on every sample. Keep the previous frame's
+    // timestamp and cap the integration step on the first frame after idle.
+    frame = std::max(frame, lume::platform::windows::AnimationSeconds() - .016);
     animating = true;
 }
 
@@ -500,9 +515,14 @@ void Bar::popup(std::vector<Row> rows, int index, std::optional<POINT> at)
 
 void Bar::settings(std::optional<POINT> at)
 {
+    const Row presentationRow{presenting ? L"✓ 退出演示模式     F4" : L"演示模式 · 停止采集     F4",
+                              Action::Presentation};
+    const Row retryRow{L"再试玻璃     F5", Action::RetryGlass};
     if (at) {
         auto shortcuts = organizer.quick();
         shortcuts.push_back({L"琉境设置…", Action::MaterialEditor});
+        shortcuts.push_back(presentationRow);
+        if (!presenting && !art.live) shortcuts.push_back(retryRow);
         shortcuts.push_back({L"完整 Dock 菜单…", Action::Settings});
         shortcuts.push_back({L"退出 Vitra Dock", Action::Quit});
         popup(std::move(shortcuts), count(), at);
@@ -511,6 +531,8 @@ void Bar::settings(std::optional<POINT> at)
     std::vector<Row> rows;
     if (start > 0) rows.push_back({L"上一页", Action::Previous});
     if (start + count() < int(scene.count)) rows.push_back({L"下一页", Action::More});
+    rows.push_back(presentationRow);
+    if (!presenting && !art.live) rows.push_back(retryRow);
     rows.push_back({L"琉境设置…     F2", Action::MaterialEditor});
     rows.push_back({L"撤销上次应用     F3", Action::UndoMaterial});
     rows.push_back({L"整理托盘…", Action::Tray});
@@ -630,6 +652,8 @@ void Bar::perform(Row row)
     case Action::Settings: settings(); break;
     case Action::MaterialEditor: PostMessageW(input, WM_KEYDOWN, VK_F2, 0); break;
     case Action::UndoMaterial: PostMessageW(input, WM_KEYDOWN, VK_F3, 0); break;
+    case Action::Presentation: PostMessageW(input, WM_KEYDOWN, VK_F4, 0); break;
+    case Action::RetryGlass: PostMessageW(input, WM_KEYDOWN, VK_F5, 0); break;
     case Action::Tray: {
         menu.chosen = {};
         auto rows = organizer.select(input, row.value);
@@ -731,7 +755,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             return 0;
         }
         const auto now = lume::platform::windows::AnimationSeconds();
-        if (now - frame >= 1. / 90.) stepMotion(now);
+        if (now - frame >= minFrameSeconds) stepMotion(now);
         return 0;
     }
     // Coalesce previously posted show/page requests until release. Display
@@ -823,12 +847,17 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return TRUE;
     case WM_MOUSEMOVE: {
-        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, input, 0};
-        TrackMouseEvent(&track);
+        // TME_LEAVE remains armed until the pointer leaves the client.
+        // Avoid submitting the same request on every high-rate mouse sample.
+        if (!tracking && !scriptedDockMotion(input)) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, input, 0};
+            tracking = TrackMouseEvent(&track) != FALSE;
+        }
         target(hit(l), -1, GET_X_LPARAM(l));
         return 0;
     }
     case WM_MOUSELEAVE:
+        tracking = false;
         pageWheel.Reset();
         target(-1, art.focused);
         return 0;
@@ -841,9 +870,11 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         pending.reset();
         if (GetForegroundWindow() != input) priorForeground = GetForegroundWindow();
         layout::setPressed(art, hit(l), reduced);
-        if (art.pressed < 0 || art.pressed >= count() || art.tiles[art.pressed].count < 2)
-            SetFocus(input);
-        SetCapture(input);
+        if (!scriptedDockMotion(input)) {
+            if (art.pressed < 0 || art.pressed >= count() || art.tiles[art.pressed].count < 2)
+                SetFocus(input);
+            SetCapture(input);
+        }
         target(art.pressed, -1, GET_X_LPARAM(l));
         scheduleMotion();
         draw();

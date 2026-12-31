@@ -50,6 +50,12 @@ fn check(code: i32) -> Result<(), i32> {
     }
 }
 
+/// Independent Win32 recovery prompt, before host or renderer creation.
+pub fn confirm_recovery(dock: bool) -> bool {
+    // SAFETY: a synchronous value-only call without pointers or a live host.
+    unsafe { ffi::vg_confirm_recovery(dock.into()) == 1 }
+}
+
 impl Host {
     pub fn create() -> Result<Self, i32> {
         damage::register();

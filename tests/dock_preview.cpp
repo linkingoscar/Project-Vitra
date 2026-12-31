@@ -3,6 +3,7 @@
 #include "backdrop.h"
 #include "layout.h"
 #include "lens.h"
+#include "theme.h"
 
 #include <algorithm>
 #include <cmath>
@@ -50,7 +51,7 @@ void glass(Lens& lens, ID3D11Texture2D* grid, const layout::Placement& p, Image&
     g.radiusDip = 27;
     g.panel = p.panel;
     const VgCmd clear{sizeof(VgCmd), VG_SYNC, 1, 1, VG_ALLOW, VG_CLEAR,
-                      .895f, .045f, 19.f, .84f, .17f, 27.f, 21.f, .5f, 0xadd6ff};
+                      .895f, .045f, 19.f, .84f, .17f, 27.f, 21.f, .5f, theme::glassTint(0xadd6ff)};
     require(lens.drawDesktop(g, Material::Clear, grid, clear), "glass present");
     const auto r = surfaceBounds(g);
     auto* target = lens.offscreen();
@@ -142,8 +143,12 @@ void run()
     require(after.top < before.top && after.right - after.left > before.right - before.left,
             "hover did not raise and enlarge the selected icon");
     require(adjacent.top > after.top && adjacent.top < before.top, "continuous wave missed neighbour");
+    theme::select(1);
+    require(theme::colors().contrast || theme::glassTint(0xadd6ff) == 0x10192fu, "dark glass tint was ignored");
     glass(lens, grid.get(), hover, output);
     icons(art, hover, output);
+    theme::select(0);
+    require(theme::colors().contrast || theme::glassTint(0xadd6ff) == 0xadd6ff, "light glass tint was not restored");
     save(output);
     std::puts("Dock at 125% DPI: WARP glass, alpha, resting and hover layouts passed");
 }

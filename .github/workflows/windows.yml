@@ -53,7 +53,7 @@ jobs:
   offscreen:
     name: MSVC x64 / WARP
     runs-on: windows-2022
-    timeout-minutes: 12
+    timeout-minutes: 18
     defaults:
       run:
         shell: pwsh

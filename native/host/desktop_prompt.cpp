@@ -1,7 +1,21 @@
 #include "desktop_prompt.h"
+#include "vitra_glass.h"
 #include <shobjidl.h>
 #include <wrl/client.h>
 
+extern "C" uint32_t __cdecl vg_confirm_recovery(uint32_t dock)
+{
+    if (dock > 1) return 0;
+    return MessageBoxW(nullptr,
+        L"琉境已进入安全模式。当前未启动图形引擎，也未采集桌面。\n\n"
+        L"是否以纯色模式启动？将优先读取有效配置或备份，保留原有文件。选择“否”退出。",
+        dock ? L"琉境 Dock · 安全恢复" : L"琉境 Glass · 安全恢复",
+        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES;
+}
+
+bool vitra::scriptedDockMotion(HWND) { return false; }
+bool vitra::scriptedFullscreen(HWND) { return false; }
+void vitra::observeDockFrame(HWND, bool) {}
 void vitra::observeDock(HWND, uint64_t, uint32_t, bool, uint64_t) {}
 void vitra::observeMaterial(HWND, float) {}
 void vitra::observeStyle(HWND, uint32_t) {}

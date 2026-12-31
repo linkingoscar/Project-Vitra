@@ -1,6 +1,7 @@
 #pragma once
 
 // Shared drawing primitives for the Dock glyphs and the settings surface.
+#include "theme.h"
 #include <algorithm>
 #include <windows.h>
 #include <objidl.h>
@@ -15,14 +16,9 @@ using namespace Gdiplus;
 
 // GDI uses COLORREF, while GDI+ brushes take ARGB. Keep the color
 // definition shared between the menu, icon labels and settings surface.
-namespace palette {
-inline constexpr COLORREF text = RGB(25, 41, 75), accent = RGB(42, 74, 180);
-inline constexpr COLORREF mist = RGB(238, 244, 255), selection = RGB(213, 227, 255);
-inline constexpr COLORREF outline = RGB(174, 197, 237), destructive = RGB(164, 40, 58);
 inline Color brush(COLORREF c, BYTE opacity = 255)
 {
     return Color(opacity, GetRValue(c), GetGValue(c), GetBValue(c));
-}
 }
 
 inline Color ink(unsigned rgb, unsigned opacity = 255)
@@ -45,9 +41,9 @@ inline void box(Graphics& g, RectF r, float radius, Color top, Color bottom)
 {
     GraphicsPath shape;
     roundPath(shape, r, radius);
-    LinearGradientBrush brush(PointF(r.X, r.Y - 1), PointF(r.X + r.Width * 0.23f, r.GetBottom() + 1), top, bottom);
-    brush.SetWrapMode(WrapModeTileFlipXY);
-    g.FillPath(&brush, &shape);
+    LinearGradientBrush fill(PointF(r.X, r.Y - 1), PointF(r.X + r.Width * 0.23f, r.GetBottom() + 1), top, bottom);
+    fill.SetWrapMode(WrapModeTileFlipXY);
+    g.FillPath(&fill, &shape);
 }
 
 inline void edge(Graphics& g, RectF r, float radius, Color color, float weight)
@@ -60,8 +56,8 @@ inline void edge(Graphics& g, RectF r, float radius, Color color, float weight)
 
 inline void disc(Graphics& g, float x, float y, float radius, Color color)
 {
-    SolidBrush brush(color);
-    g.FillEllipse(&brush, RectF(x - radius, y - radius, radius * 2, radius * 2));
+    SolidBrush fill(color);
+    g.FillEllipse(&fill, RectF(x - radius, y - radius, radius * 2, radius * 2));
 }
 
 inline void line(Graphics& g, float x, float y, float u, float v, float weight, Color color)

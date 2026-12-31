@@ -75,7 +75,7 @@ constexpr Slider sliders[]{
     {L"图标大小", &VgDockStyle::icon_dip, 32, 64, 1},
     {L"图标间距", &VgDockStyle::spacing, 8, 28, 2},
     {L"底部距离", &VgDockStyle::margin, 4, 48, 3},
-    {L"动画强度", &VgDockStyle::intensity, 0, 100, 4},
+    {L"动画强度", &VgDockStyle::intensity, 0, 100, 5},
 };
 constexpr int sliderCount = static_cast<int>(std::size(sliders));
 static_assert(Editor::Intensity - Editor::IconSize + 1 == sliderCount);
@@ -85,13 +85,6 @@ template<class... Fields>
 void resetFields(VgDockStyle& next, Fields... fields)
 {
     ((next.*fields = dockDefaults.*fields), ...);
-}
-
-bool highContrast()
-{
-    HIGHCONTRASTW contrast{sizeof(contrast)};
-    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
-           (contrast.dwFlags & HCF_HIGHCONTRASTON);
 }
 
 void setText(HWND parent, int id, PCWSTR text)
@@ -216,6 +209,9 @@ bool MaterialEditor::createControls()
         if (!label(Alignment, L"对齐方式") || !choice(AlignCenter, {L"居中", L"靠左", L"靠右"})) return false;
         for (int i = 0; i < sliderCount; ++i) {
             const auto& s = sliders[i];
+            if (IconSize + i == Intensity &&
+                (!label(Appearance, L"外观主题") || !choice(ThemeLight, {L"琉光", L"夜幕", L"跟随系统"})))
+                return false;
             if (!slider(IconSize + i, count + i, s.label, s.minValue, s.maxValue)) return false;
         }
         if (!label(Visibility, L"自动隐藏") || !choice(Always, {L"始终显示", L"自动隐藏", L"最大化时隐藏"})) return false;
@@ -284,21 +280,23 @@ void MaterialEditor::layout(UINT dpi, const RECT* suggested)
     place(GroupA, left + 4, 68, 410, 24, heading);
     place(GroupB, left + 4, rowTop(dockPage ? 4 : 3, dockPage) - 32, 410, 24, heading);
     const auto placeSlider = [&](int id, int index, int row, bool dock) {
-        const int top = rowTop(row, dock);
-        place(Label + index, left + 19, top + 6, 101, 36);
-        place(id, 330, top + 6, 276, 36);
-        place(Reading + index, 610, top + 6, 84, 36);
+        const int top = rowTop(row, dock) + (rowHeight(dock) - 36) / 2;
+        place(Label + index, left + 19, top, 101, 36);
+        place(id, 330, top, 276, 36);
+        place(Reading + index, 610, top, 84, 36);
     };
     for (int i = 0; i < count; ++i) placeSlider(Transparency + i, i, i, false);
     if (hasDock) {
         for (int i = 0; i < sliderCount; ++i)
             placeSlider(IconSize + i, count + i, sliders[i].row, true);
-        place(Alignment, left + 19, rowTop(0, true) + 6, 101, 36);
-        place(Visibility, left + 19, rowTop(5, true) + 6, 101, 36);
-        for (int i = 0; i < 3; ++i) {
-            place(AlignCenter + i, 338 + i * 119, rowTop(0, true) + 8, 118, 32);
-            place(Always + i, 338 + i * 119, rowTop(5, true) + 8, 118, 32);
-        }
+        const auto choice = [&](int label, int first, int row) {
+            const int top = rowTop(row, true) + (rowHeight(true) - 36) / 2;
+            place(label, left + 19, top, 101, 36);
+            for (int i = 0; i < 3; ++i) place(first + i, 338 + i * 119, top + 2, 118, 32);
+        };
+        choice(Alignment, AlignCenter, 0);
+        choice(Appearance, ThemeLight, 4);
+        choice(Visibility, Always, 6);
     }
     place(Feedback, left + 3, 440, right - left - 4, 32, captionFont);
     place(Reset, left, 492, 94, 40);
@@ -319,14 +317,33 @@ void MaterialEditor::releaseCanvas()
     prior = nullptr;
 }
 
+void MaterialEditor::refreshTheme()
+{
+    if (window && body && (canvasDark != theme::dark() || canvasContrast != theme::colors().contrast))
+        makeCanvas();
+}
+
+void MaterialEditor::setStatus(const wchar_t* message)
+{
+    if (window && !live && !saving && !confirming && !dirty() && message && *message)
+        setText(window, Feedback, message);
+}
+
 void MaterialEditor::makeCanvas()
 {
     releaseCanvas();
-    const COLORREF tint = highContrast() ? DWMWA_COLOR_DEFAULT : RGB(227, 242, 255);
+    const auto& c = theme::colors();
+    canvasDark = c.dim;
+    canvasContrast = c.contrast;
+    const BOOL darkTitle = canvasDark && !canvasContrast;
+    const COLORREF tint = canvasContrast ? DWMWA_COLOR_DEFAULT : c.panel;
+    const COLORREF titleColor = canvasContrast ? DWMWA_COLOR_DEFAULT : c.text;
+    DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkTitle, sizeof(darkTitle));
+    DwmSetWindowAttribute(window, DWMWA_TEXT_COLOR, &titleColor, sizeof(titleColor));
     DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR, &tint, sizeof(tint));
     RECT r{};
     GetClientRect(window, &r);
-    if (graphics && !highContrast() && r.right > 0 && r.bottom > 0) {
+    if (graphics && !canvasContrast && r.right > 0 && r.bottom > 0) {
         HDC screen = GetDC(window);
         if (screen) {
             background = CreateCompatibleDC(screen);
@@ -366,10 +383,12 @@ void MaterialEditor::paintControl(HWND control, HDC target) const
     const bool focus = control == GetFocus() && !(SendMessageW(window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
     const bool hot = control == hovered && IsWindowEnabled(control);
     const bool nav = id == MaterialPage || id == DockPage;
-    const bool selectable = nav || id == Compare || id == Apply || id == Reset || id == Cancel || id == Undo ||
+    const bool themeChoice = id >= ThemeLight && id <= ThemeSystem;
+    const bool selectable = nav || themeChoice || id == Compare || id == Apply || id == Reset || id == Cancel || id == Undo ||
                             (id >= AlignCenter && id <= AlignRight) || (id >= Always && id <= Avoid);
     const bool reading = id >= Reading && id < Reading + count + sliderCount;
-    COLORREF color = IsWindowEnabled(control) ? primary : muted;
+    const auto& c = theme::colors();
+    COLORREF color = IsWindowEnabled(control) ? c.text : c.muted;
     {
         Graphics g(dc);
         setup(g, scale);
@@ -377,12 +396,12 @@ void MaterialEditor::paintControl(HWND control, HDC target) const
         if (trackId(id)) slider(g, control, w, h, scale, hot);
         else if (selectable) color = button(g, control, id, w, h, hot);
         else if (id == PresetTag) {
-            box(g, {0, 0, w - 1, h - 1}, 11, ink(0xf8ffff), ink(0xd7eaff));
-            color = blue;
+            box(g, {0, 0, w - 1, h - 1}, 11, brush(c.card), brush(c.selection));
+            color = c.accent;
         } else if (id == Feedback || id == Product || id == Hint || id == GroupA || id == GroupB)
-            color = secondary;
-        else if (reading && IsWindowEnabled(control)) color = blue;
-        if (focus) edge(g, {1, 1, w - 2, h - 2}, 9, ink(0x244faf), 1.8f);
+            color = c.secondary;
+        else if (reading && IsWindowEnabled(control)) color = c.accent;
+        if (focus) edge(g, {1, 1, w - 2, h - 2}, 9, brush(c.accent), 1.8f);
     }
     if (!trackId(id)) {
         wchar_t text[128]{};
@@ -394,7 +413,10 @@ void MaterialEditor::paintControl(HWND control, HDC target) const
         UINT flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
         if (nav) r.left = LONG(48 * scale);
         else if (id == Compare) r.left = LONG(10 * scale);
-        else if (selectable || id == PresetTag) flags |= DT_CENTER;
+        else if (selectable || id == PresetTag) {
+            if (themeChoice) r.left = LONG(20 * scale);
+            flags |= DT_CENTER;
+        }
         else if (reading) flags |= DT_RIGHT;
         DrawTextW(dc, text, -1, &r, flags);
     }
@@ -431,7 +453,7 @@ void MaterialEditor::visit(bool showDock)
     dockPage = showDock;
     setText(window, Title, pages[dockPage ? 1 : 0].title);
     setText(window, GroupA, dockPage ? L"布局与图标" : L"基础调节");
-    setText(window, GroupB, dockPage ? L"动画与显示" : L"高级调节");
+    setText(window, GroupB, dockPage ? L"外观与动效" : L"高级调节");
     const auto show = [&](int id, bool visible) {
         ShowWindow(GetDlgItem(window, id), visible ? SW_SHOWNOACTIVATE : SW_HIDE);
     };
@@ -443,9 +465,11 @@ void MaterialEditor::visit(bool showDock)
     }
     if (hasDock) {
         show(Alignment, dockPage);
+        show(Appearance, dockPage);
         show(Visibility, dockPage);
         for (int i = 0; i < 3; ++i) {
             show(AlignCenter + i, dockPage);
+            show(ThemeLight + i, dockPage);
             show(Always + i, dockPage);
         }
         for (int i = 0; i < sliderCount; ++i) {
@@ -469,7 +493,8 @@ bool MaterialEditor::dirty() const
         if (draft.*row.field != original.*row.field) return true;
     for (const auto& s : sliders)
         if (draftStyle.*s.field != savedStyle.*s.field) return true;
-    return draftStyle.alignment != savedStyle.alignment || draftStyle.visibility != savedStyle.visibility;
+    return draftStyle.alignment != savedStyle.alignment || draftStyle.visibility != savedStyle.visibility ||
+           draftStyle.theme != savedStyle.theme;
 }
 
 void MaterialEditor::refresh()
@@ -510,8 +535,10 @@ void MaterialEditor::refresh()
         }
         for (int i = 0; i < 3; ++i) {
             enable(AlignCenter + i, !saving);
+            enable(ThemeLight + i, !saving);
             enable(Always + i, !saving);
             check(AlignCenter + i, draftStyle.alignment == uint32_t(i));
+            check(ThemeLight + i, draftStyle.theme == uint32_t(i));
             check(Always + i, draftStyle.visibility == uint32_t(i));
         }
     }
@@ -522,7 +549,7 @@ void MaterialEditor::refresh()
     const auto status = saving ? L"正在应用并保存…" :
         confirming ? L"放弃未应用的更改？再次关闭可放弃，继续调整可保留。" :
         comparing ? L"正在显示原效果，再次切换可继续预览。" :
-        dockPage ? L"布局和动画实时预览，自动隐藏在应用后生效。" :
+        dockPage ? L"主题、布局和动画可实时预览，自动隐藏在应用后生效。" :
         draft.preset == VG_FROST ? L"磨砂关闭折射与色散。双击参数名可还原单项。" :
                                    L"双击参数名或按 Delete 还原单项，Ctrl+Z 撤销编辑。";
     setText(window, Feedback, status);
@@ -560,8 +587,10 @@ void MaterialEditor::editSlider(int id, bool reset)
 void MaterialEditor::command(int id)
 {
     if (saving) return;
-    if (hasDock && dockPage && ((id >= AlignCenter && id <= AlignRight) || (id >= Always && id <= Avoid))) {
-        if (id >= Always) draftStyle.visibility = uint32_t(id - Always);
+    if (hasDock && dockPage && ((id >= AlignCenter && id <= AlignRight) || (id >= Always && id <= Avoid) ||
+                               (id >= ThemeLight && id <= ThemeSystem))) {
+        if (id >= ThemeLight) draftStyle.theme = uint32_t(id - ThemeLight);
+        else if (id >= Always) draftStyle.visibility = uint32_t(id - Always);
         else draftStyle.alignment = uint32_t(id - AlignCenter);
         preview();
         return;
@@ -576,7 +605,7 @@ void MaterialEditor::command(int id)
     case Reset:
         if (dockPage) {
             resetFields(draftStyle, &VgDockStyle::icon_dip, &VgDockStyle::alignment, &VgDockStyle::spacing,
-                        &VgDockStyle::margin, &VgDockStyle::intensity, &VgDockStyle::visibility);
+                        &VgDockStyle::margin, &VgDockStyle::intensity, &VgDockStyle::visibility, &VgDockStyle::theme);
         } else {
             for (const auto& row : rows) draft.*row.field = preset.*row.field;
             draft = effectiveProfile(draft);
@@ -622,8 +651,8 @@ bool MaterialEditor::route(MSG& msg)
 {
     if (!window || (msg.hwnd != window && !IsChild(window, msg.hwnd))) return false;
     if (msg.message == WM_KEYDOWN) {
-        if (msg.wParam == '3' && live) {
-            SendMessageW(panel, WM_KEYDOWN, '3', msg.lParam);
+        if ((msg.wParam == '3' && live) || msg.wParam == VK_F4) {
+            SendMessageW(panel, WM_KEYDOWN, msg.wParam, msg.lParam);
             return true;
         }
         if (msg.wParam == VK_ESCAPE || (msg.wParam == 'Z' && GetKeyState(VK_CONTROL) < 0)) {
@@ -707,7 +736,7 @@ LRESULT CALLBACK MaterialEditor::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         return 0;
     case WM_ERASEBKGND: return TRUE;
     case WM_SETTINGCHANGE: case WM_SYSCOLORCHANGE:
-        if (self->body) self->makeCanvas();
+        self->refreshTheme();
         break;
     case WM_DPICHANGED:
         self->layout(HIWORD(w), reinterpret_cast<RECT*>(l));
