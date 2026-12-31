@@ -19,6 +19,7 @@ constexpr UINT afterActivation = WM_APP + 43;
 constexpr UINT raiseIcons = WM_APP + 35;
 constexpr UINT indexReady = WM_APP + 37;
 constexpr UINT frameReady = WM_APP + 48;
+constexpr double minFrameSeconds = 1. / 90.;
 constexpr const wchar_t* apps[] = {
     L"文件资源管理器", L"Microsoft Edge", L"记事本", L"计算器", L"画图", L"设置", L"终端", L"任务管理器"
 };
@@ -413,9 +414,10 @@ DWORD Bar::motionWait(DWORD idleWait)
             clockFailed = true;
         }
     }
-    // Lume queues one frame per display refresh. Only use a timer to recover
-    // from a stalled output or if the worker could not start.
-    const double interval = reduced ? 0. : clock.Running() ? 50. : 16.;
+    // VBlank, a new pointer sample and the UI wait share one paint budget.
+    // A virtual output may deliver ticks late or in pairs. Do not miss
+    // several refreshes waiting for another tick after a snapped reorder.
+    const double interval = reduced ? 0. : 1000. * minFrameSeconds;
     const auto now = lume::platform::windows::AnimationSeconds();
     const double elapsed = (now - frame) * 1000.;
     if (elapsed < interval) return std::min(idleWait, DWORD(std::ceil(interval - elapsed)));
@@ -447,7 +449,9 @@ void Bar::motionPreference()
 void Bar::scheduleMotion()
 {
     if (animating) return;
-    frame = lume::platform::windows::AnimationSeconds();
+    // A snapped drag can settle on every sample. Keep the previous frame's
+    // timestamp and cap the integration step on the first frame after idle.
+    frame = std::max(frame, lume::platform::windows::AnimationSeconds() - .016);
     animating = true;
 }
 
@@ -751,7 +755,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             return 0;
         }
         const auto now = lume::platform::windows::AnimationSeconds();
-        if (now - frame >= 1. / 90.) stepMotion(now);
+        if (now - frame >= minFrameSeconds) stepMotion(now);
         return 0;
     }
     // Coalesce previously posted show/page requests until release. Display
