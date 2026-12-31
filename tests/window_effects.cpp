@@ -103,12 +103,14 @@ void windows()
     }
     require(popup && GetWindowDisplayAffinity(popup, &affinity) && affinity == WDA_EXCLUDEFROMCAPTURE,
             "preview leaked a non-excluded surface");
+    require(!effect.consumeSelection(source.token), "accepted an unsolicited window token");
     SendMessageW(popup, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(35, 35));
     SendMessageW(popup, WM_LBUTTONUP, 0, MAKELPARAM(35, 35));
     MSG msg{};
     require(PeekMessageW(&msg, input, WindowEffects::selected, WindowEffects::selected, PM_REMOVE) &&
             msg.wParam == source.token, "preview lost the validated activation token");
-    effect.tick();
+    require(!effect.consumeSelection(source.token + 1) && effect.consumeSelection(msg.wParam) &&
+            !effect.consumeSelection(msg.wParam), "mismatched or repeated selection accepted");
     require(!effect.active() && !IsWindow(popup), "selected preview was not released");
     require(effect.preview(input, {source}, tile, 0, 1), "reopen preview");
     ShowWindow(target, SW_HIDE);
@@ -120,7 +122,7 @@ void windows()
     DispatchMessageW(&msg);
     require(minimized == 1 && IsIconic(target), "command did not minimize the test window");
     effect.tick();
-    ShowWindow(target, SW_SHOWNOACTIVATE);
+    ShowWindow(target, SW_RESTORE);
     effect.tick();
     require(!effect.active() && minimized == 1, "restore did not cancel the flight");
     std::puts("DWM thumbnail, stale identities, activation, minimize and restore passed");

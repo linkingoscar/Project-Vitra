@@ -38,7 +38,11 @@ public:
     void status(bool live, bool frost, const wchar_t* message = nullptr);
     // pause() publishes status after cancelling and hiding the capture.
     // Never wait on Explorer before the local stop.
-    void presentation(bool active) { presenting = active; if (active) cancelEffects(); }
+    void presentation(bool active)
+    {
+        presenting = active;
+        if (active) { cancelEffects(); launcherPanel.close(); }
+    }
     bool protect(DWORD affinity);
     bool excluded() const;
     bool sync(bool poll);

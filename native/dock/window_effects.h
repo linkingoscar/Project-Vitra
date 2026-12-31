@@ -25,6 +25,7 @@ public:
     void close();
     bool preview(HWND input, const std::vector<IconSource>& sources, RECT tile, unsigned edge, float dpi);
     bool minimize(HWND input, IconSource source, RECT tile, unsigned edge, float dpi);
+    bool consumeSelection(WPARAM token);
     void tick();
     bool active() const { return state != nullptr; }
 

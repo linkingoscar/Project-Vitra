@@ -853,7 +853,8 @@ struct Panel {
         // outside its footprint. Never consume the taskbar's own pixels.
         const bool edge = tucked && known &&
             lume_dock::DockSummonEdge::AtEdge(local, display, side);
-        const bool nearby = demo || !known || edge || PtInRect(&zone, local) ||
+        const bool nearby = demo || (!live && session && !session->cancelled()) ||
+            !known || edge || PtInRect(&zone, local) ||
             GetTickCount64() < keepVisibleUntil || bar->interacting() || editor.visible() || finishing;
         const bool retract = host.activity((nearby ? VG_DOCK_NEAR : 0) |
                                             (maximized ? VG_DOCK_MAXIMIZED : 0));

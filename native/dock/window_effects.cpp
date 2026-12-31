@@ -91,7 +91,7 @@ struct WindowEffects::State {
     RECT tile{}, area{}, from{};
     unsigned edge{};
     bool flight{}, dismissed{};
-    int count{}, hot{-1}, pressed{-1}, pad{}, label{};
+    int count{}, hot{-1}, pressed{-1}, chosen{-1}, pad{}, label{};
     HFONT font{};
     ULONGLONG start{}, leftAt{}, lastCheck{}, flyingSince{};
     std::array<Card, 4> cards{};
@@ -303,12 +303,16 @@ struct WindowEffects::State {
             EndPaint(hwnd, &ps);
             return 0;
         }
-        if (!s->flight && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)) {
+        if (!s->flight && !s->dismissed && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)) {
             const int i = s->hit({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
             if (msg == WM_LBUTTONDOWN) s->pressed = i;
-            else if (i >= 0 && i == s->pressed && usable(s->input, s->cards[i].source)) {
-                s->dismissed = true;
-                PostMessageW(s->input, selected, WPARAM(s->cards[i].source.token), 0);
+            else {
+                if (i >= 0 && i == s->pressed && usable(s->input, s->cards[i].source)) {
+                    s->chosen = i;
+                    s->dismissed = true;
+                    PostMessageW(s->input, selected, WPARAM(s->cards[i].source.token), 0);
+                }
+                s->pressed = -1;
             }
             return 0;
         }
@@ -319,6 +323,17 @@ struct WindowEffects::State {
 WindowEffects::WindowEffects() = default;
 WindowEffects::~WindowEffects() = default;
 void WindowEffects::close() { state.reset(); }
+
+bool WindowEffects::consumeSelection(WPARAM token)
+{
+    // A posted message alone is not authority to activate a window. Consume
+    // only the click still attached to this exact thumbnail and Catalog ID.
+    if (!state || state->chosen < 0 || !excluded(state->popup)) return false;
+    const auto& source = state->cards[state->chosen].source;
+    if (source.token != token || !usable(state->input, source)) return false;
+    close();
+    return true;
+}
 
 bool WindowEffects::preview(HWND input, const std::vector<IconSource>& sources, RECT tile, unsigned edge, float dpi)
 {

@@ -250,7 +250,10 @@ bool Bar::sync(bool poll)
             const auto& item = scene.items[start + i];
             auto& tile = art.tiles[i];
             const bool active = (item.flags & 2) != 0;
-            dirty |= tile.count != item.count || tile.active != active;
+            if (active || !item.count) alerts.erase(item.app);
+            const bool attention = attentionFor(item);
+            dirty |= tile.count != item.count || tile.active != active || tile.attention != attention;
+            tile.attention = attention;
             tile.count = item.count;
             tile.active = active;
         }
@@ -914,7 +917,7 @@ void Bar::previewWindows()
     std::vector<IconSource> sources;
     for (const auto& s : catalog.iconSources(art.tiles[index].app)) {
         if (s.hwnd && catalog.resolve(s.token)) sources.push_back(s);
-        if (sources.size() == 6) break;
+        if (sources.size() == 4) break;
     }
     if (!sources.empty() && effects.preview(input, sources, screenTile(index), art.metrics.edge, dpi) &&
         !SetTimer(input, effectClock, 80, nullptr)) cancelEffects();
@@ -1018,7 +1021,8 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     if ((!interactive || !IsWindowVisible(input)) && msg != WM_DESTROY) return {};
     switch (msg) {
     case WindowEffects::selected:
-        if (!presenting && !stopping && behavior == 2) perform({L"", Action::Window, w});
+        if (!presenting && !stopping && behavior == 2 && effects.consumeSelection(w))
+            perform({L"", Action::Window, w});
         return 0;
     case afterActivation:
         // Refresh after returning to the pump. A cross-thread activation

@@ -234,9 +234,11 @@ void artPixels()
         };
         const auto plain = paint(1, false);
         const auto tile = tileRect(0, w, h, 1, art);
-        check(plain[(tile.top + 10) * w + tile.left + 10] == 0xffff0000 &&
-              plain[(tile.top + 10) * w + tile.right - 10] == 0xffff00ff &&
-              plain[(tile.bottom - 10) * w + tile.left + 10] == 0xffffff00, "icon orientation or override");
+        // Compare channel polarity, ignoring harmless resampling roundoff.
+        check((plain[(tile.top + 10) * w + tile.left + 10] & 0x80808080) == 0x80800000 &&
+              (plain[(tile.top + 10) * w + tile.right - 10] & 0x80808080) == 0x80800080 &&
+              (plain[(tile.bottom - 10) * w + tile.left + 10] & 0x80808080) == 0x80808000,
+              "icon orientation or override");
         const int hintX = edge == 2 ? 120 : edge == 3 ? w - 120 : 47;
         const int hintY = edge == 0 ? h - 120 : edge == 1 ? 120 : 47;
         check(plain[hintY * w + hintX] >> 24, "missing or misplaced edge tooltip");

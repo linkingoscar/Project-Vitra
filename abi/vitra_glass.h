@@ -5,7 +5,8 @@
 #define VG_ABI_VERSION 0x00030000u
 
 /* Commands, SYNC flags, presets, events, states, blockers, reasons, return codes. */
-/* ALLOW | RESUME requests interactive consent. It never bypasses the native prompt. */
+/* ALLOW | RESUME asks the host to check consent. Only the host may consume
+   an unexpired, monitor-bound session grant for the exact resume event. */
 #define VG_SYNC 1u
 #define VG_PREVIEW 2u
 #define VG_APPLY 3u

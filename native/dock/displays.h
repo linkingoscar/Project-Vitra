@@ -30,6 +30,7 @@ private:
     HWND input{}, parent{};
     HMONITOR current{};
     uint64_t home{};
+    UINT_PTR generation{};
     HANDLE instance{}, ownerProcess{};
     std::map<uint64_t, HANDLE> running;
     void stop(uint64_t key);

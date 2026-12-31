@@ -1,5 +1,6 @@
 #include "desktop_prompt.h"
 #include <commctrl.h>
+#include <cstring>
 #include "vitra_glass.h"
 #include <shobjidl.h>
 #include <wrl/client.h>
@@ -86,7 +87,24 @@ vitra::CaptureGrant vitra::confirmCapture(HWND input)
         dialog.pButtons = choices;
         dialog.nDefaultButton = IDNO;
         int result{};
-        if (FAILED(TaskDialogIndirect(&dialog, &result, nullptr, nullptr))) return CaptureGrant::Denied;
+        // Native library consumers (including the Rust ABI harness) can run
+        // without the application's v6 activation context. Never require
+        // TaskDialog's ordinal just to load the host or to keep it solid.
+        const auto module = LoadLibraryExW(L"comctl32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module) return CaptureGrant::Denied;
+        const auto address = GetProcAddress(module, "TaskDialogIndirect");
+        decltype(&TaskDialogIndirect) show{};
+        static_assert(sizeof(show) == sizeof(address));
+        std::memcpy(&show, &address, sizeof(show));
+        const HRESULT hr = show ? show(&dialog, &result, nullptr, nullptr) : E_NOTIMPL;
+        FreeLibrary(module);
+        if (FAILED(hr)) {
+            if (!IsWindow(input) || hr != E_NOTIMPL) return CaptureGrant::Denied;
+            const auto once = instruction + L"\n\n" + dialog.pszContent + L"\n\n仅允许一次采集吗？";
+            return MessageBoxW(input, once.c_str(), dialog.pszWindowTitle,
+                               MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION | MB_TOPMOST) == IDYES ?
+                CaptureGrant::Once : CaptureGrant::Denied;
+        }
         if (result == 102) return CaptureGrant::Session;
         if (result == 101) return CaptureGrant::Reveal;
         return result == IDYES ? CaptureGrant::Once : CaptureGrant::Denied;

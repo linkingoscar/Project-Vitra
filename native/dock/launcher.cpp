@@ -12,6 +12,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wincrypt.h>
+#include <dpapi.h>
 #include <windowsx.h>
 #include <wrl/client.h>
 
@@ -252,9 +253,10 @@ bool Launcher::create(HWND parent, std::filesystem::path profile)
     wc.lpfnWndProc = proc;
     wc.lpszClassName = L"VitraDockLauncher";
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
-    window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"琉境 · 启动台",
+    window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_CONTROLPARENT,
+        wc.lpszClassName, L"琉境 · 启动台",
         WS_POPUP | WS_CLIPCHILDREN, 0, 0, 1, 1, owner, nullptr, wc.hInstance, this);
-    return window != nullptr;
+    return window && SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
 }
 
 int Launcher::px(int value) const { return int(std::lround(value * scale)); }
@@ -300,11 +302,11 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
     SetWindowTextW(search, L"");
     SetWindowTextW(window, page == Page::Grid ? L"琉境 · 启动台" : page == Page::Search ? L"琉境 · 搜索应用" :
                           page == Page::Folders ? L"琉境 · 文件夹堆栈" : L"琉境 · 最近使用");
-    SetWindowPos(search, nullptr, px(32), px(68), width - px(64), px(25), SWP_NOZORDER | SWP_SHOWWINDOW);
+    SetWindowPos(search, nullptr, px(32), px(68), width - px(64), px(25), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     const auto place = [&](int id, const wchar_t* name, int x, int y, int w) {
         const auto child = GetDlgItem(window, id);
         SetWindowTextW(child, name);
-        SetWindowPos(child, nullptr, x, y, px(w), px(34), SWP_NOZORDER | SWP_SHOWWINDOW);
+        SetWindowPos(child, nullptr, x, y, px(w), px(34), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     };
     place(closeId, L"关闭", width - px(82), px(13), 62);
     place(prevId, L"上页", width - px(146), height - px(48), 60);
@@ -333,12 +335,12 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
 
 void Launcher::close(bool refocus)
 {
-    if (!window) return;
+    if (!window || !search || refreshing) return;
+    refreshing = true;
     if (visible()) ShowWindow(window, SW_HIDE);
     icons.update({}, 1, GetTickCount64());
     composing = false;
-    refreshing = true;
-    if (search) SetWindowTextW(search, L"");
+    SetWindowTextW(search, L"");
     for (int i = 0; i < maxTiles; ++i) SetDlgItemTextW(window, firstTile + i, L"");
     refreshing = false;
     results.clear();
@@ -398,9 +400,26 @@ bool Launcher::choosePack()
 void Launcher::update(std::vector<AppEntry> entries)
 {
     if (!visible() || !loading || page == Page::Folders) return;
+    // A newly indexed prefix match can reorder the results under a pressed
+    // tile. Cancel its pending click and keep keyboard focus on the same app.
+    const auto pressed = GetCapture();
+    if (pressed && IsChild(window, pressed) && GetDlgCtrlID(pressed) >= firstTile)
+        SendMessageW(pressed, WM_CANCELMODE, 0, 0);
+    const auto focused = GetFocus();
+    const bool keep = focused && IsChild(window, focused) && GetDlgCtrlID(focused) >= firstTile && !results.empty();
+    const auto previous = keep ? items[results[current]].source : std::wstring{};
     catalog = std::move(entries);
     loading = false;
     rebuild();
+    if (keep) {
+        const auto match = std::find_if(results.begin(), results.end(),
+            [&](size_t i) { return items[i].source == previous; });
+        if (match == results.end()) SetFocus(search);
+        else {
+            display(int(match - results.begin()));
+            SetFocus(GetDlgItem(window, firstTile + current % grid.capacity()));
+        }
+    }
 }
 
 void Launcher::rebuild()
@@ -463,7 +482,7 @@ void Launcher::display(int index)
         }
         SetWindowTextW(child, item.label.c_str());
         SetWindowPos(child, nullptr, px(16) + i % grid.columns * cellWidth, px(top) + i / grid.columns * cellHeight,
-                     cellWidth, cellHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
+                     cellWidth, cellHeight, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         InvalidateRect(child, nullptr, FALSE);
     }
     icons.update(sources, iconSize, GetTickCount64());
@@ -765,7 +784,8 @@ LRESULT CALLBACK Launcher::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     case WM_COMMAND:
         if (!p.visible() || p.refreshing || p.modal) return 0;
         if (LOWORD(w) == queryId && HIWORD(w) == EN_CHANGE) p.filter();
-        else if (HIWORD(w) == BN_CLICKED && l && IsChild(hwnd, reinterpret_cast<HWND>(l))) p.command(LOWORD(w));
+        else if (HIWORD(w) == BN_CLICKED && l && GetDlgItem(hwnd, LOWORD(w)) == reinterpret_cast<HWND>(l))
+            p.command(LOWORD(w));
         return 0;
     case WM_CTLCOLOREDIT: {
         const auto dc = reinterpret_cast<HDC>(w);

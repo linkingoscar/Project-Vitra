@@ -8,6 +8,7 @@
 
 namespace vitra::dock {
 namespace {
+constexpr auto group = L"Vitra.DisplayGroup";
 uint64_t keyFor(std::wstring_view id)
 {
     // File-name discriminator only, never used for authorization.
@@ -86,12 +87,12 @@ HWND panelOf(DWORD pid)
     return nullptr;
 }
 
-HANDLE startDock(HWND parent, uint64_t key)
+HANDLE startDock(HWND parent, uint64_t key, UINT_PTR generation)
 {
     wchar_t exe[32768]{}, args[128]{};
     const auto n = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
     if (!n || n >= ARRAYSIZE(exe)) return nullptr;
-    swprintf_s(args, L" --solid --display=%016llx --owner=%llu", key, UINT_PTR(parent));
+    swprintf_s(args, L" --solid --display=%016llx --owner=%llu --group=%llu", key, UINT_PTR(parent), generation);
     auto command = L"\"" + std::wstring(exe) + L"\"" + args;
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION process{};
@@ -125,13 +126,19 @@ bool Displays::start(HWND owner)
         for (int i = 1; args && i < count; ++i)
             if (std::wstring_view(args[i]).starts_with(L"--owner="))
                 parent = reinterpret_cast<HWND>(wcstoull(args[i] + 8, nullptr, 10));
+            else if (std::wstring_view(args[i]).starts_with(L"--group="))
+                generation = wcstoull(args[i] + 8, nullptr, 10);
         if (args) LocalFree(args);
         DWORD pid{};
         if (!parent || !GetWindowThreadProcessId(parent, &pid) || panelOf(pid) != parent) return false;
         ownerProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!ownerProcess) return false;
+        if (!ownerProcess || !generation || UINT_PTR(GetPropW(parent, group)) != generation) return false;
     } else {
         home = savedHome();
+        if (home) {
+            generation = GetTickCount64() | 1;
+            if (!SetPropW(input, group, HANDLE(generation))) home = 0;
+        }
     }
     refresh(false);
     return current != nullptr;
@@ -146,7 +153,15 @@ bool Displays::configure()
             if (screen.primary) next = screen.key;
         if (!next) return false;
     }
-    if (!saveHome(next)) return false;
+    if (next) {
+        generation = GetTickCount64() | 1;
+        if (!SetPropW(input, group, HANDLE(generation))) return false;
+    }
+    if (!saveHome(next)) {
+        if (next) RemovePropW(input, group);
+        return false;
+    }
+    if (!next) RemovePropW(input, group);
     home = next;
     refresh(true);
     return true;
@@ -167,13 +182,14 @@ void Displays::refresh(bool spawn)
     if (!spawn || !home || !current) return;
     for (const auto& screen : screens) {
         if (screen.handle == current || running.contains(screen.key)) continue;
-        if (auto handle = startDock(input, screen.key)) running.emplace(screen.key, handle);
+        if (auto handle = startDock(input, screen.key, generation)) running.emplace(screen.key, handle);
     }
 }
 
 bool Displays::connected() const
 {
-    return current && (!parent || (IsWindow(parent) && WaitForSingleObject(ownerProcess, 0) == WAIT_TIMEOUT));
+    return current && (!parent || (UINT_PTR(GetPropW(parent, group)) == generation &&
+                                   WaitForSingleObject(ownerProcess, 0) == WAIT_TIMEOUT));
 }
 
 void Displays::present()
