@@ -518,6 +518,7 @@ void withInstance(const wchar_t* path, bool solid, Exercise test)
 HWND reviewDialog(const PROCESS_INFORMATION& child, HWND panel, bool second,
                   const std::wstring& oldField, const std::wstring& newField)
 {
+    RemovePropW(panel, L"TestBindingStep");
     require(PostMessageW(panel, WM_KEYDOWN, VK_HOME, 0) &&
             (!second || PostMessageW(panel, WM_KEYDOWN, VK_RIGHT, 0)) &&
             PostMessageW(panel, WM_KEYDOWN, VK_APPS, 0), "repair context menu");
@@ -527,16 +528,35 @@ HWND reviewDialog(const PROCESS_INFORMATION& child, HWND panel, bool second,
         return readyMenu(menu, panel);
     }, "repair menu never took capture");
     // Custom pins without an icon override end with Repair, Icon, Unpin.
-    for (auto key : {VK_END, VK_UP, VK_UP, VK_RETURN}) send(menu, WM_KEYDOWN, key, 0);
+    for (auto key : {VK_END, VK_UP, VK_UP, VK_RETURN})
+        require(PostMessageW(menu, WM_KEYDOWN, key, 0) != FALSE, "queue repair choice");
     HWND dialog{};
-    waitFor(child.hProcess, [&] {
-        dialog = visible(child.dwProcessId, L"#32770");
-        if (!dialog || GetWindow(dialog, GW_OWNER) != panel ||
+    unsigned stage{};
+    const auto shown = [&] {
+        dialog = GetWindow(panel, GW_ENABLEDPOPUP);
+        if (!dialog || dialog == panel || !IsWindowVisible(dialog))
+            dialog = visible(child.dwProcessId, L"#32770");
+        if (!dialog || dialog == panel || !IsWindowVisible(dialog)) return false;
+        stage = 1;
+        DWORD pid{};
+        GetWindowThreadProcessId(dialog, &pid);
+        if (pid != child.dwProcessId || GetWindow(dialog, GW_OWNER) != panel) return false;
+        stage = 2;
+        wchar_t type[24]{};
+        GetClassNameW(dialog, type, ARRAYSIZE(type));
+        if (std::wstring_view(type) != L"#32770" ||
             !GetDlgItem(dialog, IDYES) || !GetDlgItem(dialog, IDNO)) return false;
+        stage = 3;
         wchar_t title[128]{};
         GetWindowTextW(dialog, title, ARRAYSIZE(title));
         return std::wstring_view(title) == L"琉境 · 修复启动绑定";
-    }, "missing repair review");
+    };
+    try { waitFor(child.hProcess, shown, "missing repair review"); }
+    catch (...) {
+        std::fprintf(stderr, "Dock repair: step=%zu popup=%u second=%d\n",
+                     size_t(GetPropW(panel, L"TestBindingStep")), stage, int(second));
+        throw;
+    }
     DWORD_PTR button{};
     require(SendMessageTimeoutW(dialog, DM_GETDEFID, 0, 0, SMTO_ABORTIFHUNG, 2000, &button) &&
             HIWORD(button) == DC_HASDEFID && LOWORD(button) == IDNO, "unsafe repair default");
@@ -637,6 +657,7 @@ void repairScenario(const wchar_t* executable)
                         "repair action did not settle");
                 require(reinterpret_cast<UINT_PTR>(RemovePropW(panel, L"TestBindingOutcome")) == UINT_PTR(expected),
                         "unexpected repair outcome");
+                std::printf("Dock repair: outcome %u\n", unsigned(expected));
                 require(WaitForSingleObject(guard.value, 0) == WAIT_TIMEOUT, "repair started an executable");
             };
             const auto answer = [&](HWND prompt, int button, BindingOutcome expected) {

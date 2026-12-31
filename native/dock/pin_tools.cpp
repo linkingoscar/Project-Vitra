@@ -93,7 +93,9 @@ void Bar::finishTool()
 
 void Bar::repairPin(uint64_t id, std::wstring source)
 {
+    observeBinding(input, BindingOutcome::Selected);
     if (!pins.contains(id) || !toolAllowed(actionEpoch)) return;
+    observeBinding(input, BindingOutcome::Checking);
     const auto before = pins.at(id);
     notice(L"正在检查绑定 · Esc 取消");
     runTool([id, before, source = std::move(source)]() -> ToolReply {
@@ -120,6 +122,7 @@ void Bar::repairPin(uint64_t id, std::wstring source)
             const auto question = std::wstring(reason) +
                 L"\n\n选择“是”手动选择程序或快捷方式，“否”重试，“取消”保留原绑定。也可在菜单中取消固定。";
             const auto serial = b.actionEpoch;
+            observeBinding(b.input, BindingOutcome::Choosing);
             b.dialog = true;
             const auto answer = MessageBoxW(b.input, question.c_str(), L"琉境 · 检查绑定",
                 MB_YESNOCANCEL | MB_DEFBUTTON3 | MB_ICONWARNING | MB_TOPMOST);
@@ -146,6 +149,7 @@ void Bar::reviewRepair(uint64_t id, const Launch& before, const Launch& after, c
     const auto text = L"替换「" + before.label + L"」的启动绑定？位置不变，不会启动应用。\n\n原绑定\n" +
         describe(before) + L"\n\n新绑定（" + evidence + L"）\n" + describe(after);
     dialog = true;
+    observeBinding(input, BindingOutcome::Reviewing);
     const bool accepted = reviewBinding(input, text, L"琉境 · 修复启动绑定");
     dialog = false;
     if (!toolAllowed(serial)) return;

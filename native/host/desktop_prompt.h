@@ -17,7 +17,7 @@ inline bool reviewBinding(HWND input, const std::wstring& review, const wchar_t*
     return MessageBoxW(input, review.c_str(), title,
                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST) == IDYES;
 }
-enum class BindingOutcome : UINT_PTR { Cancelled = 1, Stale, Saved, Failed };
+enum class BindingOutcome : UINT_PTR { Cancelled = 1, Stale, Saved, Failed, Selected, Checking, Reviewing, Choosing };
 void observeBinding(HWND input, BindingOutcome outcome);
 // Synthetic tests can exercise edge reveal without moving the system cursor.
 bool dockPointer(HWND input, POINT& point);
