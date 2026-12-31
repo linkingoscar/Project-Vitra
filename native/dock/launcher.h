@@ -60,6 +60,7 @@ public:
     void close(bool refocus = false);
     void stop();
     bool choosePack();
+    IconPack& pack() { return pictures; }
     const IconPack& pack() const { return pictures; }
     bool remember(const std::wstring& source);
     std::optional<AppEntry> take() { return std::exchange(choice, std::nullopt); }

@@ -7,13 +7,11 @@
 #include "art.h"
 #include "identity.h"
 #include "visuals.h"
-#include "vitra_preferences.h"
+#include "secure_profile.h"
 
 #include <commctrl.h>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <wincrypt.h>
-#include <dpapi.h>
 #include <windowsx.h>
 #include <wrl/client.h>
 
@@ -41,17 +39,6 @@ namespace vitra::dock {
 namespace launcher {
 namespace {
 constexpr auto filename = L"launcher.v1";
-constexpr DWORD maxBytes = 96 * 1024;
-struct Buffer {
-    DATA_BLOB data{};
-    ~Buffer()
-    {
-        if (data.pbData) {
-            SecureZeroMemory(data.pbData, data.cbData);
-            LocalFree(data.pbData);
-        }
-    }
-};
 
 bool validKey(const std::wstring& key)
 {
@@ -135,41 +122,16 @@ bool Library::save(const std::filesystem::path& directory)
     plain.push_back(0);
     if (!pictures.empty() && !validKey(pictures)) return false;
     plain += pictures;
-    DATA_BLOB input{DWORD(plain.size() * sizeof(wchar_t)), reinterpret_cast<BYTE*>(plain.data())};
-    Buffer sealed;
-    const auto ok = CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &sealed.data);
-    SecureZeroMemory(input.pbData, input.cbData);
-    if (!ok || sealed.data.cbData > maxBytes) return false;
-    std::vector<uint8_t> bytes(sealed.data.pbData, sealed.data.pbData + sealed.data.cbData);
-    if (!preferences::replace(VG_LAUNCHER, revision, bytes)) return false;
-    revision.swap(bytes);
-    return true;
+    return preferences::sealAndReplace(VG_LAUNCHER, plain, revision);
 }
 
 std::optional<Library> Library::load(const std::filesystem::path& directory)
 {
     Library value;
     if (directory.empty()) return value;
-    const auto path = directory / filename;
-    const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                  FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        const auto error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return value;
-        return {};
-    }
-    std::vector<BYTE> bytes(maxBytes + 1);
-    DWORD length{};
-    BY_HANDLE_FILE_INFORMATION info{};
-    const bool read = GetFileInformationByHandle(file, &info) &&
-        !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
-        ReadFile(file, bytes.data(), DWORD(bytes.size()), &length, nullptr);
-    CloseHandle(file);
-    if (!read || !length || length > maxBytes) return {};
-    DATA_BLOB input{length, bytes.data()};
-    Buffer clear;
-    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &clear.data) ||
-        !clear.data.cbData || clear.data.cbData % sizeof(wchar_t) || clear.data.cbData > maxBytes) return {};
+    preferences::Buffer clear;
+    if (!preferences::openSealed(directory / filename, clear, value.revision)) return {};
+    if (value.revision.empty()) return value;
     std::wstring_view text(reinterpret_cast<const wchar_t*>(clear.data.pbData), clear.data.cbData / sizeof(wchar_t));
     constexpr std::wstring_view magic = L"VitraLauncher1";
     if (!text.starts_with(magic)) return {};
@@ -192,7 +154,6 @@ std::optional<Library> Library::load(const std::filesystem::path& directory)
     text.remove_prefix(1);
     value.pictures.assign(text);
     if (!value.pictures.empty() && !validKey(value.pictures)) return {};
-    value.revision.assign(bytes.begin(), bytes.begin() + length);
     return value;
 }
 } // namespace launcher
