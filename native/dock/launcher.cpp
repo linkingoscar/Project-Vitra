@@ -494,22 +494,6 @@ void Launcher::rebuild()
     filter();
 }
 
-void Launcher::filter()
-{
-    if (renaming) return;
-    if (organized && !composing && filtered != (GetWindowTextLengthW(search) != 0)) {
-        filtered = GetWindowTextLengthW(search) != 0;
-        lifted.reset();
-        moving.reset();
-        member.reset();
-        group.reset();
-        message.clear();
-        serial += items.size() + 1;
-        items = filtered ? catalog : organization->entries({});
-    }
-    filterItems();
-}
-
 void Launcher::filterItems()
 {
     wchar_t query[129]{};
@@ -752,6 +736,22 @@ void Launcher::showTiles(size_t focus)
     std::iota(results.begin(), results.end(), size_t{});
     display(int(focus));
     SetFocus(search);
+}
+
+void Launcher::filter()
+{
+    if (renaming) return;
+    if (organized && !composing && filtered != (GetWindowTextLengthW(search) != 0)) {
+        filtered = GetWindowTextLengthW(search) != 0;
+        lifted.reset();
+        moving.reset();
+        member.reset();
+        group.reset();
+        message.clear();
+        serial += items.size() + 1;
+        items = filtered ? catalog : organization->entries({});
+    }
+    filterItems();
 }
 
 void Launcher::editGrid(int action)
