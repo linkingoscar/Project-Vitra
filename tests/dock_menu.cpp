@@ -120,9 +120,10 @@ LRESULT CALLBACK ownerProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     return DefWindowProcW(hwnd, msg, w, l);
 }
 
-void themePixels(HWND window)
+void themePixels(Menu& menu)
 {
     namespace theme = vitra::theme;
+    const auto window = menu.window;
     require(theme::resolve(2, false).panel == theme::resolve(0, true).panel &&
             theme::resolve(2, true).panel == theme::resolve(1, false).panel,
             "system setting overrode explicit mode or could not follow Explorer");
@@ -143,9 +144,31 @@ void themePixels(HWND window)
     const auto day = sample(0);
     const auto night = sample(1);
     const auto restored = sample(0);
+    menu.show({{L"Tray · 托盘项已失效", Action::Tray, 91, false}, {L"重新读取", Action::Tray, 92},
+               {L"返回", Action::Tray, 93}}, 400, 540, {0, 0, 800, 600}, 1);
+    // Exercise the high-contrast paint branch in this UI thread only.
+    const auto readable = [&](uint32_t mode, bool contrast) {
+        theme::select(mode);
+        if (contrast) theme::current.contrast = true;
+        SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), 0);
+        const auto background = GetPixel(dc, 170, 26);
+        if (theme::colors().contrast ? background != GetSysColor(COLOR_MENU)
+                                     : background == theme::colors().selection) return false;
+        // Match visible strokes, independent of the runner's font rasterizer.
+        for (int y = 10; y < 42; ++y)
+            for (int x = 16; x < 112; ++x) {
+                const auto pixel = GetPixel(dc, x, y);
+                if (pixel != CLR_INVALID && std::abs(theme::luminance(pixel) - theme::luminance(background)) > 55 &&
+                    (theme::colors().contrast || std::abs(GetRValue(pixel) - GetBValue(pixel)) < 20)) return true;
+            }
+        return false;
+    };
+    const bool notices = readable(0, false) && readable(1, false) && readable(0, true);
+    theme::select(0);
     SelectObject(dc, previous);
     DeleteObject(bitmap);
     DeleteDC(dc);
+    require(notices, "status text unreadable or incorrectly highlighted");
     require(day == restored && day.first != CLR_INVALID && day.second != CLR_INVALID &&
             day.first != day.second && night.first != night.second, "missing selection or failure to restore palette");
     if (!theme::colors().contrast) {
@@ -154,6 +177,87 @@ void themePixels(HWND window)
                 "popup did not render both illumination modes");
     }
     std::puts("Dock theme: light, dark, system mapping, popup pixels and rollback passed");
+}
+
+void disabledRows(Menu& menu, HWND owner)
+{
+    const auto show = [&] {
+        menu.show({{L"托盘项已失效", Action::Tray, 90, false}, {L"重新读取", Action::Tray, 1},
+                   {L"重复项", Action::Tray, 91, false}, {L"Alpha", Action::Select, 92, false},
+                   {L"Active", Action::Select, 4}, {L"读取失败", Action::Tray, 93, false}},
+                  400, 540, {0, 0, 800, 600}, 1);
+    };
+    const auto key = [&](WPARAM code) { SendMessageW(menu.window, WM_KEYDOWN, code, 0); };
+    const auto mouse = [&](UINT msg, int index) {
+        SendMessageW(menu.window, msg, msg == WM_LBUTTONDOWN ? MK_LBUTTON : 0,
+                     MAKELPARAM(30, 8 + 18 + 36 * index));
+    };
+    auto expected = selected;
+    const auto inert = [&] {
+        require(selected == expected && !replayed && IsWindowVisible(menu.window),
+                "notice dismissed menu or dispatched an action");
+    };
+    const auto accept = [&](uint64_t id) {
+        key(VK_RETURN);
+        ++expected;
+        require(selected == expected && chosen == id && !replayed && !IsWindowVisible(menu.window),
+                "navigation lost or redirected the chosen command");
+    };
+    show();
+    key(VK_RETURN);
+    key(VK_SPACE);
+    SendMessageW(owner, Menu::selected, lastTicket, 0);
+    mouse(WM_LBUTTONDOWN, 0);
+    mouse(WM_LBUTTONUP, 0);
+    inert();
+    mouse(WM_LBUTTONDOWN, 1);
+    mouse(WM_MOUSEMOVE, 2);
+    mouse(WM_LBUTTONUP, 1);
+    mouse(WM_LBUTTONDOWN, 2);
+    mouse(WM_LBUTTONUP, 1);
+    mouse(WM_LBUTTONDOWN, 1);
+    mouse(WM_LBUTTONUP, 2);
+    key(VK_RETURN);
+    inert();
+    key(VK_HOME);
+    UINT lines{};
+    if (SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0) && lines) {
+        SendMessageW(menu.window, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
+        key(VK_SPACE);
+        inert();
+    }
+    key(VK_HOME);
+    key(VK_DOWN);
+    accept(4);
+    show();
+    key(VK_END);
+    key(VK_UP);
+    accept(1);
+    show();
+    key(VK_HOME);
+    key(VK_TAB);
+    accept(4);
+    show();
+    key(VK_NEXT);
+    accept(4);
+    show();
+    key(VK_END);
+    key(VK_PRIOR);
+    accept(1);
+    show();
+    SendMessageW(menu.window, WM_CHAR, L'a', 0);
+    accept(4);
+    show();
+    mouse(WM_LBUTTONDOWN, 1);
+    mouse(WM_LBUTTONUP, 1);
+    ++expected;
+    require(selected == expected && chosen == 1 && !IsWindowVisible(menu.window), "retry click was blocked");
+    menu.show({{L"读取失败", Action::Tray, 94, false}}, 400, 540, {0, 0, 800, 600}, 1);
+    for (const auto code : {VK_HOME, VK_DOWN, VK_TAB, VK_NEXT, VK_END, VK_UP, VK_PRIOR, VK_SPACE, VK_RETURN})
+        key(code);
+    inert();
+    key(VK_ESCAPE);
+    require(!IsWindowVisible(menu.window) && GetCapture() != menu.window, "notice trapped focus");
 }
 
 void interaction()
@@ -183,7 +287,7 @@ void interaction()
     const auto key = [&](WPARAM code) { SendMessageW(menu.window, WM_KEYDOWN, code, 0); };
     menu.show({{L"琉境设置…     F2", Action::MaterialEditor}, {L"演示模式     F4", Action::Presentation},
                {L"退出", Action::Quit}}, 400, 540, {0, 0, 800, 600}, 1);
-    themePixels(menu.window);
+    themePixels(menu);
     key(VK_F4);
     require(presentation == 1 && dismissed == 1 && !selected && !IsWindowVisible(menu.window) &&
             GetCapture() != menu.window, "menu swallowed the presentation shortcut");
@@ -215,6 +319,7 @@ void interaction()
     SendMessageW(owner.window, Menu::selected, lastTicket, 0);
     require(dismissed == 2 && selected == 3 && !replayed && !IsWindowVisible(menu.window) &&
             GetCapture() != menu.window, "Escape did not dismiss the menu and release capture");
+    disabledRows(menu, owner.window);
 }
 } // namespace
 
@@ -228,7 +333,7 @@ int main()
         scrolling();
         interaction();
         Gdiplus::GdiplusShutdown(token);
-        std::puts("Dock menu: work area, wheel, reduced motion, type-ahead, focus and hit testing passed");
+        std::puts("Dock menu: work area, wheel, reduced motion, type-ahead, disabled rows, focus and hit testing passed");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "Dock menu: %s\n", e.what());

@@ -34,7 +34,7 @@ inline bool save(std::span<const Placement> patch, std::vector<uint8_t>& revisio
     return preferences::sealAndReplace(VG_LAYOUT, plain, revision);
 }
 
-inline bool restore(Layout& model, std::wstring_view text)
+inline bool restore(Layout& model, std::wstring_view text, bool completeCatalog)
 {
     if (!text.starts_with(magic) || text.size() == magic.size()) return false;
     text.remove_prefix(magic.size());
@@ -64,11 +64,14 @@ inline bool restore(Layout& model, std::wstring_view text)
         patch.push_back(std::move(entry));
     }
     // Layout validates ownership, group IDs, uniqueness, and catalog order.
-    return text.empty() && model.restore(patch);
+    return text.empty() && model.restore(patch, completeCatalog);
 }
 } // namespace layout_store
 
-inline std::optional<Layout> loadLayout(const std::filesystem::path& directory, std::span<const AppEntry> apps)
+// Only a completed scan can distinguish absent apps from a partial index.
+// Strict callers still reject unresolved IDs. Neither path rewrites on load.
+inline std::optional<Layout> loadLayout(const std::filesystem::path& directory,
+                                        std::span<const AppEntry> apps, bool completeCatalog = false)
 {
     if (directory.empty()) return {};
     preferences::Buffer clear;
@@ -79,7 +82,8 @@ inline std::optional<Layout> loadLayout(const std::filesystem::path& directory, 
     });
     if (!model.refresh(apps)) return {};
     if (clear.data.cbData && !layout_store::restore(model, {
-            reinterpret_cast<const wchar_t*>(clear.data.pbData), clear.data.cbData / sizeof(wchar_t)})) return {};
+            reinterpret_cast<const wchar_t*>(clear.data.pbData), clear.data.cbData / sizeof(wchar_t)},
+            completeCatalog)) return {};
     return model;
 }
 } // namespace vitra::dock::launcher

@@ -54,7 +54,7 @@ public:
     bool turnBack(uint64_t session, const IconSource& current, RECT tile, unsigned edge);
     std::optional<Restore> tickMotion(); // use in place of tick when handling restore
     bool consumeSelection(WPARAM token);
-    bool consumeSelection(WPARAM token, LPARAM session);
+    bool consumeSelection(WPARAM token, LPARAM session, HWND* recipient = nullptr);
     void tick();
     bool active() const { return state != nullptr; }
     bool animating() const;

@@ -42,7 +42,10 @@ public:
     void retire(HWND window) noexcept;
     // The STA can process cancellation while resolving a window. Check the
     // caller's session against the resolved identity before restoring it.
-    bool activate(std::uint64_t token, const std::function<bool(const IconSource&)>& approve = {});
+    // Preview and animation callers can pin the actual recipient across
+    // resolution. Ordinary commands retain the system popup selection path.
+    bool activate(std::uint64_t token, const std::function<bool(const IconSource&)>& approve = {},
+                  HWND expectedRecipient = nullptr);
     std::optional<IconSource> resolve(std::uint64_t token) const;
     std::optional<IconSource> resolve(HWND window) const;
     bool launch(std::uint64_t app, const std::function<bool()>& approve = {});

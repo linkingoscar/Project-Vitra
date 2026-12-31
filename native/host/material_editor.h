@@ -28,7 +28,8 @@ public:
     MaterialEditor(const MaterialEditor&) = delete;
     MaterialEditor& operator=(const MaterialEditor&) = delete;
 
-    bool open(HWND owner, const VgCmd& current, const VgCmd& defaults, const VgDockStyle* dock, bool live);
+    bool open(HWND owner, const VgCmd& current, const VgCmd& defaults, const VgDockStyle* dock, bool live,
+              bool preferDock = false);
     void close();
     bool visible() const;
     HWND handle() const { return window; }

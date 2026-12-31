@@ -32,6 +32,17 @@ src/background/platform/monitor/windows/display_config.rs
 MacDock's stale_restore_live and Atrium's layout test cases were behavioral
 references. No additional upstream runtime or UI assets are distributed.
 
+## E14 launcher and tray
+
+The launcher uses Atrium Desktop's unmodified launchpad_category_rules.h
+from 8fda9ca385d057d7ec5875beffcb4621e05ae43d (MIT). Its categories.h
+adapts ClassifyLaunchpadPreset and MatchAumidToken from
+native/core/shell/launchpad_categories.cpp for the available names and
+package identifiers. Tests adapt cases from native/tests/launchpad_categories.cpp.
+The tray calls ResolveTarget from the same revision's tray_target.h and
+requires a unique runtime match before invocation. The license is in
+third-party/atrium/LICENSE. Blob IDs are in third-party/modules.json.
+
 ## E13 integration tests
 
 The independent test targets compile Atrium's launchpad_model.h,

@@ -18,6 +18,7 @@ struct Row {
     std::wstring text;
     Action action;
     uint64_t value{};
+    bool enabled{true};
 };
 
 // The same owned, excluded HWND serves the window picker, app list and tray.
@@ -34,7 +35,7 @@ public:
     // Like Launcher::take, a choice exists only during synchronous dispatch.
     std::optional<Row> take(WPARAM ticket)
     {
-        if (!ticket || ticket != opening) return {};
+        if (!ticket || ticket != opening || !choice || !choice->enabled) return {};
         return std::exchange(choice, std::nullopt);
     }
 
@@ -50,7 +51,8 @@ private:
     ULONGLONG typed{};
     HFONT font{};
     void paint(HDC dc, RECT r) const;
-    void select(int index);
+    void select(int index, int step = 1);
+    void page(int step);
     void type(wchar_t key);
     void animate(bool moving);
     static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);

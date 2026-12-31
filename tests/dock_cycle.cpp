@@ -271,11 +271,17 @@ void exercise(const wchar_t* executable, bool grouped)
         require(SetPropW(panel, L"TestPerfEnabled", panel) &&
                 SendMessageTimeoutW(panel, WM_SETTINGCHANGE, SPI_SETCLIENTAREAANIMATION, 0,
                                     SMTO_ABORTIFHUNG, 3000, &result), "test motion preference");
-        const auto minimize = [&] {
+        const auto minimize = [&](HWND only = nullptr) {
             post(panel, WM_RBUTTONUP, 0, point);
             dock.wait([&] { return IsWindowVisible(menu); }, "missing minimize menu");
-            // Two titles, then the first title's minimize command.
-            for (auto k : {VK_HOME, VK_DOWN, VK_DOWN, VK_RETURN}) post(menu, WM_KEYDOWN, k, 0);
+            // Move past all titles to the first minimize command.
+            post(menu, WM_KEYDOWN, VK_HOME, 0);
+            for (int i = 0; i < (only ? 1 : 2); ++i) post(menu, WM_KEYDOWN, VK_DOWN, 0);
+            post(menu, WM_KEYDOWN, VK_RETURN, 0);
+            if (only) {
+                dock.wait([&] { return IsIconic(only); }, "single window did not minimize");
+                return only;
+            }
             dock.wait([&] { return IsIconic(first) || IsIconic(third); }, "menu did not minimize");
             return IsIconic(first) ? first : third;
         };
@@ -287,8 +293,29 @@ void exercise(const wchar_t* executable, bool grouped)
             key(VK_HOME);
             key(VK_RETURN);
             dock.wait([&] { return !popup() && !IsIconic(minimized); }, "same-slot restore failed");
-            const auto stopped = minimize();
-            require(popup() != nullptr, "missing second flight");
+
+            // Leave exactly one target so the next Enter exercises the
+            // regular application activation path, with no pending reversal.
+            const auto other = minimized == first ? third : first;
+            require(dock_fixture::setModel(other, {}) && DestroyWindow(other), "remove extra Genie target");
+            for (auto& hwnd : windows) if (hwnd == other) hwnd = nullptr;
+            dock.wait([&] { return observed() == 1; }, "single-window group did not settle");
+            minimize(minimized);
+            require(popup() != nullptr, "missing complete minimize flight");
+            dock.wait([&] { return !popup() && IsIconic(minimized); }, "minimize did not finish");
+            key(VK_HOME);
+            key(VK_RETURN);
+            dock.wait([&] {
+                const auto flight = popup();
+                BYTE alpha{};
+                return flight && IsIconic(minimized) &&
+                       GetLayeredWindowAttributes(flight, nullptr, &alpha, nullptr) && alpha;
+            }, "independent restore missing a visible frame before activation");
+            dock.wait([&] { return !popup() && !IsIconic(minimized); }, "independent restore did not land");
+            std::puts("Dock Genie: completed minimize, independent visual restore and real window landing passed");
+
+            const auto stopped = minimize(minimized);
+            require(popup() != nullptr, "missing flight before presentation");
             key(VK_F4);
             dock.wait([&] { return !popup(); }, "presentation left motion visible");
             require(IsIconic(stopped), "cancelled animation restored a user window");
@@ -348,7 +375,7 @@ void exercise(const wchar_t* executable, bool grouped)
         append(3, 4);
         append(5, 5);
         unsigned popups{}, captions{};
-        const auto position = [&](const wchar_t* value) {
+        const auto position = [&](const wchar_t* value, std::wstring_view detail = {}) {
             wchar_t name[96]{};
             const auto current = popup();
             if (!current) return false;
@@ -359,7 +386,8 @@ void exercise(const wchar_t* executable, bool grouped)
             if (!SendMessageTimeoutW(current, WM_GETTEXT, ARRAYSIZE(name), reinterpret_cast<LPARAM>(name),
                                      SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 500, &length) || !length) return false;
             ++captions;
-            return std::wstring_view(name).ends_with(value);
+            const std::wstring_view description(name);
+            return description.ends_with(value) && description.find(detail) != description.npos;
         };
         // A click can leave the first tile hot while the title chooser and
         // settings are open. A move inside that same tile is not an entry.
@@ -419,13 +447,21 @@ void exercise(const wchar_t* executable, bool grouped)
                 const auto old = popup();
                 require(old && DestroyWindow(windows[index]), "retire focused fixture");
                 windows[index] = nullptr;
+                const auto guarded = [&](int count) {
+                    const auto nearest = std::to_wstring(std::min(index, total - 1)) + L"/" + std::to_wstring(count);
+                    return position(L"请重新选择", nearest);
+                };
                 dock.wait([&] {
-                    return observed() == total - 1 && popup() != old && position(L"请重新选择");
+                    return observed() == total - 1 && popup() != old && guarded(total - 1);
                 }, "closed target remained selectable");
+                if (index == total) {
+                    send(panel, WM_KEYDOWN, VK_END, 0);
+                    require(guarded(total - 1), "stationary End cleared the reselect guard");
+                }
                 const auto afterClose = popup();
                 createWindow(index, caption);
                 dock.wait([&] {
-                    return observed() == total && popup() != afterClose && position(L"请重新选择");
+                    return observed() == total && popup() != afterClose && guarded(total);
                 }, "replacement lost the reselect guard");
                 const auto refreshed = popup();
                 key(VK_RETURN);
@@ -468,15 +504,26 @@ void exercise(const wchar_t* executable, bool grouped)
             // the new same-title window at the original screen position.
             sixth();
             const auto owner = windows[7];
+            EnableWindow(owner, FALSE);
+            dock.wait([&] { return position(L"6/12", L"暂不可切换"); }, "disabled owner not announced");
+            const auto disabledPicker = popup();
+            key(VK_RETURN);
+            key(VK_RIGHT);
+            dock.wait([&] { return popup() == disabledPicker && position(L"7/12"); },
+                      "disabled selection consumed the picker");
+            require(GetForegroundWindow() == windows[5], "disabled owner redirected the switch");
+            key(VK_LEFT);
+            dock.wait([&] { return position(L"6/12", L"暂不可切换"); }, "disabled owner lost its slot");
+
             const auto modal = CreateWindowExW(0, wc.lpszClassName, L"Vitra cycle dialog",
                 WS_POPUP | WS_CAPTION, 60, 60, 200, 96, owner, nullptr, wc.hInstance, nullptr);
             require(modal != nullptr, "create owned dialog");
-            EnableWindow(owner, FALSE);
             ShowWindow(modal, SW_SHOWNOACTIVATE);
             dock.wait([&] {
                 DWORD cloaked{};
                 return GetWindow(owner, GW_ENABLEDPOPUP) == modal && IsWindowVisible(modal) &&
-                       (FAILED(DwmGetWindowAttribute(modal, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || !cloaked);
+                       SUCCEEDED(DwmGetWindowAttribute(modal, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+                       !cloaked && position(L"6/12", L"有对话框");
             }, "owned dialog not ready for explicit selection");
             require(GetForegroundWindow() == windows[5], "dialog took focus before explicit selection");
             require(AllowSetForegroundWindow(dock.info.dwProcessId), "grant modal switch");
@@ -487,7 +534,7 @@ void exercise(const wchar_t* executable, bool grouped)
             SetForegroundWindow(windows[5]);
             dock.wait([&] { return GetForegroundWindow() == windows[5]; }, "return from modal selection");
             require(DestroyWindow(modal), "close owned dialog");
-            std::puts("Dock preview: 12 windows, second-page focus, same-title substitution and modal switch passed");
+            std::puts("Dock preview: 12 windows, second-page focus, same-title substitution, disabled and modal switch passed");
 
             append(13, 31);
             append(32, 32);

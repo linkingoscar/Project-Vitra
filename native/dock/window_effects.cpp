@@ -7,6 +7,7 @@
 #include "windows/flight.h"
 #include "windows/preview.h"
 #include "preview_snapshot.h"
+#include "preview_recipient.h"
 #include "layout.h"
 #include "visuals.h"
 #include "lume_dock_spring.h"
@@ -48,20 +49,6 @@ bool currentWindow(HWND input, const IconSource& source)
 
 // Only Catalog may switch to a dialog. Track the enabled owned popup to
 // reject changed or disabled targets between posting and consumption.
-HWND receiver(const IconSource& source)
-{
-    const auto owner = source.hwnd;
-    if (IsWindowEnabled(owner)) return owner;
-    for (const auto child : {GetWindow(owner, GW_ENABLEDPOPUP), GetLastActivePopup(owner)}) {
-        DWORD pid{}, cloaked{};
-        if (child && child != owner && GetWindowThreadProcessId(child, &pid) && pid == source.pid &&
-            GetAncestor(child, GA_ROOTOWNER) == owner && IsWindowVisible(child) && IsWindowEnabled(child) &&
-            SUCCEEDED(DwmGetWindowAttribute(child, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && !cloaked)
-            return child;
-    }
-    return nullptr;
-}
-
 bool usable(HWND input, const IconSource& source)
 {
     const auto h = source.hwnd;
@@ -379,7 +366,7 @@ struct WindowEffects::State {
             const auto& source = card.source;
             card.unavailable = !currentWindow(input, source);
             if (card.unavailable) continue;
-            card.recipient = receiver(source);
+            card.recipient = previewRecipient(source);
             if (usable(input, source)) {
                 card.picture = visible.take(source.hwnd, box, page.viewport, clip);
                 if (!IsRectEmpty(&card.picture) && FAILED(DwmRegisterThumbnail(popup, source.hwnd, &thumbs[i])))
@@ -483,7 +470,7 @@ struct WindowEffects::State {
         if (dismissed || !visible() || !excluded(popup) || index < 0 || index >= count) return false;
         const auto& card = cards[index];
         if (card.unavailable || !currentWindow(input, card.source) || !card.recipient ||
-            receiver(card.source) != card.recipient) return false;
+            previewRecipient(card.source) != card.recipient) return false;
         dismissed = true;
         entering = false;
         const auto token = WPARAM(card.source.token);
@@ -529,7 +516,7 @@ struct WindowEffects::State {
         // A watchdog may run before the posted click. Keep it briefly and
         // revalidate the identity, even if the source has no live image.
         if (dismissed && (!selection.pending(now) || !currentWindow(input, cards[hot].source) ||
-            receiver(cards[hot].source) != cards[hot].recipient)) return false;
+            previewRecipient(cards[hot].source) != cards[hot].recipient)) return false;
         if (flight || dismissed || !lastCheck || now - lastCheck >= .064) {
             lastCheck = now;
             if (!excluded(popup)) return false;
@@ -541,7 +528,7 @@ struct WindowEffects::State {
                     auto& card = cards[i];
                     if (card.unavailable) continue;
                     card.unavailable = !currentWindow(input, card.source);
-                    const auto target = card.unavailable ? nullptr : receiver(card.source);
+                    const auto target = card.unavailable ? nullptr : previewRecipient(card.source);
                     const bool drop = thumbs[i] && (card.unavailable || !usable(input, card.source));
                     if (!drop && !card.unavailable && target == card.recipient) continue;
                     card.recipient = target;
@@ -763,15 +750,18 @@ bool WindowEffects::consumeSelection(WPARAM token)
     return consumeSelection(token, 0);
 }
 
-bool WindowEffects::consumeSelection(WPARAM token, LPARAM session)
+bool WindowEffects::consumeSelection(WPARAM token, LPARAM session, HWND* recipient)
 {
+    if (recipient) *recipient = nullptr;
     if (!previewing()) return false;
     const auto& source = state->cards[state->hot].source;
     if (source.token != token || !state->selection.consume(token, session, AnimationSeconds())) return false;
     // Consume the matching request even on denial. Restoring visibility
     // or permission must not arm that request again.
-    const bool valid = state->visible() && excluded(state->popup) && currentWindow(state->input, source) &&
-                       receiver(source) == state->cards[state->hot].recipient;
+    const auto expected = state->cards[state->hot].recipient;
+    const bool valid = expected && state->visible() && excluded(state->popup) &&
+                       currentWindow(state->input, source) && previewRecipient(source) == expected;
+    if (valid && recipient) *recipient = expected;
     close();
     return valid;
 }

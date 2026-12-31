@@ -92,6 +92,37 @@ void privacy(const fs::path& root, std::span<const AppEntry> apps)
     std::puts("History opt-out survived stale append, icon override, layout edit and reload");
 }
 
+void missingMember(const fs::path& root, std::span<const AppEntry> apps)
+{
+    const auto file = root / L"layout.v1";
+    const auto previous = bytes(file);
+    const auto installed = apps.first(apps.size() - 1);
+    require(!loadLayout(root, installed), "unverified catalog accepted missing member");
+    auto view = loadLayout(root, installed, true);
+    require(view && view->tiles().size() == installed.size() && !view->tiles()[0].folder &&
+            view->tiles()[0].id == apps[0].source && bytes(file) == previous, "hidden member changed disk");
+
+    // Use the actual Atrium classifier and writer. A failed application
+    // must discard only the preview, leaving the original group recoverable.
+    require(view->preview(7) && bytes(file) == previous, "preview wrote to disk");
+    busy = true;
+    require(!view->applyPreview(7) && !view->previewing() && !view->canUndo() &&
+            bytes(file) == previous, "blocked classification did not roll back");
+    busy = false;
+    require(view->preview(8) && view->applyPreview(8), "apply while a member is absent");
+    auto restored = loadLayout(root, apps);
+    require(restored && restored->tiles()[0].name == L"资料" &&
+            restored->entries(0).at(0).source == apps.back().source &&
+            restored->entries(0).at(1).source == apps.front().source &&
+            restored->tiles()[2].name == L"开发" && restored->entries(2).at(0).source == apps[2].source &&
+            restored->entries(2).at(1).source == apps[3].source, "reinstall lost manual or classified group");
+    require(view->undo(), "undo classification");
+    restored = loadLayout(root, apps);
+    require(restored && restored->tiles()[0].name == L"资料" && !restored->tiles()[2].folder &&
+            restored->tiles()[2].id == apps[2].source, "undo lost hidden member or manual group");
+    std::puts("Layout: complete catalog, hidden member, classification rollback, reinstall and undo passed");
+}
+
 void exercise()
 {
     const auto root = fs::canonical(fs::temp_directory_path()) / (L"vitra-layout-" + std::to_wstring(GetCurrentProcessId()) +
@@ -116,6 +147,8 @@ void exercise()
         apps.push_back({L"同名", L"fixture:" + std::to_wstring(i)});
     apps[0].source = vitra::dock::launcher::builtin(1);
     apps[1].source = vitra::dock::launcher::builtin(2);
+    apps[2].source = (root / L"Code.exe").native();
+    apps[3].source = (root / L"devenv.exe").native();
     auto first = loadLayout(root, apps);
     require(first && first->move(2047, 0) && fs::file_size(file) < 1024, "sparse page move");
     auto stale = loadLayout(root, apps);
@@ -138,6 +171,7 @@ void exercise()
     require(restarted && restarted->tiles()[0].name == L"工作 🚀", "undo did not persist");
     require(!loadLayout(root, std::span(apps).first(30)), "partial catalog erased missing targets");
     privacy(root, apps);
+    missingMember(root, apps);
     const auto saved = bytes(file);
     std::vector<vitra::dock::launcher::Placement> oversized;
     for (size_t i = 0; i < 64; ++i)
@@ -146,7 +180,7 @@ void exercise()
     require(!vitra::dock::launcher::layout_store::save(oversized, revision) &&
             revision == saved && bytes(file) == saved, "oversized patch replaced previous layout");
     fs::resize_file(file, 2);
-    require(!loadLayout(root, apps) && fs::file_size(file) == 2,
+    require(!loadLayout(root, apps) && !loadLayout(root, apps, true) && fs::file_size(file) == 2,
             "truncated layout treated as blank");
 }
 }

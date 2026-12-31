@@ -60,7 +60,12 @@ public:
     bool reducedMotion() const { return reduced; }
     void cancelEffects();
     void cancelActions();
-    void isolateProfile(bool value) { profileBlocked = value; }
+    void isolateProfile(bool value);
+    std::optional<launcher::SettingsPage> takeSettings()
+    {
+        auto page = launcherPanel.takeSettings();
+        return !dialog && toolAllowed(actionEpoch) ? page : std::nullopt;
+    }
     void visibilityFrames(bool active) { fading = active; }
     void windowsChanged() { nextScan = 0; }
     void windowDestroyed(HWND window) noexcept { catalog.retire(window); }
@@ -103,14 +108,16 @@ private:
     int previewIndex() const;
     bool sameAnchor(const MinimizeFlight& motion) const;
     bool restoreFlight(int index);
+    bool beginRestore(const IconSource& source);
     void activateWindow(uint64_t token, const PreviewSnapshot* preview = nullptr,
-                        const MinimizeFlight* restore = nullptr);
+                        const MinimizeFlight* restore = nullptr, HWND recipient = nullptr);
     void tickEffects();
     VgDockScene scene{};
     VgDockInventory last{sizeof(VgDockInventory), VG_DOCK_VERSION};
     IconCache icons{loadDecoratedIcon};
     std::map<uint64_t, Launch> pins;
     using ToolReply = std::function<void(Bar&)>;
+    std::atomic<bool> cancelTool{};
     std::future<ToolReply> tool;
     uint64_t actionEpoch{}, toolEpoch{};
     void runTool(std::function<ToolReply()> task);
@@ -118,14 +125,19 @@ private:
     bool actionCurrent(uint64_t generation) const;
     bool toolAllowed(uint64_t generation) const;
     void repairPin(uint64_t id, std::wstring source = {});
-    void reviewRepair(uint64_t id, const Launch& before, const Launch& after, const wchar_t* evidence);
+    void reviewRepair(uint64_t id, const Launch& before, const Launch& after, const wchar_t* evidence,
+                      bool verifyCatalog = false);
     void editIcon(uint64_t id, Action action);
     void commitIcon(IconPack next);
     std::wstring iconKey(uint64_t id) const;
     static bool packPin(uint64_t id, const Launch& app, VgDockPin& data);
     uint64_t adding{};
     std::thread indexer;
-    std::atomic<bool> stopping{}, indexed{};
+    std::atomic<bool> stopping{}, cancelIndex{}, indexDone{};
+    IndexSnapshot pendingIndex;
+    WPARAM indexGeneration{};
+    uint64_t layoutGeneration{};
+    bool indexed{}, completeIndex{};
     std::vector<AppEntry> entries;
     bool listing{}, dialog{}, deferredLayout{};
     bool profileBlocked{};
@@ -157,6 +169,7 @@ private:
     void observe() const;
     void bindPins();
     void startIndex();
+    void finishIndex();
     std::vector<AppEntry> launcherItems() const;
     void prepareLayout(std::span<const AppEntry> items);
     void openLauncher(Launcher::Page page);

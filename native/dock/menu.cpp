@@ -9,6 +9,18 @@ namespace vitra::dock {
 namespace {
 constexpr UINT_PTR glide = 44;
 
+COLORREF noticeInk(const theme::Colors& colors)
+{
+    if (colors.contrast) {
+        const auto gray = GetSysColor(COLOR_GRAYTEXT);
+        const auto menu = GetSysColor(COLOR_MENU);
+        return std::abs(theme::luminance(gray) - theme::luminance(menu)) < 96
+             ? GetSysColor(COLOR_MENUTEXT) : gray;
+    }
+    const auto gray = BYTE(std::lround(theme::luminance(colors.secondary)));
+    return RGB(gray, gray, gray);
+}
+
 size_t shortcutOffset(const Row& row)
 {
     // Do not interpret application or window titles as keyboard bindings.
@@ -93,11 +105,29 @@ void Menu::animate(bool moving)
     InvalidateRect(window, nullptr, FALSE);
 }
 
-void Menu::select(int index)
+void Menu::select(int index, int step)
 {
     pressed = pointerY = -1;
-    list.select(index);
-    animate(false);
+    for (int n = 0; n < list.count; ++n) {
+        index = (index + list.count) % list.count;
+        if (rows[index].enabled) {
+            list.select(index);
+            animate(false);
+            return;
+        }
+        index += step;
+    }
+}
+
+void Menu::page(int step)
+{
+    pressed = pointerY = -1;
+    const int target = std::clamp(list.current + step * list.shown, 0, list.count - 1);
+    // Page movement stops at an end, even when the final rows are notices.
+    for (int i = target; i >= 0 && i < list.count; i += step)
+        if (rows[i].enabled) return select(i);
+    for (int i = target; i != list.current; i -= step)
+        if (rows[i].enabled) return select(i);
 }
 
 void Menu::type(wchar_t key)
@@ -110,7 +140,7 @@ void Menu::type(wchar_t key)
         for (int i = 0; i < list.count; ++i) {
             const int index = (start + i) % list.count;
             const auto& row = rows[index];
-            if (row.action != Action::Select || row.text.size() < prefix.size()) continue;
+            if (!row.enabled || row.action != Action::Select || row.text.size() < prefix.size()) continue;
             if (CompareStringOrdinal(row.text.data(), int(prefix.size()), prefix.data(), int(prefix.size()), TRUE)
                 == CSTR_EQUAL) {
                 select(index);
@@ -154,7 +184,8 @@ void Menu::paint(HDC dc, RECT r) const
         const auto& row = rows[i];
         const int top = pad + i * list.line - offset;
         RECT text{pad * 2, top, r.right - pad * 2, top + list.line};
-        if (i == list.current) {
+        const bool active = row.enabled && i == list.current;
+        if (active) {
             SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_HIGHLIGHT) :
                                   pressed == i ? c.press : c.selection);
             RoundRect(dc, pad, text.top, r.right - pad, text.bottom, 2 * pad, 2 * pad);
@@ -164,11 +195,14 @@ void Menu::paint(HDC dc, RECT r) const
                           top + list.line * 3 / 4, pad / 2, pad / 2);
             }
         }
-        const auto ink = row.action == Action::Quit ? c.destructive :
-                         i == list.current || row.action == Action::MaterialEditor ? c.accent : c.text;
-        SetTextColor(dc, highContrast ? GetSysColor(i == list.current ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT) : ink);
+        const auto ink = !row.enabled ? noticeInk(c) :
+                         highContrast ? GetSysColor(active ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT) :
+                         row.action == Action::Quit ? c.destructive :
+                         active || row.action == Action::MaterialEditor ? c.accent : c.text;
+        SetTextColor(dc, ink);
         constexpr UINT flags = DT_END_ELLIPSIS | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        const auto suffix = text.right - text.left > list.line * 4 ? shortcutOffset(row) : std::wstring::npos;
+        const auto suffix = row.enabled && text.right - text.left > list.line * 4
+                          ? shortcutOffset(row) : std::wstring::npos;
         if (suffix != std::wstring::npos) {
             RECT key{text.right - list.line, text.top, text.right, text.bottom};
             text.right = key.left - pad;
@@ -231,6 +265,9 @@ LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     if (msg == WM_CLOSE) { m.close(true); return 0; }
     if (m.rows.empty()) return DefWindowProcW(hwnd, msg, w, l);
     auto choose = [&] {
+        // The physical row under the pointer (or an initial status line) can
+        // be inert. Never redirect its click or Enter to a nearby command.
+        if (!m.rows[m.list.current].enabled) return;
         const auto ticket = m.opening;
         auto command = std::move(m.rows[m.list.current]);
         m.close(true);
@@ -259,11 +296,14 @@ LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             SendMessageW(m.owner, dismissed, 0, 0);
             break;
         case VK_HOME: m.select(0); break;
-        case VK_END: m.select(m.list.count - 1); break;
-        case VK_NEXT: m.select(std::min(i + m.list.shown, m.list.count - 1)); break;
-        case VK_PRIOR: m.select(std::max(i - m.list.shown, 0)); break;
-        case VK_TAB: m.select(i + (GetKeyState(VK_SHIFT) < 0 ? -1 : 1)); break;
-        case VK_UP: case VK_LEFT: m.select(i - 1); break;
+        case VK_END: m.select(m.list.count - 1, -1); break;
+        case VK_NEXT: m.page(1); break;
+        case VK_PRIOR: m.page(-1); break;
+        case VK_TAB:
+            if (GetKeyState(VK_SHIFT) < 0) m.select(i - 1, -1);
+            else m.select(i + 1);
+            break;
+        case VK_UP: case VK_LEFT: m.select(i - 1, -1); break;
         case VK_DOWN: case VK_RIGHT: m.select(i + 1); break;
         case VK_RETURN: case VK_SPACE: if (!(l & (1LL << 30))) choose(); break;
         default: break;
@@ -281,8 +321,10 @@ LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     }
     if (msg == WM_TIMER && w == glide) {
         const bool moving = m.list.scroll.Step(double(GetTickCount64()));
-        if (const int index = m.list.hit(m.pointerY); index >= 0 && index < m.list.count)
+        if (const int index = m.list.hit(m.pointerY); index >= 0 && index < m.list.count) {
             m.list.current = index;
+            if (!m.rows[index].enabled) m.pressed = m.pointerY = -1;
+        }
         m.animate(moving);
         return 0;
     }
@@ -298,6 +340,10 @@ LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             if (m.list.current != next) {
                 m.list.current = next;
                 InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            if (!m.rows[next].enabled) {
+                m.pressed = m.pointerY = -1;
+                return 0;
             }
             if (msg == WM_LBUTTONDOWN) {
                 m.pressed = next;

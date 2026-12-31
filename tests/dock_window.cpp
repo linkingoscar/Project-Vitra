@@ -171,6 +171,51 @@ bool iconSnapshot(const std::filesystem::path& profile, bool custom)
     return matches;
 }
 
+void searchSettings(const PROCESS_INFORMATION& child, HWND panel, bool dockPage)
+{
+    using Editor = vitra::MaterialEditor;
+    constexpr auto requested = vitra::dock::Launcher::settingsRequested;
+    const auto pid = child.dwProcessId;
+    send(panel, requested, 0, 0);
+    require(!visible(pid, Editor::className), "empty settings message opened the editor");
+
+    // Live primary Dock, before any icon edit. Optional paging rows are
+    // above Search. No application result receives an activation message.
+    chooseSetting(child, panel, 19);
+    HWND launcher{};
+    waitFor(child.hProcess, [&] {
+        launcher = visible(pid, L"VitraDockLauncher");
+        return launcher && GetWindow(launcher, GW_OWNER) == panel && IsWindowVisible(GetDlgItem(launcher, 103));
+    }, "search launcher did not open");
+    send(GetDlgItem(launcher, 103), BM_CLICK, 0, 0);
+    wchar_t text[64]{};
+    GetWindowTextW(launcher, text, ARRAYSIZE(text));
+    require(std::wstring_view(text) == L"琉境 · 设置", "settings scope not selected");
+    const auto query = GetDlgItem(launcher, 101);
+    send(query, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(dockPage ? L"Dock" : L"材质"));
+    const auto tile = GetDlgItem(launcher, 110);
+    send(tile, WM_GETTEXT, ARRAYSIZE(text), reinterpret_cast<LPARAM>(text));
+    require(IsWindowVisible(tile) && !IsWindowVisible(GetDlgItem(launcher, 111)) &&
+            std::wstring_view(text) == (dockPage ? L"琉境 · Dock 设置" : L"琉境 · 材质设置"),
+            "settings result is not unique");
+    require(PostMessageW(query, WM_KEYDOWN, VK_RETURN, 0) != FALSE, "queue settings result");
+    HWND editor{};
+    waitFor(child.hProcess, [&] {
+        editor = visible(pid, Editor::className);
+        return !IsWindowVisible(launcher) && editor && GetWindow(editor, GW_OWNER) == panel &&
+               IsWindowVisible(GetDlgItem(editor, dockPage ? Editor::IconSize : Editor::Transparency)) &&
+               !IsWindowVisible(GetDlgItem(editor, dockPage ? Editor::Transparency : Editor::IconSize));
+    }, "settings request opened the wrong page");
+    excluded(editor);
+    require(PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0) != FALSE, "queue editor cancellation");
+    waitFor(child.hProcess, [&] { return !IsWindow(editor); }, "editor was not dismissed");
+    send(panel, requested, 0, 0);
+    require(!visible(pid, Editor::className) && visible(pid, L"VitraDockSurface") &&
+            reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 1u,
+            "settings replay opened the editor or changed consent");
+    std::puts(dockPage ? "Search opened Dock settings" : "Search opened material settings");
+}
+
 void editSyntheticIcon(const PROCESS_INFORMATION& child, HWND panel, const std::filesystem::path& profile,
                        bool restart, const std::string& original)
 {
@@ -425,7 +470,10 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
 
     // Verify the complete UI -> Rust edit -> atomic commit path in this
     // child's private profile. Never click a launcher as part of this test.
-    if (synthetic) editSyntheticIcon(child, panel, profile, restart, original);
+    if (synthetic) {
+        searchSettings(child, panel, restart);
+        editSyntheticIcon(child, panel, profile, restart, original);
+    }
     const auto order = profile / L"Vitra" / L"dock-v1.txt";
     if (!restart && bar.right - bar.left >= MulDiv(216, height, 80)) {
         require(!std::filesystem::exists(order), "wrote settings without an edit");
