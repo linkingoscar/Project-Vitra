@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <new>
 
 namespace vitra::dock {
 namespace {
@@ -393,8 +394,6 @@ static void paintRegion(void* pixels, int width, int height, float scale, const 
     Bitmap target(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(pixels));
     Graphics g(&target);
     g.SetPageUnit(UnitPixel);
-    if (dirty)
-        g.SetClip(Rect(dirty->left, dirty->top, dirty->right - dirty->left, dirty->bottom - dirty->top));
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
     const atrium::EdgeFrame frame(layout::barEdge(art.metrics.edge), RECT{0, 0, width, height});
@@ -423,20 +422,37 @@ void paintArt(void* pixels, int width, int height, float scale, const Art& art)
     paintRegion(pixels, width, height, scale, art, nullptr);
 }
 
-RECT repaintArt(void* pixels, int width, int height, float scale, const Art& art, bool full)
+RECT repaintArt(void* pixels, int width, int height, float scale, Art& art, bool full)
 {
     if (!pixels || width <= 0 || height <= 0 || !std::isfinite(scale) || scale <= 0) return {};
     const RECT whole{0, 0, width, height};
     RECT dirty = whole;
     if (!full && art.previous.count >= 0 && !IntersectRect(&dirty, &whole, &art.damage)) return {};
-    const bool clipped = !EqualRect(&dirty, &whole);
-    if (clipped) {
-        for (LONG y = dirty.top; y < dirty.bottom; ++y)
-            std::memset(static_cast<BYTE*>(pixels) + (size_t(y) * width + dirty.left) * 4, 0,
-                        size_t(dirty.right - dirty.left) * 4);
-    } else std::memset(pixels, 0, size_t(width) * height * 4);
-    paintRegion(pixels, width, height, scale, art, clipped ? &dirty : nullptr);
-    return dirty;
+    const size_t area = size_t(width) * height;
+    if (!EqualRect(&dirty, &whole)) {
+        // GDI+ SetClip changes the coverage of paths cut by a dirty edge
+        // (including a neighbouring icon's feathered shadow). Rasterize whole
+        // intersecting primitives, then clip the *copy*, never their geometry.
+        try {
+            if (art.scratch.size() < area) art.scratch.resize(area);
+        } catch (const std::bad_alloc&) {
+            // A full paint requires no additional layer.
+        }
+        if (art.scratch.size() >= area) {
+            const size_t bytes = size_t(dirty.right - dirty.left) * 4;
+            for (LONG y = dirty.top; y < dirty.bottom; ++y)
+                std::memset(art.scratch.data() + size_t(y) * width + dirty.left, 0, bytes);
+            paintRegion(art.scratch.data(), width, height, scale, art, &dirty);
+            for (LONG y = dirty.top; y < dirty.bottom; ++y) {
+                const size_t offset = size_t(y) * width + dirty.left;
+                std::memcpy(static_cast<BYTE*>(pixels) + offset * 4, art.scratch.data() + offset, bytes);
+            }
+            return dirty;
+        }
+    }
+    std::memset(pixels, 0, area * 4);
+    paintArt(pixels, width, height, scale, art);
+    return whole;
 }
 
 } // namespace vitra::dock

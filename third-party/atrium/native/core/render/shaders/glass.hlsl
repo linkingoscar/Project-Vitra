@@ -211,6 +211,8 @@ float3 blurred(float2 px)
 
 float3 sharpBackdrop(float2 px, float2 off)
 {
+    // The interior has no offset. All three channels address the same pixel.
+    [branch] if (DockScale > 0 && (Dispersion == 0 || all(off == 0))) return bg(px + off, 0);
     float3 sharp;
     sharp.r = bg(px + off * (1 + Dispersion), 0).r;
     sharp.g = bg(px + off, 0).g;
@@ -252,7 +254,8 @@ float4 PSImpl(VSOut i, bool basic)
     // Beyond it, skip four multi-part distance evaluations. Ripples use their own direction.
     float2 n = 0;
     float rimWidth = 1.6 * max(1.0, DockScale);
-    [branch] if ((DockScale <= 0 && (basic || PartCount < 0.5)) || depth <= max(rimWidth, Edge * 1.6))
+    float bevelEnd = DockScale > 0 ? 2.6 * rimWidth : rimWidth;
+    [branch] if ((DockScale <= 0 && (basic || PartCount < 0.5)) || depth <= max(bevelEnd, Edge * 1.6))
     {
         float e = 1.0;
         float2 g = float2(Dist(px + float2(e, 0), basic) - Dist(px - float2(e, 0), basic), Dist(px + float2(0, e), basic) - Dist(px - float2(0, e), basic));

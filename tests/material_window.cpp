@@ -468,6 +468,12 @@ void recovery(const wchar_t* exe, const fs::path& dir)
     app.customize(editor, false);
     post(editor, WM_KEYDOWN, VK_F4);
     app.wait([&] { return stopped() && !app.visible(Editor::className); }, "F4 did not retire the draft and source");
+    app.wait([&] {
+        wchar_t title[128]{};
+        GetWindowTextW(panel, title, ARRAYSIZE(title));
+        return stopped() && wcsstr(title, L"已停采 1/1");
+    }, "main Dock failed to report local stop after retirement");
+    std::puts("Recovery: F4 receipt visible after worker retirement");
     const auto reads = property(L"TestFrameReads");
     require(reads && !fs::exists(config), "presentation saved a draft or lacked prior frames");
     send(panel, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK);
@@ -656,6 +662,9 @@ void session(const wchar_t* exe, const fs::path& dir)
     };
     hide();
     const auto before = reads();
+    mark(L"TestDockEdge", 5);
+    pauseCheck();
+    require(!IsWindowVisible(panel) && reads() == before, "missing pointer resumed capture");
     mark(L"TestDockEdge", 3);
     app.wait([&] { return app.showing(670) && reads() > before; }, "edge did not restart frost");
     mark(L"TestFullscreen");

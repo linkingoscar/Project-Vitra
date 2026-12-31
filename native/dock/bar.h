@@ -100,7 +100,7 @@ private:
     SIZE size{};
     RECT lastLayer{};
     BYTE opacity{255};
-    bool fading{};
+    bool fading{}, inputChanged{};
     ULONGLONG until{}, nextScan{};
     double frame{}, lastTick{}, period{1. / 60.};
     HMONITOR clockDisplay{};

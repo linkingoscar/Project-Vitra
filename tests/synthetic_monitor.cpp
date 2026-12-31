@@ -106,6 +106,7 @@ bool dockPointer(HWND input, POINT& point)
     if (!GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor)) return false;
     const auto& work = monitor.rcWork;
     const auto edge = reinterpret_cast<UINT_PTR>(GetPropW(input, L"TestDockEdge"));
+    if (edge == 5) return false;
     point = {(work.left + work.right) / 2, (work.top + work.bottom) / 2};
     if (edge == 1) point.y = work.bottom - 1;
     if (edge == 2) point.y = work.top;

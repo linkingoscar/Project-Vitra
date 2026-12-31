@@ -512,6 +512,14 @@ DWORD Bar::motionWait(DWORD idleWait)
         if (clock.Running()) clock.Pause();
         return idleWait;
     }
+    // A snapped reorder can settle after every mouse sample. If a full
+    // refresh is already due, consume it before restarting the clock. Keep
+    // input and vblank on the same budget, allowing for a little jitter.
+    const double sample = lume::platform::windows::AnimationSeconds();
+    if (animating && inputChanged && (reduced || sample - lastTick >= period * .90)) {
+        advanceFrame(sample);
+        if (!needsFrames()) return idleWait;
+    }
     // A focus or pointer event can be sent while the shell is dispatching
     // another call. Start the worker only after returning to the UI pump.
     if (!reduced && !clockFailed && !clock.Running()) {
@@ -524,7 +532,7 @@ DWORD Bar::motionWait(DWORD idleWait)
     // Lume's clock coalesces vblanks for this specific monitor. The timed
     // wait is a watchdog only. Neither pointer messages nor it create an
     // independent fixed-rate stream of draws between real refreshes.
-    const double interval = period * (clock.Running() ? 1.20 : 1.);
+    const double interval = period * (clock.Running() && clock.LastVBlank() ? 1.10 : 1.);
     const double now = lume::platform::windows::AnimationSeconds();
     if ((reduced && animating) || now - lastTick >= interval) advanceFrame(now);
     if (!needsFrames()) return idleWait;
@@ -550,6 +558,7 @@ void Bar::advanceFrame(double now)
 
 void Bar::stepMotion(double now)
 {
+    inputChanged = false;
     animating = layout::advance(art, dpi, pointerX, (now - frame) * 1000., reduced);
     frame = now;
     if (art.motionChanged && draw(true)) observeDockFrame(input, art.pressed >= 0);
@@ -585,6 +594,7 @@ void Bar::target(int hover, int focus, std::optional<double> pointer)
     art.hovered = hover;
     art.focused = focus;
     pointerX = pointer;
+    inputChanged = true;
     // Coalesce high-rate motion to the newest pointer sample per frame.
     scheduleMotion();
 }
@@ -1056,7 +1066,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             return 0;
         }
         const auto now = lume::platform::windows::AnimationSeconds();
-        if (now - lastTick >= period * .45) advanceFrame(now);
+        if (now - lastTick >= period * .65) advanceFrame(now);
         return 0;
     }
     // Coalesce previously posted show/page requests until release. Display

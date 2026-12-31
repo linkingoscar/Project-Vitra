@@ -100,6 +100,20 @@ void glass(Lens& lens, ID3D11Texture2D* grid, const layout::Placement& p, Image&
     // Timing is diagnostic only. A shared WARP runner is not a GPU benchmark.
     Renderer plain(Renderer::Offscreen{}, gpu, desc.Width, desc.Height, false, true, false);
     const auto params = mapMaterial(g, Material::Clear, clear);
+    auto sharp = params;
+    sharp.blurMix = 0;
+    sharp.dispersion = 0;
+    plain.UpdateBackdrop(grid, r.left, r.top);
+    require(plain.Present(sharp, {}) && plain.Present(params, {}), "static sharp-to-blur edit failed");
+    gpu.context->CopyResource(stage.get(), plain.OffscreenTarget());
+    winrt::check_hresult(gpu.context->Map(stage.get(), 0, D3D11_MAP_READ, 0, &map));
+    bool refreshed = true;
+    for (UINT y = 0; y < desc.Height; ++y)
+        refreshed &= !std::memcmp(direct.data() + size_t(y) * desc.Width,
+                                  static_cast<BYTE*>(map.pData) + y * map.RowPitch, desc.Width * 4);
+    gpu.context->Unmap(stage.get(), 0);
+    require(refreshed, "deferred mip chain stale after sharp-to-blur edit");
+    std::puts("Dock static blur: deferred mip chain matched fresh render");
     using Clock = std::chrono::steady_clock;
     using Paint = std::function<void(ID2D1DeviceContext2*)>;
     const Paint noop = [](auto*) {};

@@ -38,6 +38,8 @@ struct Source {
     const atrium::Gpu& gpu;
     winrt::com_ptr<ID3D11Texture2D> still, frame;
     winrt::com_ptr<ID3D11Query> complete;
+    winrt::com_ptr<ID3D11DeviceContext3> async;
+    winrt::handle ready;
 
     Source(const atrium::Gpu& device, const Pixels& image) : gpu(device)
     {
@@ -48,19 +50,40 @@ struct Source {
         winrt::check_hresult(gpu.device->CreateTexture2D(&desc, nullptr, frame.put()));
         const D3D11_QUERY_DESC query{D3D11_QUERY_EVENT};
         winrt::check_hresult(gpu.device->CreateQuery(&query, complete.put()));
+        async = gpu.context.try_as<ID3D11DeviceContext3>();
+        if (async) {
+            ready = winrt::handle(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            if (!ready) winrt::throw_last_error();
+        }
     }
 
-    void finish() const
+    // One outstanding marker. Submit before painting the CPU icon layer so
+    // WARP can begin rendering immediately. No work spills into another frame.
+    void submit() const
     {
         gpu.context->End(complete.get());
-        gpu.context->Flush();
-        const auto limit = GetTickCount64() + 5000;
+        if (async) async->Flush1(D3D11_CONTEXT_TYPE_ALL, ready.get());
+        else gpu.context->Flush();
+    }
+
+    void wait() const
+    {
+        // Sleep until the completion event, not a system clock tick. A busy
+        // polling thread competes for the same virtual CPUs as WARP. Verify
+        // the query on both paths. MSVC steady_clock uses QPC.
+        const auto limit = Clock::now() + std::chrono::seconds(5);
+        if (async) {
+            const auto result = WaitForSingleObject(ready.get(), 5000);
+            if (result == WAIT_FAILED) winrt::throw_last_error();
+            require(result == WAIT_OBJECT_0, "WARP event timeout");
+        }
+        unsigned polls{};
         for (;;) {
             const auto hr = gpu.context->GetData(complete.get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
             winrt::check_hresult(hr);
             if (hr == S_OK) return;
-            require(GetTickCount64() < limit, "WARP completion timeout");
-            SwitchToThread();
+            require(Clock::now() < limit, "WARP completion timeout");
+            if (++polls < 16 || !SwitchToThread()) YieldProcessor();
         }
     }
 
@@ -187,11 +210,12 @@ Pixels exercise(Lens& lens, const Source& source, const Pixels& desktopImage, Mo
         require(lens.drawDesktop(g, Material::Clear, cache.get(), params, cache.origin()), "offscreen draw failed");
     };
     render();
-    source.finish();
+    source.submit();
+    source.wait();
     const auto original = readback(lens);
     const auto allocation = cache.get();
     Pixels layer(area(overlay));
-    Times total, icons, producer;
+    Times total, icons, producer, generation, submission, wait;
     uint64_t copied{}, painted{};
     unsigned redraws{}, paints{};
     for (int i = -warmup; i < hz; ++i) {
@@ -200,10 +224,13 @@ Pixels exercise(Lens& lens, const Source& source, const Pixels& desktopImage, Mo
         source.scroll(document, frame*3, true);
         source.scroll(video, frame*2, false);
         if (mode != Mode::Outside) source.scroll(silk, frame*2, false);
-        source.finish();
+        source.submit();
+        source.wait();
         const auto ready = Clock::now();
         const auto update = cache.copy(gpu, source.frame.get(), storage, plan);
         if (update.redraw) render();
+        const bool submitted = update.pixels || update.redraw;
+        if (submitted) source.submit();
         const auto animate = Clock::now();
         const double x = layout::centerX(0, count, w(g.panel), dpi, art.metrics) +
             (.5 + .49 * std::sin(i*6.283185307179586/hz)) * (count-1) * art.metrics.pitch()*dpi;
@@ -211,13 +238,16 @@ Pixels exercise(Lens& lens, const Source& source, const Pixels& desktopImage, Mo
         layout::advance(art, dpi, x, budget, false, i == -warmup);
         const RECT dirty = repaintArt(layer.data(), w(overlay), h(overlay), dpi, art, i == -warmup);
         const auto paintedAt = Clock::now();
-        if (update.pixels || update.redraw) source.finish();
+        if (submitted) source.wait();
         const auto done = Clock::now();
         if (i < 0) continue;
         using Ms = std::chrono::duration<double, std::milli>;
         total.ms[i] = Ms(done-ready).count();
         icons.ms[i] = Ms(paintedAt-animate).count();
         producer.ms[i] = Ms(done-started).count();
+        generation.ms[i] = Ms(ready-started).count();
+        submission.ms[i] = Ms(animate-ready).count();
+        wait.ms[i] = submitted ? Ms(done-paintedAt).count() : 0.;
         copied += update.pixels;
         redraws += update.redraw;
         if (!IsRectEmpty(&dirty)) {
@@ -242,10 +272,12 @@ Pixels exercise(Lens& lens, const Source& source, const Pixels& desktopImage, Mo
             "damage, animation, or cache reuse invariant failed");
     std::printf("Dock 4K %s frames=%d glass=%u paints=%u copy_bytes/frame=%llu cache_bytes=%llu "
                 "overlay_redraw_pct=%.2f icon_p95_ms=%.3f p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f "
-                "over_6.25ms_pct=%.2f dock_completed_per_s=%.2f with_source_per_s=%.2f\n",
+                "over_6.25ms_pct=%.2f dock_completed_per_s=%.2f with_source_per_s=%.2f "
+                "source_p50_ms=%.3f submit_p50_ms=%.3f wait_p50_ms=%.3f wait_p95_ms=%.3f\n",
                 name, hz, redraws, paints, copied*4/hz, area(storage)*4, 100.*painted/(area(overlay)*hz),
                 icons.percentile(95), total.percentile(50), total.percentile(95), total.percentile(99),
-                total.overBudget(), total.rate(), producer.rate());
+                total.overBudget(), total.rate(), producer.rate(), generation.percentile(50),
+                submission.percentile(50), wait.percentile(50), wait.percentile(95));
     return final;
 }
 
@@ -255,6 +287,8 @@ void run()
     const auto scene = desktop();
     Lens lens(nullptr, nullptr);
     const Source source(lens.gpu(), scene);
+    std::printf("Dock 4K sync=%s, one completed frame per sample\n",
+                source.async ? "Flush1 event + query" : "Flush + query");
     const auto full = exercise(lens, source, scene, Mode::FullControl, "full-control");
     require(full == exercise(lens, source, scene, Mode::Strip, "strip"), "strip mismatch");
     require(full == exercise(lens, source, scene, Mode::Local, "local"), "damage mismatch");

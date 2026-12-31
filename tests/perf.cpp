@@ -312,6 +312,8 @@ bool animate(Child& dock, int rounds, int seconds)
         const double p95 = dock.read(L"TestPerfP95") / 1000.;
         require(hovers >= 3 && drags >= 3 && p95 > 0 && elapsed >= seconds * .9, "incomplete motion sample");
         met &= p95 <= 20;
+        std::printf("Perf split hover_p95_ms=%.3f drag_p95_ms=%.3f\n",
+                    dock.read(L"TestHoverP95") / 1000., dock.read(L"TestDragP95") / 1000.);
         std::printf("Perf animation round=%d seconds=%.2f hover=%zu drag=%zu overlay_submit_p95_ms=%.3f target=%s\n",
                     round, elapsed, hovers, drags, p95, p95 <= 20 ? "met" : "missed");
         if (soak && round % 60 == 0) {

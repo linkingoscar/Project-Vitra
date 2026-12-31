@@ -59,6 +59,9 @@ struct Art {
     } previous;
     bool motionChanged{true};
     RECT damage{};
+    // Reused only by partial repaints. Keep the same origin and row stride
+    // as the committed layer so GDI+ rasterizes identical antialiased edges.
+    std::vector<std::uint32_t> scratch;
     void trackPixels(float dpi);
 
     void resetMotion()
@@ -79,7 +82,7 @@ RECT tileRect(int index, int width, int height, float scale, const Art& state);
 void paintArt(void* pixels, int width, int height, float scale, const Art& state);
 // Reuse the caller's existing premultiplied layer. A full paint is required
 // for a new bitmap, icon, status or theme. Motion keeps untouched pixels.
-RECT repaintArt(void* pixels, int width, int height, float scale, const Art& state, bool full = false);
+RECT repaintArt(void* pixels, int width, int height, float scale, Art& state, bool full = false);
 void paintGlyph(HDC dc, RECT rect, const Tile& tile);
 
 } // namespace vitra::dock

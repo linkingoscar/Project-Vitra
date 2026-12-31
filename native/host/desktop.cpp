@@ -108,6 +108,7 @@ struct Panel {
     dock::VisibilityFade fade;
     LONG groupRound{};
     std::wstring groupStatus;
+    bool refreshGroupCaption{};
     ULONGLONG rescanAt{};
     WPARAM refreshPending{};
     ULONGLONG nextCheck{};
@@ -308,6 +309,7 @@ struct Panel {
         wchar_t caption[96]{};
         swprintf_s(caption, L"%ls · %ls", bar ? L"Vitra Dock" : title, reason);
         SetWindowTextW(input, caption);
+        refreshGroupCaption = !groupStatus.empty();
         SetLayeredWindowAttributes(input, 0, 255, LWA_ALPHA);
         InvalidateRect(input, nullptr, FALSE);
         if (blocked()) ShowWindow(input, SW_HIDE);
@@ -375,10 +377,17 @@ struct Panel {
         }
         const auto report = displays.poll(stopped, !suspended());
         const auto next = report.text();
-        if (next == groupStatus) return;
+        if (next == groupStatus && !refreshGroupCaption) return;
+        refreshGroupCaption = false;
+        const auto previous = L"Vitra Dock · " + groupStatus;
         groupStatus = next;
         bar->groupStatus(groupStatus);
         if (!next.empty()) SetWindowTextW(input, (L"Vitra Dock · " + next).c_str());
+        else if (!live && !session) {
+            wchar_t caption[256]{};
+            GetWindowTextW(input, caption, ARRAYSIZE(caption));
+            if (previous == caption) SetWindowTextW(input, L"Vitra Dock · 纯色");
+        }
     }
 
     void setMaterial(const VgCmd& cmd, bool relayout = false)
@@ -844,11 +853,20 @@ struct Panel {
 
     bool revealDock()
     {
-        if (!bar || !tucked || restricted() || prompting || host.closing() ||
-            dock::primaryFullscreen(input, monitor, true)) return false;
+        if (!bar || !tucked || revealing || restricted() || prompting || host.closing()) return false;
+        // Shell and virtual desktop calls can pump lock, display or F4
+        // messages. Never let an older reveal undo the resulting stop.
+        const auto generation = epoch;
+        revealing = true;
+        struct Reset { bool& flag; ~Reset() { flag = false; } } reset{revealing};
+        const auto eligible = [&] {
+            return generation == epoch && tucked && !restricted() && !prompting && !host.closing() &&
+                   (demo || !displays.requested());
+        };
+        if (dock::primaryFullscreen(input, monitor, true) || !eligible()) return false;
         // Never reuse a hidden frame, including during rapid edge oscillation.
         bar->sync(true);
-        if (!layout()) return false;
+        if (!eligible() || !layout() || !eligible()) return false;
         ++epoch;
         tucked = false;
         KillTimer(input, edgeProbe);
@@ -856,9 +874,8 @@ struct Panel {
         tickFade();
         keepVisibleUntil = GetTickCount64() + 1500;
         host.activity(VG_DOCK_NEAR);
-        revealing = true;
         ShowWindow(input, SW_SHOWNOACTIVATE);
-        revealing = false;
+        if (blocked() || host.closing() || !IsWindowVisible(input)) return false;
         bar->status(false, false, demo ? L"演示模式 · 按 F4 退出" :
                     pendingResume ? L"正在恢复玻璃" : L"纯色 · 从 V 菜单重新开启玻璃");
         bar->show();
@@ -921,6 +938,8 @@ struct Panel {
         }
         POINT p{};
         const bool known = dockPointer(input, p);
+        // An inaccessible pointer (e.g. a desktop switch) is not an edge hit.
+        if (tucked && !known && !demo) return;
         const auto local = relative(p);
         const lume_dock::Screen display{{0, 0, width(screen), height(screen)}, g.area};
         // Lume's work-area edge also reveals a left/right-aligned Dock

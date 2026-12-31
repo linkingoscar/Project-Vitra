@@ -761,7 +761,11 @@ bool GlassRenderer::PresentSpan(std::span<const GlassParams> shapes, const std::
         if (!DrawOverlay(overlay))
             return false;
     } else {
-        PrepareBackdrop(); // a present can need the newest glass before its comparison completes
+        // A sharp-only Dock samples mip 0. Leave the chain dirty until the
+        // next blurred present, including edits on a motionless desktop.
+        if (compareBackdrop_ || std::any_of(normParams_.begin(), normParams_.end(),
+                                             [](const auto& p) { return p.blurMix > 0; }))
+            PrepareBackdrop();
         RenderGlassShapes(rtv_.get(), normParams_);
         lastGlassDrawn_ = true;
         recordPresented = true;
