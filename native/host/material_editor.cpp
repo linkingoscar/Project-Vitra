@@ -312,6 +312,11 @@ bool MaterialEditor::route(MSG& msg)
 {
     if (!window || (msg.hwnd != window && !IsChild(window, msg.hwnd))) return false;
     if (msg.message == WM_KEYDOWN) {
+        if (msg.wParam == '3') {
+            // Stopping capture stays available while a slider has focus.
+            SendMessageW(panel, WM_KEYDOWN, '3', msg.lParam);
+            return true;
+        }
         if (msg.wParam == VK_ESCAPE || (msg.wParam == 'Z' && GetKeyState(VK_CONTROL) < 0)) {
             command(msg.wParam == VK_ESCAPE ? Cancel : Undo);
             return true;

@@ -203,6 +203,9 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
         post(compare, BM_CLICK, 0);
         app.wait([&] { return app.showing(first); }, "compare discarded the pending preview");
         require(!fs::exists(profile), "preview wrote the profile");
+        // The first close asks whether to discard. It must leave the draft active.
+        send(editor, WM_CLOSE);
+        require(IsWindowVisible(editor) && app.showing(first), "dirty close skipped confirmation");
         post(editor, WM_KEYDOWN, VK_ESCAPE);
         app.wait([&] { return !app.visible(Editor::className) && app.showing(initial); },
                  "Escape failed to restore the original");
@@ -242,7 +245,7 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
         checkFailedSave(app, editor, profile, saved, first);
         editor = app.open(first);
         app.preview(editor, second);
-        post(app.panel, WM_KEYDOWN, '3');
+        post(dock ? GetDlgItem(editor, Editor::Transparency) : app.panel, WM_KEYDOWN, '3');
         app.wait([&] {
             BYTE alpha{};
             DWORD affinity{};
@@ -262,6 +265,33 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
         app.close();
         require(readProfile(profile) == saved, "stopping the preview saved an unapplied draft");
     }
+    {
+        Host app(exe, dock);
+        app.start(first);
+        post(app.panel, WM_KEYDOWN, '2');
+        app.wait([&] { return app.showing(670); }, "could not switch to the separate frost preset");
+        auto editor = app.open(670);
+        require(!IsWindowEnabled(GetDlgItem(editor, Editor::Refraction)) &&
+                !IsWindowEnabled(GetDlgItem(editor, Editor::Dispersion)), "frost allowed clear-only controls");
+        app.preview(editor, second);
+        post(GetDlgItem(editor, Editor::Reset), BM_CLICK, 0);
+        app.wait([&] { return app.showing(670); }, "reset did not restore the frost default");
+        app.preview(editor, second);
+        post(GetDlgItem(editor, Editor::Apply), BM_CLICK, 0);
+        app.wait([&] {
+            return !app.visible(Editor::className) && app.showing(second) &&
+                   readProfile(profile).find("\"selected\": \"frost\"") != std::string::npos;
+        }, "applying frost did not persist its selection");
+        app.close();
+    }
+    {
+        Host app(exe, dock);
+        app.start(second);
+        post(app.panel, WM_KEYDOWN, '1');
+        app.wait([&] { return app.showing(first); }, "frost changed the clear preset");
+        app.close();
+    }
+    std::puts("Material preset isolation, dirty close, frost reset and startup selection passed");
 }
 
 } // namespace
