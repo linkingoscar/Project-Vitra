@@ -149,6 +149,14 @@ void IconCache::collect(ULONGLONG now)
     }
 }
 
+void IconCache::suspend()
+{
+    // The STA dispatches only one decode at a time. Retain bounded warm pixels
+    // and retry deadlines. The next update revalidates the in-flight key.
+    for (auto& queue : cache.jobs) queue.clear();
+    cache.queuedTier.clear();
+}
+
 void IconCache::update(std::span<const IconSource> sources, int pixels, ULONGLONG now)
 {
     const int size = std::clamp(pixels, 1, maxPixels);
@@ -169,8 +177,7 @@ void IconCache::update(std::span<const IconSource> sources, int pixels, ULONGLON
     if (cache.SetVisible(0, keys)) {
         // Cancel pending work on a page, scale or identity change. Even if a
         // previous key becomes visible again, discard its in-flight result.
-        for (auto& queue : cache.jobs) queue.clear();
-        cache.queuedTier.clear();
+        suspend();
         if (cache.activeJob && !visible.contains(*cache.activeJob)) obsolete = true;
     }
     collect(now);

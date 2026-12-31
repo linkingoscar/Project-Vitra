@@ -356,7 +356,7 @@ std::wstring Catalog::pinSource(Id app, std::wstring* model) const
     return {};
 }
 
-std::vector<Window> Catalog::scan()
+std::vector<Window> Catalog::scan(HWND priorForeground)
 {
     std::vector<HWND> list;
     list.reserve(8192);
@@ -364,7 +364,10 @@ std::vector<Window> Catalog::scan()
     std::vector<Target> next;
     std::vector<Window> windows;
     std::set<Id> live;
-    const auto active = GetForegroundWindow();
+    auto active = GetForegroundWindow();
+    // Clicking the Dock transfers foreground before the button-up scan.
+    if (active && pid(active) == GetCurrentProcessId() && IsWindow(priorForeground))
+        active = priorForeground;
     for (const HWND hwnd : list) {
         Target item;
         if (!inspect(hwnd, state->desktops.Get(), item)) continue;

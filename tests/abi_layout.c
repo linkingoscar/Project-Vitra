@@ -45,7 +45,7 @@ CHECK_OFFSET(VgEvent, state, 28);
 CHECK_OFFSET(VgEvent, blockers, 32);
 CHECK_OFFSET(VgEvent, reason, 36);
 
-VG_ASSERT(VG_DOCK_VERSION == 0x00020000u, "Dock ABI version");
+VG_ASSERT(VG_DOCK_VERSION == 0x00030000u, "Dock ABI version");
 VG_ASSERT(sizeof(VgDockPin) == 10640, "VgDockPin size");
 VG_ASSERT(VG_ALIGNOF(VgDockPin) == 8, "VgDockPin alignment");
 CHECK_OFFSET(VgDockPin, app, 0);
@@ -73,14 +73,15 @@ CHECK_OFFSET(VgDockInventory, reserved, 12);
 CHECK_OFFSET(VgDockInventory, revision, 16);
 CHECK_OFFSET(VgDockInventory, windows, 24);
 
-VG_ASSERT(sizeof(VgDockItem) == 144, "VgDockItem size");
+VG_ASSERT(sizeof(VgDockItem) == 152, "VgDockItem size");
 VG_ASSERT(VG_ALIGNOF(VgDockItem) == 8, "VgDockItem alignment");
 CHECK_OFFSET(VgDockItem, app, 0);
 CHECK_OFFSET(VgDockItem, flags, 8);
 CHECK_OFFSET(VgDockItem, count, 12);
 CHECK_OFFSET(VgDockItem, label, 16);
+CHECK_OFFSET(VgDockItem, cycle_token, 144);
 
-VG_ASSERT(sizeof(VgDockScene) == 5784, "VgDockScene size");
+VG_ASSERT(sizeof(VgDockScene) == 6104, "VgDockScene size");
 VG_ASSERT(VG_ALIGNOF(VgDockScene) == 8, "VgDockScene alignment");
 CHECK_OFFSET(VgDockScene, size, 0);
 CHECK_OFFSET(VgDockScene, version, 4);

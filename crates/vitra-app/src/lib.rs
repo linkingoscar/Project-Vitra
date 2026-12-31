@@ -50,6 +50,7 @@ fn mode(event: sys::VgEvent) -> Mode {
 
 fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Result<(), i32> {
     let mut controller = Controller::new(solid);
+    let mut visibility = dock.as_ref().map(|d| dock::autohide::AutoHide::start(d, host)).transpose()?;
     loop {
         // Receipts can arrive before the corresponding state. Drain queued
         // notifications before deciding what the most recent user choice means.
@@ -83,11 +84,17 @@ fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Res
                     }
                 }
                 sys::VG_CLOSED => {
+                    if let (Some(policy), Some(d)) = (&mut visibility, &dock) {
+                        policy.tick(d, host)?;
+                    }
                     controller.close();
                     return if event.hr < 0 { Err(event.hr) } else { Ok(()) };
                 }
                 _ => return Err(sys::VG_VERSION),
             }
+        }
+        if let (Some(policy), Some(d)) = (&mut visibility, &dock) {
+            policy.tick(d, host)?;
         }
         if let Some(request) = controller.command() {
             match host.submit(encode(request)?) {

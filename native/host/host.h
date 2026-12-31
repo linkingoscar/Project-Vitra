@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vitra_glass.h"
+#include "dock_visibility.h"
 #include <windows.h>
 #include <winrt/base.h>
 
@@ -16,6 +17,7 @@
 // threads. The controller receives owned copies of snapshots and user-approved pins.
 struct VgHost {
     struct Dock {
+        DockVisibility visibility;
         VgDockInventory inventory{sizeof(VgDockInventory), VG_DOCK_VERSION};
         std::optional<VgDockScene> scene;
         std::array<uint32_t, 16> edits{};

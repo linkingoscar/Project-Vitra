@@ -151,6 +151,11 @@ void run()
     poll(cache, page, 256, 14000);
     require(cache.bytes() == bytes && !cache.find(300).Empty() && cache.find(339).Empty() &&
             calls == before + 40, "pruning discarded a visible item or retained stale bytes");
+    const auto retained = cache.find(300).pixels;
+    cache.suspend();
+    poll(cache, page, 256, 14500);
+    require(cache.find(300).pixels == retained && calls == before + 40,
+            "retract and reveal decoded an unchanged icon");
     poll(cache, {}, 256, 15000);
     require(!cache.busy() && cache.bytes() == 0, "empty page did not release its cache");
 

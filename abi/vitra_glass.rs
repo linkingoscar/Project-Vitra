@@ -30,7 +30,7 @@ pub const VG_CLOSED: u32 = 7;
 pub const VG_DOCK_CHANGED: u32 = 8;
 pub const VG_DOCK_EDIT: u32 = 9;
 
-pub const VG_DOCK_VERSION: u32 = 0x0002_0000;
+pub const VG_DOCK_VERSION: u32 = 0x0003_0000;
 pub const VG_DOCK_ROLLBACK: u32 = 1;
 pub const VG_DOCK_PINNED: u32 = 1;
 pub const VG_DOCK_ACTIVE: u32 = 2;
@@ -155,6 +155,7 @@ pub struct VgDockItem {
     pub flags: u32,
     pub count: u32,
     pub label: [u16; 64],
+    pub cycle_token: u64,
 }
 
 #[repr(C)]
@@ -226,8 +227,9 @@ const _: () = {
     assert!(offset_of!(VgDockWindow, label) == 24);
     assert!(size_of::<VgDockInventory>() == 19480);
     assert!(offset_of!(VgDockInventory, windows) == 24);
-    assert!(size_of::<VgDockItem>() == 144);
+    assert!(size_of::<VgDockItem>() == 152);
     assert!(offset_of!(VgDockItem, label) == 16);
-    assert!(size_of::<VgDockScene>() == 5784);
+    assert!(offset_of!(VgDockItem, cycle_token) == 144);
+    assert!(size_of::<VgDockScene>() == 6104);
     assert!(offset_of!(VgDockScene, items) == 24);
 };

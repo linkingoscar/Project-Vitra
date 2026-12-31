@@ -34,7 +34,7 @@
 
 /* 1..8 builtins, 16..55 explicit local bindings, >=256 session-only windows.
    Pin records are copied separately, never embedded in frame snapshots. */
-#define VG_DOCK_VERSION 0x00020000u
+#define VG_DOCK_VERSION 0x00030000u
 #define VG_DOCK_ROLLBACK 1u
 typedef struct VgDockPin {
     uint64_t app;
@@ -54,6 +54,9 @@ typedef struct VgDockItem {
     uint64_t app;
     uint32_t flags, count; /* flags bit 0 pinned, bit 1 foreground */
     uint16_t label[64];
+    /* Suggested next window at this revision. Zero disables cycling.
+       Native input must revalidate this session token before activation. */
+    uint64_t cycle_token;
 } VgDockItem;
 typedef struct VgDockScene {
     uint32_t size, version, count, reserved;

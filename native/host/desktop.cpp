@@ -17,6 +17,7 @@ constexpr auto visualClass = L"VitraDesktopSurface";
 constexpr auto title = L"Vitra Glass";
 constexpr UINT_PTR checkState = 1;
 constexpr UINT_PTR refreshWindows = 2;
+constexpr UINT statePeriod = 200;
 
 POINT mouse(LPARAM param) { return {GET_X_LPARAM(param), GET_Y_LPARAM(param)}; }
 LONG width(RECT r) { return r.right - r.left; }
@@ -87,17 +88,20 @@ struct Panel {
     std::unique_ptr<dock::Bar> bar;
     dock::WindowEvents events;
     WPARAM refreshPending{};
+    ULONGLONG nextCheck{};
     std::unique_ptr<DesktopSession> session;
     std::optional<VgCmd> restarting;
     UINT_PTR epoch{1};
     uint64_t awaiting{}, quiescing{};
     int drag{HTTRANSPARENT};
     bool registered{}, closing{}, prompting{}, locked{}, disconnected{}, asleep{}, full{}, live{};
-    bool manual{}, hidden{}, demo{};
+    bool manual{}, hidden{}, demo{}, tucked{}, revealing{};
+    ULONGLONG keepVisibleUntil{GetTickCount64() + 2000};
     const wchar_t* status = L"纯色 · 采集已关闭";
 
     bool suspended() const { return locked || disconnected || asleep; }
-    bool blocked() const { return suspended() || full || hidden || closing; }
+    bool restricted() const { return suspended() || full || hidden || closing; }
+    bool blocked() const { return restricted() || tucked; }
 
     void stopDrag()
     {
@@ -212,7 +216,7 @@ struct Panel {
         InvalidateRect(input, nullptr, FALSE);
         if (blocked()) ShowWindow(input, SW_HIDE);
         if (bar) {
-            if (blocked() || IsIconic(input)) bar->hide();
+            if (blocked() || IsIconic(input)) bar->hide(tucked && !restricted());
             bar->status(false, false, reason);
         }
         publish(code, hr);
@@ -318,7 +322,7 @@ struct Panel {
             if (!blocked()) ShowWindow(input, SW_SHOWNOACTIVATE);
             return;
         }
-        if (cmd.op == VG_SYNC && (cmd.flags & VG_RESUME) && !session && !suspended() && !full) {
+        if (cmd.op == VG_SYNC && (cmd.flags & VG_RESUME) && !session && !suspended() && !full && !tucked) {
             demo = hidden = false;
             if (!IsWindowVisible(input)) ShowWindow(input, SW_SHOWNOACTIVATE);
         }
@@ -438,7 +442,11 @@ struct Panel {
     {
         if (condition == value) return;
         condition = value;
-        if (value) pause(L"已暂停 · 需要重新授权");
+        if (value) {
+            if (bar) host.dock->visibility.activity(VG_DOCK_BLOCKED);
+            tucked = false;
+            pause(L"已暂停 · 需要重新授权");
+        }
         else {
             ++epoch;
             // A fullscreen app may have moved into the foreground while the
@@ -446,6 +454,7 @@ struct Panel {
             if (&condition != &full && !suspended() && !closing)
                 full = dock::primaryFullscreen(input, monitor);
             if (!blocked()) {
+                keepVisibleUntil = GetTickCount64() + 2000;
                 layout();
                 ShowWindow(input, SW_SHOWNOACTIVATE);
             }
@@ -510,6 +519,64 @@ struct Panel {
         bar->windowsChanged();
     }
 
+    bool revealDock()
+    {
+        if (!bar || !tucked || restricted() || prompting || host.closing() ||
+            dock::primaryFullscreen(input, monitor)) return false;
+        // While hidden we have no capture grant. Only show the solid layers.
+        bar->sync(true);
+        if (!layout()) return false;
+        ++epoch;
+        tucked = false;
+        keepVisibleUntil = GetTickCount64() + 1500;
+        host.dock->visibility.activity(VG_DOCK_NEAR);
+        revealing = true;
+        ShowWindow(input, SW_SHOWNOACTIVATE);
+        revealing = false;
+        bar->status(false, false, L"纯色 · 从 V 菜单重新开启玻璃");
+        bar->show();
+        publish();
+        return IsWindowVisible(input) != FALSE;
+    }
+
+    void updateVisibility()
+    {
+        if (!bar) return;
+        auto& state = host.dock->visibility;
+        if (restricted() || prompting || (!tucked && (!IsWindowVisible(input) || IsIconic(input)))) {
+            state.activity(VG_DOCK_BLOCKED);
+            return;
+        }
+        if (!tucked && state.saveFailed.exchange(false)) bar->notice(L"隐藏设置仅本次有效");
+        const auto mode = state.mode();
+        if (mode == VG_DOCK_FLOAT) {
+            if (tucked) revealDock();
+            else state.activity(0);
+            return;
+        }
+        const auto foreground = GetForegroundWindow();
+        const bool maximized = mode == VG_DOCK_AVOID && foreground && foreground != input &&
+            IsWindowVisible(foreground) && !IsIconic(foreground) && IsZoomed(foreground) &&
+            MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) == monitor;
+        const auto& g = view.geometry;
+        RECT zone = g.panel;
+        const LONG halo = std::lround(12 * g.scale);
+        InflateRect(&zone, halo, halo);
+        zone.bottom = g.area.bottom;
+        if (tucked) zone.top = zone.bottom - std::max(1L, std::lround(20 * g.scale));
+        POINT p{};
+        const bool nearby = !dockPointer(input, p) || PtInRect(&zone, relative(p)) ||
+            GetTickCount64() < keepVisibleUntil || bar->interacting();
+        const bool retract = state.activity((nearby ? VG_DOCK_NEAR : 0) |
+                                            (maximized ? VG_DOCK_MAXIMIZED : 0));
+        if (tucked) {
+            if (nearby || (mode == VG_DOCK_AVOID && !maximized)) revealDock();
+        } else if (retract) {
+            tucked = true;
+            pause(L"自动隐藏 · 采集已停止");
+        }
+    }
+
     void refresh()
     {
         // Hook callbacks never touch the inventory or the capture session.
@@ -521,14 +588,25 @@ struct Panel {
         if (!closing && !prompting && !suspended())
             restrict(full, dock::primaryFullscreen(input, monitor));
         reconcile();
+        updateVisibility();
         if (bar && !blocked() && !prompting && IsWindowVisible(input) && !IsIconic(input) &&
             bar->sync(true)) layout();
+    }
+
+    void check()
+    {
+        nextCheck = GetTickCount64() + statePeriod;
+        dispatch();
+        if (!closing || session) refresh();
+        if (GetTickCount64() >= nextCheck) nextCheck = GetTickCount64() + statePeriod;
     }
 
     LRESULT handle(UINT msg, WPARAM w, LPARAM l)
     {
         if (bar) {
-            if (auto result = bar->handle(msg, w, l, !blocked() && !prompting)) return *result;
+            if (auto result = bar->handle(msg, w, l, !restricted() && !prompting)) return *result;
+            if ((blocked() || prompting) && ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
+                msg == WM_KEYDOWN)) return 0;
         }
         switch (msg) {
         case WM_PAINT: paint(); return 0;
@@ -536,8 +614,8 @@ struct Panel {
         case WM_SHOWWINDOW:
             if (!w && !blocked() && (session || prompting)) pause(L"采集已暂停");
             if (bar) {
-                if (!w) bar->hide();
-                else PostMessageW(input, dock::Bar::relayout, 0, 0);
+                if (!w) bar->hide(tucked && !restricted());
+                else if (!revealing) PostMessageW(input, dock::Bar::relayout, 0, 0);
             }
             break;
         case WM_SIZE:
@@ -597,6 +675,7 @@ struct Panel {
         case WM_KEYDOWN:
             if (!(l & (1LL << 30)) || (w >= VK_LEFT && w <= VK_DOWN)) key(w);
             return 0;
+        case dock::Bar::reveal: return revealDock();
         case dock::Bar::relayout:
             if (bar && !blocked() && !prompting) layout();
             return 0;
@@ -617,11 +696,7 @@ struct Panel {
             return 0;
         case WM_TIMER:
             if (w == refreshWindows && refreshPending && !closing) refresh();
-            if (w == checkState) {
-                dispatch();
-                if (closing && !session) return 0;
-                refresh();
-            }
+            if (w == checkState && (!bar || GetTickCount64() >= nextCheck)) check();
             return 0;
         case WM_WTSSESSION_CHANGE:
             if (w == WTS_SESSION_LOCK || w == WTS_SESSION_UNLOCK)
@@ -722,7 +797,7 @@ int run(HINSTANCE instance, VgHost& host)
         if (!panel.bar->create()) return 1;
         panel.listen();
     }
-    if (!panel.layout() || !SetTimer(panel.input, checkState, 200, nullptr)) return 1;
+    if (!panel.layout() || !SetTimer(panel.input, checkState, statePeriod, nullptr)) return 1;
     if (!panel.registered || !panel.visual) panel.status = L"窗口保护不可用";
     if (panel.bar && dock::primaryFullscreen(panel.input, panel.monitor)) {
         panel.full = panel.manual = true;
@@ -733,10 +808,28 @@ int run(HINSTANCE instance, VgHost& host)
     UpdateWindow(panel.input);
     host.attach(panel.input);
     panel.publish();
-    panel.dispatch();
+    // Existing windows may predate hook registration. Seed the controller
+    // before the first periodic fallback, including a solid-only startup.
+    if (panel.bar) panel.check();
+    else panel.dispatch();
     MSG msg{};
     int result{};
-    while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+    for (;;) {
+        if (panel.bar && !panel.closing) {
+            // WM_TIMER is low priority. Keep the same deadline even during
+            // sustained posted messages. The HWND timer covers modal pumps.
+            const auto now = GetTickCount64();
+            if (now >= panel.nextCheck) {
+                panel.check();
+                continue;
+            }
+            const auto timeout = panel.bar->motionWait(DWORD(panel.nextCheck - now));
+            const auto wait = MsgWaitForMultipleObjectsEx(0, nullptr, timeout,
+                                                           QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (wait == WAIT_FAILED) return 1;
+            if (wait == WAIT_TIMEOUT || !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) continue;
+            if (msg.message == WM_QUIT) break;
+        } else if ((result = GetMessageW(&msg, nullptr, 0, 0)) <= 0) break;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <iterator>
 
 namespace {
 std::atomic_flag inUse{};
@@ -299,11 +300,36 @@ int VgHost::forgetPin(uint64_t app)
     return VG_OK;
 }
 
+// A token is meaningful only for its own application in the exact inventory
+// used to build this scene. The UI checks live process identity before switching.
+static bool boundCycle(const VgDockInventory& inventory, const VgDockItem& tile)
+{
+    if (inventory.count > std::size(inventory.windows)) return false;
+    uint32_t members{}, active{};
+    uint64_t first{};
+    bool found{};
+    for (uint32_t i = 0; i < inventory.count; ++i) {
+        const auto& window = inventory.windows[i];
+        if (window.token == tile.cycle_token) {
+            if (found || window.app != tile.app || window.active) return false;
+            found = true;
+        }
+        if (window.app == tile.app) {
+            if (members == 0) first = window.token;
+            ++members;
+            if (window.active) ++active;
+        }
+    }
+    return found && members == tile.count && active <= 1 && bool(tile.flags & 2) == bool(active)
+        && (active || first == tile.cycle_token);
+}
+
 static bool boundScene(const VgHost::Dock& dock, const VgDockScene& scene, bool initial)
 {
     size_t count{};
     for (uint32_t i = 0; i < scene.count; ++i) {
         const auto& tile = scene.items[i];
+        if (tile.cycle_token && !boundCycle(dock.inventory, tile)) return false;
         if (!customSlot(tile.app)) continue;
         const auto it = dock.bindings.find(tile.app);
         if (it == dock.bindings.end() || !std::equal(std::begin(tile.label), std::end(tile.label),
@@ -357,6 +383,7 @@ static bool validDock(const VgDockScene& scene, bool initial)
         if (!item.app || (item.app > 8 && item.app < 256 && !customSlot(item.app)) ||
             (customSlot(item.app) && !fixed) || (fixed && item.app >= 256) ||
             (item.flags & ~3u) || item.count > 128 || item.label[63] ||
+            (item.cycle_token && item.count < 2) ||
             (initial && (!fixed || item.count))) return false;
         pinned |= fixed;
         for (uint32_t j = 0; j < i; ++j) if (scene.items[j].app == item.app) return false;
@@ -440,8 +467,9 @@ extern "C" int32_t __cdecl vg_dock_read(VgHost* host, VgDockInventory* out)
 
 extern "C" int32_t __cdecl vg_dock_set(VgHost* host, const VgDockScene* scene)
 {
-    if (!host || !scene || !validDock(*scene, false)) return VG_INVALID;
+    if (!host || !scene) return VG_INVALID;
     if (scene->version != VG_DOCK_VERSION) return VG_VERSION;
+    if (!validDock(*scene, false)) return VG_INVALID;
     return boundary([&] { return host->setDock(*scene); });
 }
 

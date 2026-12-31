@@ -3,8 +3,8 @@
 // Copyright (c) 2026 Jayson Christopher Lim. MIT.
 // Vitra uses session tokens instead of HWNDs and filters the inventory like Pins.
 
-use super::{Pins, Window};
-use std::collections::{BTreeMap, BTreeSet};
+use super::{Group, Pins, Window};
+use std::collections::BTreeMap;
 
 fn next_in_ring(ring: &[u64], cur: u64, alive: impl Fn(u64) -> bool) -> Option<u64> {
     let at = ring.iter().position(|&h| h == cur)?;
@@ -25,23 +25,55 @@ fn update_ring(ring: &mut Vec<u64>, now: &[u64]) {
 /// One instance per native catalog session. Never persist these tokens.
 #[derive(Default)]
 pub struct WindowCycles {
-    rings: BTreeMap<u64, Vec<u64>>,
+    rings: BTreeMap<u64, Ring>,
+}
+
+#[derive(Default)]
+struct Ring {
+    order: Vec<u64>,
+    observed: Vec<u64>,
+    active: Option<u64>,
+    ambiguous: bool,
 }
 
 impl WindowCycles {
-    /// Replace the inventory using a complete snapshot, preserving the order of
-    /// surviving tokens when a change of focus reshuffles the system Z-order.
-    pub fn refresh(&mut self, pins: &Pins, windows: &[Window]) {
-        let mut seen = BTreeSet::new();
-        let mut now = BTreeMap::<u64, Vec<u64>>::new();
-        for window in windows {
-            if pins.accept_window(window, &mut seen) {
-                now.entry(window.app).or_default().push(window.token);
-            }
+    /// Group and cycle the same accepted tokens in one pass. Only window
+    /// snapshots update the ring. A proposal alone never moves the cursor.
+    pub fn groups(
+        &mut self,
+        pins: &Pins,
+        windows: impl IntoIterator<Item = Window>,
+        limit: usize,
+    ) -> Vec<Group> {
+        for ring in self.rings.values_mut() {
+            ring.observed.clear();
+            ring.active = None;
+            ring.ambiguous = false;
         }
-        self.rings.retain(|app, _| now.contains_key(app));
-        for (app, tokens) in now {
-            update_ring(self.rings.entry(app).or_default(), &tokens);
+        let groups = pins.groups_observed(windows, limit, |window| {
+            let ring = self.rings.entry(window.app).or_default();
+            ring.observed.push(window.token);
+            if window.active && ring.active.replace(window.token).is_some() {
+                ring.ambiguous = true;
+            }
+        });
+        self.rings.retain(|_, ring| {
+            update_ring(&mut ring.order, &ring.observed);
+            !ring.order.is_empty()
+        });
+        groups
+    }
+
+    /// Enter a background group through its topmost window. Once focused,
+    /// follow the stable order even if Windows reorders the entire Z-stack.
+    pub fn target(&self, app: u64) -> Option<u64> {
+        let ring = self.rings.get(&app)?;
+        if ring.ambiguous || ring.order.len() < 2 {
+            return None;
+        }
+        match ring.active {
+            Some(current) => next_in_ring(&ring.order, current, |_| true),
+            None => ring.observed.first().copied(),
         }
     }
 
@@ -55,7 +87,7 @@ impl WindowCycles {
         alive: impl Fn(u64) -> bool,
         activate: impl FnOnce(u64) -> bool,
     ) -> Option<u64> {
-        let next = next_in_ring(self.rings.get(&app)?, current, alive)?;
+        let next = next_in_ring(&self.rings.get(&app)?.order, current, alive)?;
         activate(next).then_some(next)
     }
 }
@@ -104,8 +136,10 @@ mod tests {
         let mut cycles = WindowCycles::default();
         let pins = Pins::default();
         let max = u64::MAX;
-        cycles.refresh(&pins, &[window(2, max), window(2, 5), window(2, 6)]);
-        cycles.refresh(&pins, &[window(2, 6), window(2, 5), window(2, max)]);
+        let _ = cycles.groups(&pins, [window(2, max), window(2, 5), window(2, 6)], 40);
+        assert_eq!(cycles.target(2), Some(max));
+        let _ = cycles.groups(&pins, [window(2, 6), window(2, 5), window(2, max)], 40);
+        assert_eq!(cycles.target(2), Some(6));
         let all = |_| true;
         assert_eq!(cycles.activate_next(2, max, all, |_| false), None);
         assert_eq!(cycles.activate_next(2, max, all, all), Some(5));
@@ -124,12 +158,16 @@ mod tests {
             window(256, 8),
             window(256, 9),
         ];
-        cycles.refresh(&pins, &windows);
+        let groups = cycles.groups(&pins, windows, 40);
+        assert_eq!(groups.iter().find(|g| g.app == 256).unwrap().count, 2);
+        assert_eq!(cycles.target(256), Some(8));
+        assert_eq!(cycles.target(1), None);
         let all = |_| true;
         assert_eq!(cycles.activate_next(1, 7, all, |_| panic!()), None);
         assert_eq!(cycles.activate_next(256, 7, all, |_| panic!()), None);
         assert_eq!(cycles.activate_next(256, 9, all, all), Some(8));
-        cycles.refresh(&pins, &[]);
+        let _ = cycles.groups(&pins, [], 40);
+        assert_eq!(cycles.target(256), None);
         assert_eq!(cycles.activate_next(256, 9, all, |_| panic!()), None);
     }
 }
