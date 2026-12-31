@@ -20,6 +20,26 @@
         "copy": "native/modules/atrium/taskbar_volume_gesture.h"
       },
       {
+        "source": "native/core/ui/launchpad_model.h",
+        "copy": "native/modules/atrium/launchpad_model.h",
+        "blob": "dd07ac40006f33722bd9c6e3b82b53c7bea120a9"
+      },
+      {
+        "source": "native/core/ui/folder_stack_layout.h",
+        "copy": "native/modules/atrium/folder_stack_layout.h",
+        "blob": "775b99de22a41155165b563af242108fdb9dd891"
+      },
+      {
+        "source": "native/core/render/genie_mesh.h",
+        "copy": "native/modules/atrium/genie_mesh.h",
+        "blob": "6b6b88890f0b6e29e580a4366c5a4de60affe1fa"
+      },
+      {
+        "source": "native/tests/genie_mesh.cpp",
+        "blob": "9b517bfb71658faa2130c4697a6d6d51f3dc731c",
+        "adapted": ["tests/e13/i/upstream.cpp"]
+      },
+      {
         "source": "native/core/ui/popup_theme.cpp",
         "blob": "593c55ef4ecb2ec9ba0ca9163d1e73e05448960c",
         "adapted": [
@@ -49,6 +69,11 @@
         "source": "LICENSE",
         "blob": "300b0f791081640914a47f559e7326dca38707f8",
         "copy": "third-party/licenses/MacDock.txt"
+      },
+      {
+        "source": "src/launcher/spotlight/calculator.rs",
+        "copy": "third-party/macdock/calculator.rs",
+        "blob": "e36dad75ca2aefc6416c99c5f4bc0b670c174d87"
       },
       {
         "source": "src/dock/window_cycle.rs",
