@@ -11,6 +11,10 @@ synthetic = ["vitra-sys/synthetic"]
 name = "VitraGlass"
 path = "src/main.rs"
 
+[[bin]]
+name = "VitraDock"
+path = "src/dock_main.rs"
+
 [dependencies]
 vitra-core = { path = "../vitra-core" }
 vitra-sys = { path = "../vitra-sys" }

@@ -2,12 +2,13 @@
 
 Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目标是提供一条悬浮应用栏（Dock），让用户启动应用、切换窗口、自由调节玻璃材质，同时保留熟悉的系统任务栏。
 
-**开发状态**　v0.1 已进入 D 阶段。Rust 控制桌面版的授权请求和材质切换，C++ 管理窗口、采集与渲染。用户同意且窗口排除成功后，面板通过 Windows Graphics Capture 获取主显示器画面，实时折射或模糊背景。
+**开发状态**　v0.1 已进入 E 阶段。玻璃 Dock 可启动内置应用、在运行中的窗口间切换，并显示图标悬停动画。Rust 管理应用分组、固定顺序和授权状态。C++ 管理原生窗口、采集与渲染。
 
-## 先验证一块玻璃
+## 体验 Windows 版本
 
-登录 GitHub，打开 [Windows glass 构建记录](https://github.com/linkingoscar/Project-Vitra/actions/workflows/windows.yml)，选择最近成功的 `main` 构建。在 **Artifacts** 中下载对应的单文件 EXE，或带校验和及说明的同名 win-x64 压缩包。两个版本均为未签名的 Windows 11 x64 体验版。
+登录 GitHub，打开 [Windows glass 构建记录](https://github.com/linkingoscar/Project-Vitra/actions/workflows/windows.yml)，选择最近成功的 `main` 构建。在 **Artifacts** 中下载对应的单文件 EXE，或带校验和及说明的同名 win-x64 压缩包。三个版本均为未签名的 Windows 11 x64 体验版。
 
+- [玻璃应用栏 VitraDock.exe](DOCK.md)　点击图标启动应用或选择窗口，拖动调整固定顺序。使用右侧 V 菜单切换材质和停止采集。拒绝采集后仍可使用。
 - [桌面版 VitraGlass.exe](DESKTOP.md)　拖动面板经过文字和视频，滚轮缩放，双击切换清透和磨砂，右键停止采集。拒绝授权时仍可使用纯色面板。
 - [网格演示版 VitraGlassDemo.exe](DEMO.md)　使用程序生成的曲线与网格，保留独立演示窗口，不链接桌面采集模块。
 
@@ -38,4 +39,4 @@ Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目�
 
 ## 隐私与退出
 
-桌面版只在本机内存中处理画面。右键暂停或按空格键可切到纯色并销毁采集会话。再次启用需重新同意。工具不会更改任务栏、开机启动项或显卡偏好设置。
+玻璃应用栏和桌面版均在用户同意且排除自身窗口后才采集主显示器。画面只在本机内存中处理。Dock 从 V 菜单停止采集，桌面面板可右键或按空格键停采。再次启用需重新同意。工具不会更改任务栏、开机启动项或显卡偏好设置。

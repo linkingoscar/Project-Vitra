@@ -1,0 +1,156 @@
+// WARP and synthetic pixels only. No live windows, icons, or capture sessions.
+#include "art.h"
+#include "backdrop.h"
+#include "lens.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <objidl.h>
+#include <stdexcept>
+
+using std::max;
+using std::min;
+#include <gdiplus.h>
+
+namespace {
+using namespace vitra;
+using namespace vitra::dock;
+using Image = std::vector<std::uint32_t>;
+
+constexpr int width = 780, height = 470;
+constexpr float scale = 1.25f;
+constexpr int bar = 580, body = 100, overlay = 193, left = (width - bar) / 2;
+
+void require(bool pass, const char* reason)
+{
+    if (!pass) throw std::runtime_error(reason);
+}
+
+void over(Image& out, int x, int y, int w, int h, const void* pixels, UINT stride)
+{
+    require(x >= 0 && y >= 0 && x + w <= width && y + h <= height, "preview bounds");
+    for (int row = 0; row < h; ++row) {
+        const auto* src = static_cast<const BYTE*>(pixels) + stride * row;
+        auto* dst = reinterpret_cast<BYTE*>(&out[(y + row) * width + x]);
+        for (int col = 0; col < w; ++col, src += 4, dst += 4) {
+            for (int c = 0; c < 3; ++c)
+                dst[c] = BYTE(std::min(255, src[c] + (dst[c] * (255 - src[3]) + 127) / 255));
+            dst[3] = 255;
+        }
+    }
+}
+
+void glass(Lens& lens, ID3D11Texture2D* grid, int top, Image& out)
+{
+    Geometry g;
+    g.scale = scale;
+    g.dock = true;
+    g.radiusDip = 27;
+    g.panel = {left, top, left + bar, top + body};
+    require(lens.drawDesktop(g, Material::Clear, grid), "glass present");
+    const auto r = surfaceBounds(g);
+    auto* target = lens.offscreen();
+    require(target != nullptr, "no WARP texture");
+    D3D11_TEXTURE2D_DESC desc{};
+    target->GetDesc(&desc);
+    require(desc.Width == UINT(r.right - r.left) && desc.Height == UINT(r.bottom - r.top) &&
+            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM, "Dock swap-chain dimensions");
+    desc.BindFlags = desc.MiscFlags = 0;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    const auto& gpu = lens.gpu();
+    winrt::com_ptr<ID3D11Texture2D> stage;
+    winrt::check_hresult(gpu.device->CreateTexture2D(&desc, nullptr, stage.put()));
+    gpu.context->CopyResource(stage.get(), target);
+    D3D11_MAPPED_SUBRESOURCE map{};
+    winrt::check_hresult(gpu.context->Map(stage.get(), 0, D3D11_MAP_READ, 0, &map));
+    over(out, r.left, r.top, desc.Width, desc.Height, map.pData, map.RowPitch);
+    gpu.context->Unmap(stage.get(), 0);
+}
+
+void icons(Art& art, int top, Image& out)
+{
+    Image layer(bar * overlay);
+    paintArt(layer.data(), bar, overlay, scale, art);
+    require(!layer.front() && !layer.back() && !layer[(overlay - 1) * bar], "opaque edge on Dock");
+    int last = 0;
+    for (int i = 0; i <= int(art.tiles.size()); ++i) {
+        const RECT r = tileRect(i, bar, overlay, scale, art);
+        require(r.left >= last && r.right <= bar && r.top > 0 && r.bottom < overlay,
+                "overlapping or clipped tile");
+        const auto mid = (r.top + r.bottom) / 2 * bar + (r.left + r.right) / 2;
+        require(layer[mid] >> 24, "missing tile artwork");
+        last = r.right;
+    }
+    const auto end = layer.begin() + 60 * bar;
+    const bool bubble = std::any_of(layer.begin(), end, [](auto pixel) { return pixel >> 24; });
+    require(bubble == (art.hovered >= 0), "incorrect tooltip visibility");
+    over(out, left, top + body - overlay, bar, overlay, layer.data(), bar * 4);
+}
+
+void save(const Image& image)
+{
+    BITMAPINFOHEADER header{sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB, width * height * 4};
+    BITMAPFILEHEADER file{};
+    file.bfType = 0x4d42;
+    file.bfOffBits = sizeof(file) + sizeof(header);
+    file.bfSize = file.bfOffBits + header.biSizeImage;
+    std::ofstream out("dock-preview.bmp", std::ios::binary);
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out.write(reinterpret_cast<const char*>(&file), sizeof(file));
+    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    out.write(reinterpret_cast<const char*>(image.data()), header.biSizeImage);
+    out.close();
+}
+
+void run()
+{
+    Lens lens(nullptr, nullptr);
+    Image output = makeBackdrop(width, height, scale);
+    const D3D11_TEXTURE2D_DESC desc{width, height, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    {1, 0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE};
+    const D3D11_SUBRESOURCE_DATA data{output.data(), width * 4, 0};
+    winrt::com_ptr<ID3D11Texture2D> grid;
+    winrt::check_hresult(lens.gpu().device->CreateTexture2D(&desc, &data, grid.put()));
+
+    Art art;
+    art.live = true;
+    art.tiles = {{1, L"文件资源管理器", 1}, {2, L"浏览器", 1, true}, {3, L"记事本", 2},
+                 {4, L"计算器"}, {5, L"画图"}, {6, L"设置"}};
+    glass(lens, grid.get(), 110, output);
+    icons(art, 110, output);
+
+    const auto before = tileRect(2, bar, overlay, scale, art);
+    art.hovered = 2;
+    art.emphasis = {0.f, 0.22f, 1.f, 0.22f, 0.f, 0.f, 0.f};
+    const auto after = tileRect(2, bar, overlay, scale, art);
+    require(after.top < before.top && after.right - after.left > before.right - before.left,
+            "hover did not raise and enlarge the selected icon");
+    glass(lens, grid.get(), 323, output);
+    icons(art, 323, output);
+    save(output);
+    std::puts("Dock at 125% DPI: WARP glass, alpha, resting and hover layouts passed");
+}
+} // namespace
+
+int main()
+{
+    Gdiplus::GdiplusStartupInput setup;
+    ULONG_PTR token{};
+    if (Gdiplus::GdiplusStartup(&token, &setup, nullptr) != Gdiplus::Ok) return 1;
+    int result = 1;
+    try {
+        winrt::init_apartment();
+        run();
+        winrt::uninit_apartment();
+        result = 0;
+    } catch (const winrt::hresult_error& error) {
+        std::fprintf(stderr, "Dock preview HRESULT 0x%08X\n", static_cast<unsigned>(error.code()));
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "Dock preview: %s\n", error.what());
+    }
+    Gdiplus::GdiplusShutdown(token);
+    return result;
+}

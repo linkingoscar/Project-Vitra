@@ -2,6 +2,7 @@
 #include "desktop_prompt.h"
 #include "desktop_session.h"
 #include "host.h"
+#include "bar.h"
 
 #include <windowsx.h>
 #include <wtsapi32.h>
@@ -100,6 +101,7 @@ struct Panel {
     POINT down{};
     SIZE current{};
     DesktopView view{};
+    std::unique_ptr<dock::Bar> bar;
     std::unique_ptr<DesktopSession> session;
     std::optional<VgCmd> restarting;
     UINT_PTR epoch{1};
@@ -154,6 +156,7 @@ struct Panel {
         if (visual)
             SetWindowPos(visual, nullptr, r.left + screen.left, r.top + screen.top, width(r), height(r), flags);
         if (session && !session->cancelled()) session->submit(view);
+        if (bar && IsWindowVisible(input) && !blocked()) bar->show();
         if (!live && resized) InvalidateRect(input, nullptr, FALSE);
     }
 
@@ -166,7 +169,9 @@ struct Panel {
         screen = info.rcMonitor;
         OffsetRect(&info.rcWork, -screen.left, -screen.top);
         if (IsRectEmpty(&info.rcWork)) return false;
-        view.geometry.layoutArea(info.rcWork, GetDpiForWindow(input) / 96.f);
+        const float dpi = GetDpiForWindow(input) / 96.f;
+        if (bar) bar->layout(view.geometry, info.rcWork, dpi);
+        else view.geometry.layoutArea(info.rcWork, dpi);
         current = {};
         place();
         return true;
@@ -175,6 +180,7 @@ struct Panel {
     void restoreAffinity()
     {
         if (visual) SetWindowDisplayAffinity(visual, WDA_NONE);
+        if (bar) bar->protect(WDA_NONE);
         SetWindowDisplayAffinity(input, WDA_NONE);
     }
 
@@ -214,11 +220,15 @@ struct Panel {
                 PostMessageW(popup, WM_COMMAND, IDNO, 0);
         }
         wchar_t caption[96]{};
-        swprintf_s(caption, L"Vitra Glass · %ls", reason);
+        swprintf_s(caption, L"%ls · %ls", bar ? L"Vitra Dock" : title, reason);
         SetWindowTextW(input, caption);
         SetLayeredWindowAttributes(input, 0, 255, LWA_ALPHA);
         InvalidateRect(input, nullptr, FALSE);
         if (blocked()) ShowWindow(input, SW_HIDE);
+        if (bar) {
+            if (blocked() || IsIconic(input)) bar->hide();
+            bar->status(false, false, reason);
+        }
         publish(code, hr);
         if (awaiting)
             host.complete(std::exchange(awaiting, 0), FAILED(hr) ? VG_FAULT : VG_REJECTED, code, hr);
@@ -235,8 +245,12 @@ struct Panel {
     {
         view.params = cmd;
         view.material = cmd.preset == VG_CLEAR ? Material::Clear : Material::Frost;
-        if (view.geometry.radiusDip != cmd.radius) {
-            view.geometry.radiusDip = cmd.radius;
+        if (bar) {
+            view.params.radius = 27.f;
+            bar->status(live, view.material == Material::Frost);
+        }
+        if (view.geometry.radiusDip != view.params.radius) {
+            view.geometry.radiusDip = view.params.radius;
             current = {};
             place();
         } else if (session && !session->cancelled()) {
@@ -264,6 +278,7 @@ struct Panel {
     {
         if (!SetWindowDisplayAffinity(input, WDA_EXCLUDEFROMCAPTURE) ||
             !SetWindowDisplayAffinity(visual, WDA_EXCLUDEFROMCAPTURE) ||
+            (bar && (!bar->protect(WDA_EXCLUDEFROMCAPTURE) || !bar->excluded())) ||
             !excluded(input) || !excluded(visual)) {
             const auto error = GetLastError();
             restoreAffinity();
@@ -282,7 +297,7 @@ struct Panel {
             setMaterial(cmd);
             session = std::make_unique<DesktopSession>(input, visual, monitor, size, view, epoch, cancellation);
             status = L"等待桌面首帧";
-            SetWindowTextW(input, L"Vitra Glass · 等待首帧");
+            SetWindowTextW(input, bar ? L"Vitra Dock · 等待首帧" : L"Vitra Glass · 等待首帧");
             InvalidateRect(input, nullptr, FALSE);
             publish();
         } catch (...) {
@@ -349,6 +364,7 @@ struct Panel {
             live = false;
             SetLayeredWindowAttributes(input, 0, 255, LWA_ALPHA);
             status = L"正在重建采集会话";
+            if (bar) bar->status(false, false, status);
             InvalidateRect(input, nullptr, FALSE);
             publish();
             return;
@@ -393,7 +409,7 @@ struct Panel {
         if (session->cancelled() || blocked()) return;
         if (IsIconic(input) || !IsWindowVisible(input) || (live && !IsWindowVisible(visual))) {
             pause(L"面板已隐藏 · 采集停止");
-        } else if (!excluded(input) || !excluded(visual)) {
+        } else if (!excluded(input) || !excluded(visual) || (bar && !bar->excluded())) {
             pause(L"窗口排除已失效", VG_EXCLUSION, E_ACCESSDENIED);
         } else if (session->timedOut(GetTickCount64())) {
             pause(L"采集或呈现超时", VG_DEVICE, DXGI_ERROR_WAIT_TIMEOUT);
@@ -417,7 +433,14 @@ struct Panel {
                 return;
             }
             live = true;
-            SetWindowTextW(input, L"Vitra Glass · 正在采集");
+            if (bar) {
+                bar->status(true, view.material == Material::Frost);
+                if (!bar->show()) {
+                    pause(L"图标层不可用", VG_DEVICE, E_FAIL);
+                    return;
+                }
+            }
+            SetWindowTextW(input, bar ? L"Vitra Dock · 正在采集" : L"Vitra Glass · 正在采集");
             publish();
         }
         if (live && awaiting && session->presentedSeq() == awaiting) {
@@ -448,8 +471,14 @@ struct Panel {
             RECT rect{0, 0, current.cx, current.cy};
             HDC buffer{};
             auto paintBuffer = BeginBufferedPaint(target, &rect, BPBF_COMPATIBLEBITMAP, nullptr, &buffer);
-            paintDesktopSolid(paintBuffer ? buffer : target, current.cx, current.cy, view.geometry.scale,
-                              view.geometry.radius(), status, registered && visual && !session);
+            auto dc = paintBuffer ? buffer : target;
+            if (bar) {
+                SetDCBrushColor(dc, RGB(26, 38, 63));
+                FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            } else {
+                paintDesktopSolid(dc, current.cx, current.cy, view.geometry.scale,
+                                  view.geometry.radius(), status, registered && visual && !session);
+            }
             if (paintBuffer) EndBufferedPaint(paintBuffer, TRUE);
         }
         EndPaint(input, &ps);
@@ -479,14 +508,22 @@ struct Panel {
 
     LRESULT handle(UINT msg, WPARAM w, LPARAM l)
     {
+        if (bar && (!blocked() || msg == WM_DESTROY)) {
+            if (auto result = bar->handle(msg, w, l)) return *result;
+        }
         switch (msg) {
         case WM_PAINT: paint(); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_SHOWWINDOW:
             if (!w && !blocked() && (session || prompting)) pause(L"采集已暂停");
+            if (bar) {
+                if (!w) bar->hide();
+                else PostMessageW(input, dock::Bar::relayout, 0, 0);
+            }
             break;
         case WM_SIZE:
             if (w == SIZE_MINIMIZED && !closing) pause(L"采集已暂停");
+            if (bar && w == SIZE_RESTORED && !blocked() && IsWindowVisible(input)) bar->show();
             break;
         case WM_SETCURSOR:
             if (LOWORD(l) == HTCLIENT) {
@@ -541,8 +578,12 @@ struct Panel {
         case WM_KEYDOWN:
             if (!(l & (1LL << 30)) || (w >= VK_LEFT && w <= VK_DOWN)) key(w);
             return 0;
+        case dock::Bar::relayout:
+            if (bar && !blocked() && !prompting) layout();
+            return 0;
         case VgHost::dispatch:
             dispatch();
+            if (bar && !blocked() && !prompting && bar->sync(false)) layout();
             return 0;
         case DesktopSession::changed:
             if (w == epoch || (session && session->done())) reconcile();
@@ -553,6 +594,8 @@ struct Panel {
                 if (closing && !session) return 0;
                 if (!closing && !prompting) restrict(full, coversMonitor(screen));
                 reconcile();
+                if (bar && !blocked() && !prompting && IsWindowVisible(input) && !IsIconic(input) &&
+                    bar->sync(true)) layout();
             }
             return 0;
         case WM_WTSSESSION_CHANGE:
@@ -609,10 +652,11 @@ int run(HINSTANCE instance, VgHost& host)
     WNDCLASSW wc{};
     wc.hInstance = instance;
     wc.lpfnWndProc = visualProc;
-    wc.lpszClassName = visualClass;
+    const auto surface = host.dock ? L"VitraDockSurface" : visualClass;
+    wc.lpszClassName = surface;
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 1;
     wc.lpfnWndProc = inputProc;
-    wc.lpszClassName = panelClass;
+    wc.lpszClassName = host.dock ? L"VitraDockPanel" : panelClass;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
     wc.style = CS_DBLCLKS;
@@ -628,20 +672,26 @@ int run(HINSTANCE instance, VgHost& host)
         }
     } cleanup{panel};
     constexpr DWORD top = WS_EX_TOPMOST | WS_EX_LAYERED;
-    panel.input = CreateWindowExW(top | WS_EX_APPWINDOW, panelClass, title, WS_POPUP,
+    panel.input = CreateWindowExW(top | (host.dock ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW),
+        wc.lpszClassName, host.dock ? L"Vitra Dock" : title, WS_POPUP,
         0, 0, 1, 1, nullptr, nullptr, instance, &panel);
     if (!panel.input || !SetLayeredWindowAttributes(panel.input, 0, 255, LWA_ALPHA)) return 1;
     panel.visual = CreateWindowExW(top | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT |
-        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, visualClass, L"", WS_POPUP,
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, surface, L"", WS_POPUP,
         0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
     if (panel.visual && !SetLayeredWindowAttributes(panel.visual, 0, 255, LWA_ALPHA)) {
         DestroyWindow(panel.visual);
         panel.visual = nullptr;
     }
     panel.registered = WTSRegisterSessionNotification(panel.input, NOTIFY_FOR_THIS_SESSION) != FALSE;
+    if (host.dock) {
+        panel.bar = std::make_unique<dock::Bar>(host, panel.input);
+        if (!panel.bar->create()) return 1;
+    }
     if (!panel.layout() || !SetTimer(panel.input, checkState, 200, nullptr)) return 1;
     if (!panel.registered || !panel.visual) panel.status = L"窗口保护不可用";
-    ShowWindow(panel.input, SW_SHOWNORMAL);
+    ShowWindow(panel.input, panel.bar ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
+    if (panel.bar && !panel.bar->show()) return 1;
     UpdateWindow(panel.input);
     host.attach(panel.input);
     panel.publish();

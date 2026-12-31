@@ -18,9 +18,10 @@ add_subdirectory(native/glass)
 
 enable_language(RC)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-add_library(vitra_scene STATIC native/host/backdrop.cpp native/host/chrome.cpp native/host/lens.cpp)
-target_include_directories(vitra_scene PUBLIC native/host abi)
-target_link_libraries(vitra_scene PUBLIC vitra_glass gdi32 user32)
+add_library(vitra_scene STATIC native/host/backdrop.cpp native/host/chrome.cpp native/host/lens.cpp
+    native/dock/art.cpp)
+target_include_directories(vitra_scene PUBLIC native/host native/dock abi)
+target_link_libraries(vitra_scene PUBLIC vitra_glass gdi32 gdiplus user32)
 
 set(icon "${CMAKE_CURRENT_BINARY_DIR}/vitra.ico")
 add_custom_command(OUTPUT "${icon}"
@@ -43,22 +44,24 @@ add_library(vitra_desktop STATIC native/host/desktop_session.cpp
     native/host/desktop_chrome.cpp)
 target_include_directories(vitra_desktop PRIVATE native/capture)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
-add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp)
-target_link_libraries(vitra_host PUBLIC vitra_desktop)
+add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp
+    native/dock/bar.cpp native/dock/menu.cpp native/dock/catalog.cpp)
+target_link_libraries(vitra_host PUBLIC vitra_desktop gdiplus shell32 uuid shlwapi comctl32 dwmapi advapi32 ole32)
 
-# Cargo links the final GUI executable. Keep the icon, version and embedded
-# Atrium license identical to the previous C++ entry point.
+# Cargo links a separate version resource per GUI app, sharing the icon and license.
 get_filename_component(sdk_bin "${VG_FXC}" DIRECTORY)
 set(sdk_include "${sdk_bin}/../../../Include/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
 set(app_res "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/vitra.res")
-add_custom_command(OUTPUT "${app_res}"
+set(dock_res "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/dock.res")
+set(rc_args /nologo /i "${sdk_include}/um" /i "${sdk_include}/shared"
+    /i "${CMAKE_CURRENT_BINARY_DIR}" /i "${PROJECT_SOURCE_DIR}/third-party/atrium")
+add_custom_command(OUTPUT "${app_res}" "${dock_res}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>"
-    COMMAND "${sdk_bin}/rc.exe" /nologo /i "${sdk_include}/um" /i "${sdk_include}/shared"
-            /i "${CMAKE_CURRENT_BINARY_DIR}" /i "${PROJECT_SOURCE_DIR}/third-party/atrium"
-            /fo "${app_res}" "${PROJECT_SOURCE_DIR}/native/host/demo.rc"
+    COMMAND "${sdk_bin}/rc.exe" ${rc_args} /fo "${app_res}" "${PROJECT_SOURCE_DIR}/native/host/demo.rc"
+    COMMAND "${sdk_bin}/rc.exe" ${rc_args} /d VITRA_DOCK /fo "${dock_res}" "${PROJECT_SOURCE_DIR}/native/host/demo.rc"
     DEPENDS vitra_icon "${icon}" native/host/demo.rc third-party/atrium/LICENSE
     VERBATIM)
-add_custom_target(vitra_res ALL DEPENDS "${app_res}")
+add_custom_target(vitra_res ALL DEPENDS "${app_res}" "${dock_res}")
 
 include(CTest)
 if(BUILD_TESTING)
@@ -74,7 +77,7 @@ if(BUILD_TESTING)
     add_test(NAME glass.warp COMMAND vitra_warp_tests)
     set_tests_properties(glass.warp PROPERTIES TIMEOUT 60)
 
-    foreach(test IN ITEMS geometry demo_preview demo_window)
+    foreach(test IN ITEMS geometry demo_preview demo_window dock_preview dock_window)
         add_executable(vitra_${test} tests/${test}.cpp)
         target_link_libraries(vitra_${test} PRIVATE vitra_scene)
     endforeach()
@@ -85,6 +88,18 @@ if(BUILD_TESTING)
     add_test(NAME demo.window COMMAND vitra_demo_window "$<TARGET_FILE:VitraGlassDemo>" solid)
     add_test(NAME demo.composition COMMAND vitra_demo_window "$<TARGET_FILE:VitraGlassDemo>" composition)
     set_tests_properties(demo.geometry demo.preview demo.window demo.composition PROPERTIES TIMEOUT 45)
+
+    # Compile the launcher fixture separately so its redirection never enters vitra_host.
+    add_executable(vitra_dock_catalog tests/dock_catalog.cpp native/dock/catalog.cpp)
+    target_compile_definitions(vitra_dock_catalog PRIVATE VITRA_DOCK_CATALOG_TEST)
+    target_link_libraries(vitra_dock_catalog PRIVATE vitra_scene ole32 shell32 uuid dwmapi user32)
+    add_test(NAME dock.preview COMMAND vitra_dock_preview)
+    add_test(NAME dock.catalog COMMAND vitra_dock_catalog)
+    add_test(NAME dock.window COMMAND vitra_dock_window
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDock.exe"
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
+    set_tests_properties(dock.preview PROPERTIES TIMEOUT 45)
+    set_tests_properties(dock.catalog dock.window PROPERTIES RUN_SERIAL TRUE TIMEOUT 45)
 
     # Test consent and synthetic frames are one inseparable link-time replacement.
     add_library(vitra_synthetic STATIC tests/synthetic_monitor.cpp)

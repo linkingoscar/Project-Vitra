@@ -22,6 +22,10 @@ BEGIN
             VALUE "FileDescription", "Vitra Glass Demo"
             VALUE "InternalName", "VitraGlassDemo"
             VALUE "OriginalFilename", "VitraGlassDemo.exe"
+#elif defined(VITRA_DOCK)
+            VALUE "FileDescription", "Vitra Dock"
+            VALUE "InternalName", "VitraDock"
+            VALUE "OriginalFilename", "VitraDock.exe"
 #else
             VALUE "FileDescription", "Vitra Glass"
             VALUE "InternalName", "VitraGlass"
