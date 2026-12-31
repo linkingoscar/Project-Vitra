@@ -1,3 +1,5 @@
 vitra_line_test(i upstream upstream.cpp)
 vitra_line_test(i preview preview.cpp)
 vitra_line_test(i tray tray.cpp)
+vitra_line_test(i layout layout.cpp)
+target_link_libraries(vitra_e13_i_layout PRIVATE vitra_host)

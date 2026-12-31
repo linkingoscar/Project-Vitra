@@ -6,6 +6,7 @@
 #include "app_index.h"
 #include "icons.h"
 #include "identity.h"
+#include "shell_tools/directory.h"
 
 #include <appmodel.h>
 #include <shellapi.h>
@@ -42,26 +43,40 @@ std::wstring labelOf(Text name)
     return std::wstring(name.substr(0, n));
 }
 
-// Share one bounded, non-hydrating walk between the program index and stacks.
-template<class Visit>
-bool listDirectory(const std::wstring& dir, size_t& inspected, Visit visit)
+// Both the bounded legacy index and the streaming reader skip reparse
+// points, hidden entries and files that could hydrate on access.
+template<class Stop, class Visit>
+DWORD walk(const std::wstring& dir, Stop stop, Visit visit)
 {
     WIN32_FIND_DATAW data{};
     struct Search {
         HANDLE handle;
         ~Search() { if (handle != INVALID_HANDLE_VALUE) FindClose(handle); }
     } search{FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0)};
-    if (search.handle == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    if (search.handle == INVALID_HANDLE_VALUE) {
+        const auto error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
+    }
     do {
-        if (++inspected > 8192) break;
+        if (stop()) return ERROR_CANCELLED;
         if (data.dwFileAttributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_HIDDEN |
-                                     FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SYSTEM))
+                                     FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SYSTEM |
+                                     FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
             continue;
         const Text name = data.cFileName;
         if (name.empty() || name.back() == L'.' || name.back() == L' ' || dir.size() + name.size() + 1 > 1023) continue;
-        if (!visit(name, dir + L"\\" + data.cFileName, (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)) break;
+        if (!visit(name, dir + L"\\" + data.cFileName, (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0))
+            return ERROR_CANCELLED;
     } while (FindNextFileW(search.handle, &data));
-    return true;
+    const auto error = GetLastError();
+    return error == ERROR_NO_MORE_FILES ? ERROR_SUCCESS : error;
+}
+
+template<class Visit>
+bool listDirectory(const std::wstring& dir, size_t& inspected, Visit visit)
+{
+    const auto result = walk(dir, [&] { return ++inspected > 8192; }, visit);
+    return result == ERROR_SUCCESS || result == ERROR_CANCELLED;
 }
 
 // Do not load arbitrary shell links or their external icon paths when listing
@@ -271,7 +286,7 @@ std::optional<Launch> packagedLaunch(const std::wstring& source)
     return result;
 }
 
-bool startPackaged(const Launch& app)
+bool startPackaged(const Launch& app, const LaunchApproval& approve)
 {
     if (!app.target.empty() || !app.args.empty() || !app.workdir.empty() ||
         app.source != appsFolder + app.model || !packageItem(app.source)) return false;
@@ -279,7 +294,7 @@ bool startPackaged(const Launch& app)
     if (FAILED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_LOCAL_SERVER,
                                 IID_PPV_ARGS(activation.GetAddressOf()))) || !activation) return false;
     DWORD pid{};
-    return SUCCEEDED(activation->ActivateApplication(app.model.c_str(), nullptr, AO_NONE, &pid));
+    return (!approve || approve()) && SUCCEEDED(activation->ActivateApplication(app.model.c_str(), nullptr, AO_NONE, &pid));
 }
 
 IconImage fileIcon(const std::wstring& source, int pixels)
@@ -309,4 +324,210 @@ IconImage fileIcon(const std::wstring& source, int pixels)
     return decodeIcon(icon.value, pixels);
 }
 
+namespace stack {
+
+Error directoryError(DWORD code)
+{
+    switch (code) {
+    case ERROR_SUCCESS: return Error::None;
+    case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: return Error::Missing;
+    case ERROR_ACCESS_DENIED: case ERROR_PRIVILEGE_NOT_HELD: return Error::Denied;
+    case ERROR_NOT_READY: case ERROR_INVALID_DRIVE: case ERROR_DEVICE_NOT_CONNECTED:
+    case ERROR_NO_MEDIA_IN_DRIVE: case ERROR_MEDIA_CHANGED: case ERROR_UNRECOGNIZED_VOLUME:
+        return Error::Disconnected;
+    case ERROR_INVALID_NAME: case ERROR_DIRECTORY: case ERROR_FILENAME_EXCED_RANGE: return Error::Invalid;
+    case ERROR_FILE_INVALID: return Error::Changed;
+    default: return Error::Read;
+    }
+}
+
+namespace {
+constexpr DWORD unavailable = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_REPARSE_POINT |
+                              FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+// Validate each component before descending, including during revalidation.
+// Reject an absolute child, traversal, ADS and network paths before any I/O.
+bool names(Text path)
+{
+    if (path.empty() || path.size() > 1023 || path.find_first_of(L":/*?\"<>|\r\n") != Text::npos ||
+        path.find(L'\0') != Text::npos) return false;
+    for (size_t pos = 0;;) {
+        const auto slash = path.find(L'\\', pos);
+        auto part = path.substr(pos, slash - pos);
+        if (part.empty() || part.back() == L'.' || part.back() == L' ') return false;
+        if (slash == Text::npos) return true;
+        pos = slash + 1;
+    }
+}
+
+DWORD identify(const Batch& batch, DirectoryId& id)
+{
+    const auto& root = batch.root;
+    const auto& dir = batch.directory;
+    if (root.size() < 4 || dir.size() > 1023 || root[1] != L':' || root[2] != L'\\' ||
+        !((root[0] >= L'A' && root[0] <= L'Z') || (root[0] >= L'a' && root[0] <= L'z')) ||
+        !(dir == root || dir.starts_with(root + L"\\")) || !names(Text(dir).substr(3)))
+        return ERROR_INVALID_NAME;
+    const auto drive = GetDriveTypeW(root.substr(0, 3).c_str());
+    if (drive == DRIVE_NO_ROOT_DIR || drive == DRIVE_UNKNOWN) return ERROR_INVALID_DRIVE;
+    if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE && drive != DRIVE_RAMDISK && drive != DRIVE_CDROM)
+        return ERROR_INVALID_NAME;
+    for (size_t pos = 3;;) {
+        const auto end = dir.find(L'\\', pos);
+        const auto attrs = GetFileAttributesW(dir.substr(0, end).c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) return GetLastError();
+        if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & unavailable) ||
+            (pos > root.size() && (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))))
+            return ERROR_DIRECTORY;
+        if (end == Text::npos) break;
+        pos = end + 1;
+    }
+    const auto handle = CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                    FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return GetLastError();
+    BY_HANDLE_FILE_INFORMATION info{};
+    const auto error = GetFileInformationByHandle(handle, &info) ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(handle);
+    if (error) return error;
+    if ((info.dwFileAttributes & unavailable) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        return ERROR_DIRECTORY;
+    id = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow};
+    return ERROR_SUCCESS;
+}
+
+DWORD check(const Batch& batch)
+{
+    DirectoryId now;
+    const auto error = identify(batch, now);
+    if (error) return error;
+    return now == batch.identity ? ERROR_SUCCESS : ERROR_FILE_INVALID;
+}
+} // namespace
+
+bool currentDirectory(const Batch& batch)
+{
+    return batch.error == Error::None && check(batch) == ERROR_SUCCESS;
+}
+
+Reader::Reader(VolumeCheck monitor) : volumeCheck(monitor), worker([this] { run(); }) {}
+
+Reader::~Reader()
+{
+    {
+        std::lock_guard guard(lock);
+        stopping = true;
+        invalidate();
+    }
+    worker.join();
+}
+
+void Reader::invalidate()
+{
+    ++generation;
+    pending.reset();
+    ready.reset();
+    CancelSynchronousIo(worker.native_handle());
+    wake.notify_one();
+}
+
+void Reader::cancel()
+{
+    std::lock_guard guard(lock);
+    invalidate();
+}
+
+uint64_t Reader::open(std::wstring root, std::wstring relative)
+{
+    std::lock_guard guard(lock);
+    invalidate();
+    pending.emplace(Request{generation.load(), std::move(root), std::move(relative)});
+    return pending->id;
+}
+
+std::optional<Batch> Reader::take(uint64_t request)
+{
+    std::lock_guard guard(lock);
+    if (!ready || ready->request != request) return {};
+    std::optional<Batch> result;
+    result.swap(ready);
+    wake.notify_one();
+    return result;
+}
+
+void Reader::run()
+{
+    for (;;) {
+        std::unique_lock guard(lock);
+        wake.wait(guard, [&] { return stopping || pending; });
+        if (stopping) return;
+        auto job = std::move(*pending);
+        pending.reset();
+        guard.unlock();
+        try {
+            read(job);
+        } catch (...) {
+            Batch failed{std::move(job.root), {}, job.id};
+            failed.error = Error::Read;
+            failed.code = ERROR_GEN_FAILURE;
+            publish(failed);
+        }
+    }
+}
+
+bool Reader::publish(Batch& batch)
+{
+    std::unique_lock guard(lock);
+    wake.wait(guard, [&] { return generation != batch.request || !ready; });
+    if (generation != batch.request) return false;
+    guard.unlock();
+    // A reader may have waited here for a slow panel while the drive changed.
+    if (!batch.code) batch.code = check(batch);
+    if (!batch.code && volumeCheck) batch.code = volumeCheck(batch);
+    if (batch.code) {
+        batch.error = directoryError(batch.code);
+        batch.entries.clear();
+        batch.more = false;
+    }
+    guard.lock();
+    if (generation != batch.request) return false;
+    const bool more = batch.more;
+    ready.emplace(std::move(batch));
+    return more;
+}
+
+void Reader::read(const Request& request)
+{
+    Batch batch{request.root, request.root, request.id};
+    if (!request.relative.empty()) batch.directory += L"\\" + request.relative;
+    batch.code = identify(batch, batch.identity);
+    if (batch.code) {
+        publish(batch);
+        return;
+    }
+    const auto directory = batch.directory;
+    const auto id = batch.identity;
+    const auto cancelled = [&] { return generation != request.id; };
+    bool ended = false;
+    size_t number{};
+    const auto result = walk(directory, cancelled, [&](Text name, std::wstring path, bool folder) {
+        // One item of lookahead means an exact multiple needs no empty tail.
+        if (batch.entries.size() == batchSize) {
+            batch.more = true;
+            if (!publish(batch)) {
+                ended = true;
+                return false;
+            }
+            batch = Batch{request.root, directory, request.id, ++number};
+            batch.identity = id;
+        }
+        batch.entries.push_back({folder ? Kind::Folder : Kind::File, std::wstring(name), std::move(path)});
+        return true;
+    });
+    if (cancelled() || ended) return;
+    batch.code = result;
+    publish(batch);
+}
+
+} // namespace stack
 } // namespace vitra::dock

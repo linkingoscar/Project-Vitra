@@ -16,6 +16,9 @@
 #include "host.h"
 #include "material_editor.h"
 
+#include <functional>
+#include <future>
+
 namespace vitra::dock {
 
 // Lives on the desktop STA. The transparent, click-through art can lift above
@@ -52,9 +55,12 @@ public:
     bool protect(DWORD affinity);
     bool excluded() const;
     bool sync(bool poll);
-    DWORD motionWait(DWORD idleWait);
+    DWORD motionWait(DWORD idleWait, bool interactive);
     bool setOpacity(BYTE value);
     bool reducedMotion() const { return reduced; }
+    void cancelEffects();
+    void cancelActions();
+    void isolateProfile(bool value) { profileBlocked = value; }
     void visibilityFrames(bool active) { fading = active; }
     void windowsChanged() { nextScan = 0; }
     void windowDestroyed(HWND window) noexcept { catalog.retire(window); }
@@ -76,22 +82,53 @@ private:
     Catalog catalog;
     WindowEffects effects;
     PreviewSnapshot previewSession;
+    struct MinimizeFlight {
+        WindowEffects::Restore target;
+        int slot;
+        unsigned edge;
+        RECT tile, panel;
+        bool reversing{};
+    };
+    std::optional<MinimizeFlight> flight;
     uint64_t previewSerial{};
+    uint64_t hoverApp{}, hoverDue{}, effectDue{};
     uint32_t behavior{};
     UINT shellHook{};
     std::map<uint64_t, uint64_t> alerts;
-    void cancelEffects();
     RECT screenTile(int index) const;
-    void previewWindows();
+    bool effectsAllowed() const;
+    bool previewWindows(int index, bool keyboard);
+    bool openPreview(int index, PreviewSnapshot snapshot, bool keyboard);
+    void refreshPreview(const std::vector<Window>& windows);
+    int previewIndex() const;
+    bool sameAnchor(const MinimizeFlight& motion) const;
+    bool restoreFlight(int index);
+    void activateWindow(uint64_t token, const PreviewSnapshot* preview = nullptr,
+                        const MinimizeFlight* restore = nullptr);
+    void tickEffects();
     VgDockScene scene{};
     VgDockInventory last{sizeof(VgDockInventory), VG_DOCK_VERSION};
     IconCache icons{loadDecoratedIcon};
     std::map<uint64_t, Launch> pins;
+    using ToolReply = std::function<void(Bar&)>;
+    std::future<ToolReply> tool;
+    uint64_t actionEpoch{}, toolEpoch{};
+    void runTool(std::function<ToolReply()> task);
+    void finishTool();
+    bool actionCurrent(uint64_t generation) const;
+    bool toolAllowed(uint64_t generation) const;
+    void repairPin(uint64_t id, std::wstring source = {});
+    void reviewRepair(uint64_t id, const Launch& before, const Launch& after, const wchar_t* evidence);
+    void editIcon(uint64_t id, Action action);
+    void commitIcon(IconPack next);
+    std::wstring iconKey(uint64_t id) const;
+    static bool packPin(uint64_t id, const Launch& app, VgDockPin& data);
     uint64_t adding{};
     std::thread indexer;
     std::atomic<bool> stopping{}, indexed{};
     std::vector<AppEntry> entries;
     bool listing{}, dialog{}, deferredLayout{};
+    bool profileBlocked{};
     Art art;
     int start{}, slots{1}, requestedPage{-1};
     float dpi{1.f};
@@ -121,6 +158,7 @@ private:
     void bindPins();
     void startIndex();
     std::vector<AppEntry> launcherItems() const;
+    void prepareLayout(std::span<const AppEntry> items);
     void openLauncher(Launcher::Page page);
     void launchSelection(AppEntry selected);
     void recordLaunch(const std::wstring& source);

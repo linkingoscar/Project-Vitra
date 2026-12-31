@@ -78,7 +78,9 @@ impl Startup {
         // Only the initial UI state, after creation of the input and tray
         // surfaces, clears the journal. A normal solid startup counts too.
         if let Some(attempt) = self.attempt.take() {
-            let _ = fs::remove_file(&attempt.pending);
+            if let Ok(_scope) = crate::dock::scope_guard() {
+                let _ = fs::remove_file(&attempt.pending);
+            }
         }
     }
 }

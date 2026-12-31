@@ -67,7 +67,8 @@ inline RECT overlayRect(RECT panel, float dpi, const DockMetrics& m)
 // Christopher Lim. Adapt the size, zoom and edge inset to Vitra's paged row.
 inline Placement place(RECT work, float scale, int total, int start, const DockMetrics& m = {})
 {
-    if (total <= 0 || work.right <= work.left || work.bottom <= work.top) return {};
+    // Zero applications still leaves the recovery menu, including its hit area.
+    if (total < 0 || work.right <= work.left || work.bottom <= work.top) return {};
     const atrium::EdgeFrame frame(barEdge(m.edge), work);
     if (frame.Along() <= 0 || frame.Across() <= 0) return {};
     Placement result;

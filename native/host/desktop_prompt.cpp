@@ -20,6 +20,7 @@ bool vitra::scriptedFullscreen(HWND) { return false; }
 bool vitra::scriptedMaximized(HWND) { return false; }
 void vitra::observeDockFrame(HWND, bool) {}
 void vitra::observeDock(HWND, uint64_t, uint32_t, bool, uint64_t) {}
+void vitra::observePreview(HWND, PreviewStep, INT_PTR) {}
 void vitra::observeMaterial(HWND, float) {}
 void vitra::observeStyle(HWND, uint32_t) {}
 void vitra::observeSavedVisibility(HWND, uint32_t) {}
@@ -29,7 +30,7 @@ bool vitra::dockPointer(HWND, POINT& point)
     return GetCursorPos(&point) != FALSE;
 }
 
-std::wstring vitra::pickProgram(HWND input)
+std::wstring vitra::pickProgram(HWND input, bool icon)
 {
     using Microsoft::WRL::ComPtr;
     ComPtr<IFileOpenDialog> picker;
@@ -37,8 +38,9 @@ std::wstring vitra::pickProgram(HWND input)
                                 IID_PPV_ARGS(picker.GetAddressOf())))) {
         return {};
     }
-    const COMDLG_FILTERSPEC filter{L"程序和快捷方式", L"*.exe;*.lnk"};
-    picker->SetTitle(L"选择要固定到 Vitra Dock 的应用");
+    const COMDLG_FILTERSPEC filter = icon ? COMDLG_FILTERSPEC{L"PNG 图标", L"*.png"} :
+                                          COMDLG_FILTERSPEC{L"程序和快捷方式", L"*.exe;*.lnk"};
+    picker->SetTitle(icon ? L"选择本地 PNG 图标" : L"选择要固定到 Vitra Dock 的应用");
     if (FAILED(picker->SetFileTypes(1, &filter)) ||
         FAILED(picker->SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST |
                                   FOS_NODEREFERENCELINKS | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT))) {
@@ -60,6 +62,37 @@ bool vitra::confirmPin(HWND input, const std::wstring& review)
 {
     return MessageBoxW(input, review.c_str(), L"固定到 Vitra Dock",
                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST) == IDYES;
+}
+
+// Some native-only consumers run without a v6 activation context.
+static HRESULT showDialog(const TASKDIALOGCONFIG& dialog, int& result)
+{
+    const auto module = LoadLibraryExW(L"comctl32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) return E_NOTIMPL;
+    const auto address = GetProcAddress(module, "TaskDialogIndirect");
+    decltype(&TaskDialogIndirect) show{};
+    static_assert(sizeof(show) == sizeof(address));
+    std::memcpy(&show, &address, sizeof(show));
+    const HRESULT hr = show ? show(&dialog, &result, nullptr, nullptr) : E_NOTIMPL;
+    FreeLibrary(module);
+    return hr;
+}
+
+bool vitra::confirmIcon(HWND input, HICON image, const std::wstring& name, const std::wstring& path)
+{
+    const auto question = L"将此图标用于「" + name + L"」？";
+    const auto content = path + L"\n\n只保存图片路径，不更改启动目标。移走图片后将使用备用图标。";
+    TASKDIALOGCONFIG dialog{sizeof(dialog)};
+    dialog.hwndParent = input;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_HICON_MAIN;
+    dialog.dwCommonButtons = TDCBF_YES_BUTTON | TDCBF_NO_BUTTON;
+    dialog.hMainIcon = image;
+    dialog.pszWindowTitle = L"琉境 · 图标预览";
+    dialog.pszMainInstruction = question.c_str();
+    dialog.pszContent = content.c_str();
+    dialog.nDefaultButton = IDNO;
+    int result{};
+    return image && SUCCEEDED(showDialog(dialog, result)) && result == IDYES;
 }
 
 vitra::CaptureGrant vitra::confirmCapture(HWND input)
@@ -88,17 +121,7 @@ vitra::CaptureGrant vitra::confirmCapture(HWND input)
         dialog.pButtons = choices;
         dialog.nDefaultButton = IDNO;
         int result{};
-        // Native library consumers (including the Rust ABI harness) can run
-        // without the application's v6 activation context. Never require
-        // TaskDialog's ordinal just to load the host or to keep it solid.
-        const auto module = LoadLibraryExW(L"comctl32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!module) return CaptureGrant::Denied;
-        const auto address = GetProcAddress(module, "TaskDialogIndirect");
-        decltype(&TaskDialogIndirect) show{};
-        static_assert(sizeof(show) == sizeof(address));
-        std::memcpy(&show, &address, sizeof(show));
-        const HRESULT hr = show ? show(&dialog, &result, nullptr, nullptr) : E_NOTIMPL;
-        FreeLibrary(module);
+        const HRESULT hr = showDialog(dialog, result);
         if (FAILED(hr)) {
             if (!IsWindow(input) || hr != E_NOTIMPL) return CaptureGrant::Denied;
             const auto once = instruction + L"\n\n" + dialog.pszContent + L"\n\n仅允许一次采集吗？";

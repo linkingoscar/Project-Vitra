@@ -756,6 +756,7 @@ int wmain(int argc, wchar_t** argv)
             if (recover) recovery(argv[1], settings);
             else if (staticEdge) staticEdges(argv[1], settings);
             else session(argv[1], settings);
+            fs::remove(settings / L"display-links.v1.lock");
             fs::remove(settings);
             fs::remove(root);
             return 0;
@@ -771,11 +772,12 @@ int wmain(int argc, wchar_t** argv)
             fs::remove(profile.wstring() + L".bak");
             fs::remove(profile.wstring() + L".lock");
         }
+        fs::remove(settings / L"display-links.v1.lock");
         fs::remove(settings);
         fs::remove(root);
         return 0;
-    } catch (const fs::filesystem_error&) {
-        std::fputs("Material editor: isolated profile error\n", stderr);
+    } catch (const fs::filesystem_error& e) {
+        std::fprintf(stderr, "Material editor: isolated profile error: %s\n", e.what());
         return 1;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "Material editor: %s\n", e.what());

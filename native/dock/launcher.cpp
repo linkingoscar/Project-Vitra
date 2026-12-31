@@ -7,13 +7,12 @@
 #include "art.h"
 #include "identity.h"
 #include "visuals.h"
-#include "vitra_preferences.h"
+#include "secure_profile.h"
+#include "launcher/search_bridge.h"
 
 #include <commctrl.h>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <wincrypt.h>
-#include <dpapi.h>
 #include <windowsx.h>
 #include <wrl/client.h>
 
@@ -41,17 +40,6 @@ namespace vitra::dock {
 namespace launcher {
 namespace {
 constexpr auto filename = L"launcher.v1";
-constexpr DWORD maxBytes = 96 * 1024;
-struct Buffer {
-    DATA_BLOB data{};
-    ~Buffer()
-    {
-        if (data.pbData) {
-            SecureZeroMemory(data.pbData, data.cbData);
-            LocalFree(data.pbData);
-        }
-    }
-};
 
 bool validKey(const std::wstring& key)
 {
@@ -78,7 +66,8 @@ int Grid::move(int index, int count, int dx, int dy) const
 
 std::wstring builtin(uint64_t id) { return L"builtin:" + std::to_wstring(id); }
 
-std::vector<size_t> matches(std::span<const AppEntry> apps, const std::wstring& text)
+std::vector<size_t> matches(std::span<const AppEntry> apps, const std::wstring& text,
+                            Ranker rank, uint64_t catalog, uint64_t queryId)
 {
     std::vector<size_t> hits;
     const auto first = text.find_first_not_of(L" \t");
@@ -88,15 +77,53 @@ std::vector<size_t> matches(std::span<const AppEntry> apps, const std::wstring& 
         return hits;
     }
     const auto query = text.substr(first, text.find_last_not_of(L" \t") - first + 1);
-    std::vector<size_t> others;
+    std::vector<size_t> prefixes, others;
+    wchar_t locale[LOCALE_NAME_MAX_LENGTH]{};
+    const bool batch = rank && apps.size() <= 4096 && GetUserDefaultLocaleName(locale, ARRAYSIZE(locale));
+    std::vector<Candidate> candidates;
+    if (batch) candidates.reserve(apps.size());
     for (size_t i = 0; i < apps.size(); ++i) {
         const auto& name = apps[i].label;
-        const auto offset = FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
-            name.data(), int(name.size()), query.data(), int(query.size()), nullptr, nullptr, nullptr, 0);
-        if (offset >= 0) (offset == 0 ? hits : others).push_back(i);
+        Local local = Local::Miss;
+        if (CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE, name.data(), int(name.size()),
+                            query.data(), int(query.size()), nullptr, nullptr, 0) == CSTR_EQUAL) {
+            local = Local::Exact;
+            hits.push_back(i);
+        } else {
+            const auto offset = FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE,
+                name.data(), int(name.size()), query.data(), int(query.size()), nullptr, nullptr, nullptr, 0);
+            if (offset >= 0) {
+                local = offset == 0 ? Local::Prefix : Local::Contains;
+                (offset == 0 ? prefixes : others).push_back(i);
+            }
+        }
+        if (batch) candidates.push_back({name, local});
     }
+    hits.insert(hits.end(), prefixes.begin(), prefixes.end());
     hits.insert(hits.end(), others.begin(), others.end());
-    return hits;
+    if (!batch) return hits;
+    auto reply = rank(catalog, queryId, query, locale, candidates);
+    if (!reply || reply->catalog != catalog || reply->query != queryId ||
+        reply->hits.size() > apps.size()) return hits;
+    // Reject the whole reply on bad ordering, lost NLS hits or foreign indices.
+    std::vector<bool> seen(apps.size());
+    std::vector<size_t> ordered;
+    int last = -1;
+    for (const auto [i, reason] : reply->hits) {
+        constexpr int scores[]{0, 1, 2, 3, 3, 4, 5, 5};
+        if (size_t(reason) >= ARRAYSIZE(scores)) return hits;
+        const int score = scores[size_t(reason)];
+        if (i >= apps.size() || seen[i] || score < last ||
+            (score == last && i < ordered.back()) ||
+            (score == 0) != (candidates[i].local == Local::Exact) ||
+            (score == 1) != (candidates[i].local == Local::Prefix) ||
+            (score > 4 && candidates[i].local == Local::Contains)) return hits;
+        seen[i] = true;
+        ordered.push_back(i);
+        last = score;
+    }
+    for (auto i : hits) if (!seen[i]) return hits;
+    return ordered;
 }
 
 bool Library::remember(const std::wstring& key)
@@ -135,41 +162,16 @@ bool Library::save(const std::filesystem::path& directory)
     plain.push_back(0);
     if (!pictures.empty() && !validKey(pictures)) return false;
     plain += pictures;
-    DATA_BLOB input{DWORD(plain.size() * sizeof(wchar_t)), reinterpret_cast<BYTE*>(plain.data())};
-    Buffer sealed;
-    const auto ok = CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &sealed.data);
-    SecureZeroMemory(input.pbData, input.cbData);
-    if (!ok || sealed.data.cbData > maxBytes) return false;
-    std::vector<uint8_t> bytes(sealed.data.pbData, sealed.data.pbData + sealed.data.cbData);
-    if (!preferences::replace(VG_LAUNCHER, revision, bytes)) return false;
-    revision.swap(bytes);
-    return true;
+    return preferences::sealAndReplace(VG_LAUNCHER, plain, revision);
 }
 
 std::optional<Library> Library::load(const std::filesystem::path& directory)
 {
     Library value;
     if (directory.empty()) return value;
-    const auto path = directory / filename;
-    const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                  FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        const auto error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return value;
-        return {};
-    }
-    std::vector<BYTE> bytes(maxBytes + 1);
-    DWORD length{};
-    BY_HANDLE_FILE_INFORMATION info{};
-    const bool read = GetFileInformationByHandle(file, &info) &&
-        !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
-        ReadFile(file, bytes.data(), DWORD(bytes.size()), &length, nullptr);
-    CloseHandle(file);
-    if (!read || !length || length > maxBytes) return {};
-    DATA_BLOB input{length, bytes.data()};
-    Buffer clear;
-    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &clear.data) ||
-        !clear.data.cbData || clear.data.cbData % sizeof(wchar_t) || clear.data.cbData > maxBytes) return {};
+    preferences::Buffer clear;
+    if (!preferences::openSealed(directory / filename, clear, value.revision)) return {};
+    if (value.revision.empty()) return value;
     std::wstring_view text(reinterpret_cast<const wchar_t*>(clear.data.pbData), clear.data.cbData / sizeof(wchar_t));
     constexpr std::wstring_view magic = L"VitraLauncher1";
     if (!text.starts_with(magic)) return {};
@@ -192,7 +194,6 @@ std::optional<Library> Library::load(const std::filesystem::path& directory)
     text.remove_prefix(1);
     value.pictures.assign(text);
     if (!value.pictures.empty() && !validKey(value.pictures)) return {};
-    value.revision.assign(bytes.begin(), bytes.begin() + length);
     return value;
 }
 } // namespace launcher
@@ -201,6 +202,13 @@ namespace {
 constexpr int queryId = 101, closeId = 102, primaryId = 103, secondaryId = 104;
 constexpr int prevId = 105, nextId = 106, firstTile = 110, maxTiles = 24;
 constexpr int top = 113, bottom = 62;
+
+void cancelTilePress(HWND window)
+{
+    const auto pressed = GetCapture();
+    if (pressed && IsChild(window, pressed) && GetDlgCtrlID(pressed) >= firstTile)
+        SendMessageW(pressed, WM_CANCELMODE, 0, 0);
+}
 
 std::wstring pickFolder(HWND owner, const wchar_t* title)
 {
@@ -245,9 +253,18 @@ uint64_t builtinId(const std::wstring& source)
 
 Launcher::~Launcher()
 {
-    icons.stop();
+    stop();
     if (window) DestroyWindow(window);
     if (font) DeleteObject(font);
+}
+
+void Launcher::stop()
+{
+#if defined(VITRA_L_STACKS)
+    stackPanel.cancel(window);
+    stackPanel.reader.reset();
+#endif
+    icons.stop();
 }
 
 bool Launcher::create(HWND parent, std::filesystem::path profile)
@@ -279,12 +296,20 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
     scale = std::min({dpi, (work.right - work.left) / 440.f, (work.bottom - work.top) / 322.f});
     if (scale < .7f) return false;
     page = next;
+    openGroup.reset();
+    moving.reset();
+    member.reset();
+    lifted.reset();
+    organized = filtered = renaming = false;
     width = std::min(px(page == Page::Search ? 614 : 762), int(work.right - work.left) - px(20));
     height = std::min(px(556), int(work.bottom - work.top) - px(20));
     grid = page == Page::Search ? launcher::Grid{1, std::clamp((height - px(top + bottom)) / px(55), 1, 7)} :
         launcher::Grid{std::clamp((width - px(32)) / px(116), 3, 6),
                        std::clamp((height - px(top + bottom)) / px(94), 1, 4)};
     iconSize = px(page == Page::Search ? 34 : 48);
+#if defined(VITRA_L_STACKS)
+    defaultGrid = grid;
+#endif
     refreshing = true;
     for (int id = queryId; id < firstTile + maxTiles; ++id) {
         if (id > nextId && id < firstTile) continue;
@@ -307,7 +332,8 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
     if (old) DeleteObject(old);
     SendMessageW(search, EM_SETLIMITTEXT, 128, 0);
     SendMessageW(search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(
-        page == Page::Folders ? L"筛选当前文件夹" : L"输入应用名称"));
+        page == Page::Folders ? L"筛选当前文件夹" : page == Page::Recent ? L"筛选应用" :
+        L"搜索应用，也可以输入 =2+3 或 1 小时转分钟"));
     SetWindowTextW(search, L"");
     SetWindowTextW(window, page == Page::Grid ? L"琉境 · 启动台" : page == Page::Search ? L"琉境 · 搜索应用" :
                           page == Page::Folders ? L"琉境 · 文件夹堆栈" : L"琉境 · 最近使用");
@@ -326,6 +352,8 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
     if (region && !SetWindowRgn(window, region, FALSE)) DeleteObject(region);
     if (page != Page::Folders) icons.start(window);
     wheel = 0;
+    composing = reselect = false;
+    committed.clear();
     trail.clear();
     catalog = std::move(entries);
     choice.reset();
@@ -345,14 +373,20 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
 void Launcher::close(bool refocus)
 {
     if (!window || !search || refreshing) return;
+#if defined(VITRA_L_STACKS)
+    stackPanel.cancel(window);
+#endif
     refreshing = true;
     if (visible()) ShowWindow(window, SW_HIDE);
     icons.update({}, 1, GetTickCount64());
     composing = false;
+    committed.clear();
     SetWindowTextW(search, L"");
     for (int i = 0; i < maxTiles; ++i) SetDlgItemTextW(window, firstTile + i, L"");
     refreshing = false;
     results.clear();
+    if (!answerText.empty()) SetWindowTextW(window, L"琉境 · 启动台");
+    answerText.clear();
     serial += items.size() + 1;
     items.clear();
     trail.clear();
@@ -437,11 +471,10 @@ void Launcher::update(std::vector<AppEntry> entries)
     if (!visible() || !loading || page == Page::Folders) return;
     // A newly indexed prefix match can reorder the results under a pressed
     // tile. Cancel its pending click and keep keyboard focus on the same app.
-    const auto pressed = GetCapture();
-    if (pressed && IsChild(window, pressed) && GetDlgCtrlID(pressed) >= firstTile)
-        SendMessageW(pressed, WM_CANCELMODE, 0, 0);
+    cancelTilePress(window);
     const auto focused = GetFocus();
-    const bool keep = focused && IsChild(window, focused) && GetDlgCtrlID(focused) >= firstTile && !results.empty();
+    const bool tile = focused && IsChild(window, focused) && GetDlgCtrlID(focused) >= firstTile;
+    const bool keep = !results.empty();
     const auto previous = keep ? items[results[current]].source : std::wstring{};
     catalog = std::move(entries);
     loading = false;
@@ -449,16 +482,21 @@ void Launcher::update(std::vector<AppEntry> entries)
     if (keep) {
         const auto match = std::find_if(results.begin(), results.end(),
             [&](size_t i) { return items[i].source == previous; });
-        if (match == results.end()) SetFocus(search);
-        else {
+        if (match == results.end()) {
+            reselect = true;
+            SetFocus(search);
+        } else {
             display(int(match - results.begin()));
-            SetFocus(GetDlgItem(window, firstTile + current % grid.capacity()));
+            if (tile) SetFocus(GetDlgItem(window, firstTile + current % grid.capacity()));
         }
     }
 }
 
 void Launcher::rebuild()
 {
+#if defined(VITRA_L_STACKS)
+    stackPanel.cancel(window);
+#endif
     message.clear();
     serial += items.size() + 1;
     items.clear();
@@ -468,12 +506,18 @@ void Launcher::rebuild()
             for (const auto& path : library.folders)
                 items.push_back({std::filesystem::path(path).filename().native(), path});
             folders = items.size();
+#if defined(VITRA_L_STACKS)
+        } else if (!stackPanel.begin(window, trail.front(), trail.back(), items)) {
+            message = L"暂时无法读取，请刷新或返回上层";
+        }
+#else
         } else if (auto group = folderEntries(trail.back())) {
             folders = group->folders.size();
             items = std::move(group->folders);
             items.insert(items.end(), group->files.begin(), group->files.end());
             if (group->truncated) message = L"仅显示部分项目";
         } else message = L"无法读取此本地文件夹";
+#endif
     } else if (page == Page::Recent) {
         for (const auto& key : library.recent) {
             const auto entry = std::find_if(catalog.begin(), catalog.end(), [&](const AppEntry& app) {
@@ -481,22 +525,61 @@ void Launcher::rebuild()
             });
             if (entry != catalog.end()) items.push_back(*entry);
         }
-    } else items = catalog;
+    } else {
+        organized = page == Page::Grid && !loading && organization && organization->refresh(catalog);
+        filtered = false;
+        items = organized ? organization->entries({}) : catalog;
+    }
     filter();
 }
 
-void Launcher::filter()
+void Launcher::filterItems()
 {
-    wchar_t query[129]{};
-    GetWindowTextW(search, query, ARRAYSIZE(query));
-    results = launcher::matches(items, query);
+    if (!composing) {
+        wchar_t query[129]{};
+        GetWindowTextW(search, query, ARRAYSIZE(query));
+        committed = query;
+        reselect = false;
+    }
+    const bool apps = page == Page::Grid || page == Page::Search;
+    // A calculation never becomes an AppEntry. There is no default launch
+    // target behind the answer, even while a catalog refresh is pending.
+    if (apps && !committed.empty()) {
+        const auto value = launcher::answer(committed);
+        if (value || committed.front() == L'=') {
+            const auto heading = !value ? L"请检查算式" :
+                value->kind == launcher::AnswerKind::Calculation ? L"计算结果" : L"换算结果";
+            answerText = value ? value->text : L"请输入完整且有效的算式";
+            const auto caption = std::wstring(L"琉境 · ") + heading + L"　" + answerText;
+            SetWindowTextW(window, caption.c_str());
+            results.clear();
+            display(0);
+            return;
+        }
+    }
+    if (!answerText.empty()) {
+        answerText.clear();
+        SetWindowTextW(window, page == Page::Search ? L"琉境 · 搜索应用" : L"琉境 · 启动台");
+    }
+    results = launcher::matches(items, committed, apps ? ranker : nullptr, serial, ++querySerial);
     display(0);
 }
 
 void Launcher::display(int index)
 {
+    // Buttons are reused across pages. A mouse-up must not select the new
+    // occupant of a pressed slot. A real drag keeps its original source.
+    if (!lifted || !dragging) cancelTilePress(window);
     const int count = int(results.size());
     current = std::clamp(index, 0, std::max(0, count - 1));
+#if defined(VITRA_L_STACKS)
+    grid = defaultGrid;
+    if (page == Page::Folders) {
+        const RECT viewport{px(16), px(top), width - px(16), height - px(bottom)};
+        if (const auto rows = stackPanel.arrange(window, owner, font, viewport, scale, current, items, results))
+            grid = {1, rows};
+    }
+#endif
     const int first = current / grid.capacity() * grid.capacity();
     const int cellWidth = (width - px(32)) / grid.columns, cellHeight = (height - px(top + bottom)) / grid.rows;
     const auto focus = GetFocus();
@@ -508,7 +591,7 @@ void Launcher::display(int index)
             continue;
         }
         const auto& item = items[results[first + i]];
-        if (page != Page::Folders) {
+        if (page != Page::Folders && !groupTile(results[first + i])) {
             const auto system = builtinId(item.source);
             IconSource source{system ? system : uint64_t(16 + i), serial + results[first + i], nullptr, 0,
                               system ? std::wstring{} : item.source};
@@ -516,6 +599,17 @@ void Launcher::display(int index)
             if (!system || source.style == IconSource::Style::Pack) sources.push_back(std::move(source));
         }
         SetWindowTextW(child, item.label.c_str());
+#if defined(VITRA_L_STACKS)
+        if (stackPanel.placement) {
+            stackPanel.place(window, child, i);
+            InvalidateRect(child, nullptr, FALSE);
+            continue;
+        }
+        if (stackPanel.shaped[i]) {
+            SetWindowRgn(child, nullptr, FALSE);
+            stackPanel.shaped[i] = false;
+        }
+#endif
         SetWindowPos(child, nullptr, px(16) + i % grid.columns * cellWidth, px(top) + i / grid.columns * cellHeight,
                      cellWidth, cellHeight, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         InvalidateRect(child, nullptr, FALSE);
@@ -527,7 +621,11 @@ void Launcher::display(int index)
         ShowWindow(child, text ? SW_SHOW : SW_HIDE);
         InvalidateRect(child, nullptr, FALSE);
     };
-    if (page == Page::Recent) {
+    if (arranging()) {
+        button(primaryId, renaming ? L"确认名称" : moving ? L"放在此处" : openGroup ? L"移出" : L"移动");
+        button(secondaryId, renaming ? L"取消" : moving ? (member || groupTile(*moving) ? L"取消" : L"合组") :
+               openGroup ? L"返回上层" : organization->canUndo() ? L"撤销" : nullptr);
+    } else if (page == Page::Recent) {
         button(primaryId, library.tracking ? L"停止并清空" : L"开启记录");
         button(secondaryId, library.recent.empty() ? nullptr : L"清空记录");
     } else if (page == Page::Folders) {
@@ -569,18 +667,30 @@ void Launcher::paint(HDC dc) const
     const auto heading = page == Page::Grid ? L"启动台" : page == Page::Search ? L"搜索应用" :
                          page == Page::Folders ? L"文件夹堆栈" : L"最近使用";
     text(heading, {px(24), px(12), px(115), px(47)}, c.accent);
-    std::wstring info = message;
+    std::wstring info = answerText.empty() ? message : L"仅显示结果 · 不会启动应用";
+    if (reselect) info = L"原应用已失效，请用方向键重新选择";
     if (info.empty()) {
-        if (page == Page::Folders) {
+        if (arranging()) {
+            if (renaming) info = L"输入组名，Enter 确认，Esc 取消";
+            else if (moving) info = L"方向键或翻页选位置，Enter 放置，Esc 取消";
+            else if (openGroup) info = organization->tiles()[*openGroup].name + L" · Esc 返回上层";
+            else if (!results.empty() && groupTile(results[current])) info = L"Enter 打开组 · F2 改名 · Ctrl+U 解组";
+            else info = L"拖动排序 · Ctrl 拖动合组 · Ctrl+Z 撤销 · F8 改固定项图标";
+        } else if (page == Page::Folders) {
             if (trail.empty()) info = results.empty() ? L"仅保存在本机" : items[results[current]].source;
+#if defined(VITRA_L_STACKS)
+            else if (stackPanel.pending) info = L"正在核对所选项目…";
+            else if (stackPanel.view.request) info = L"读取中 · " + std::to_wstring(items.size()) + L" 项";
+            else if (!results.empty()) info = L"文件只定位 · " + items[results[current]].label;
+#endif
             else info = L"文件在资源管理器定位  ·  " + trail.back();
         } else if (loading) info = L"正在读取本机应用…";
         else if (page == Page::Recent) info = L"仅记录从琉境启动的应用，最多 16 条";
-        else info = std::to_wstring(results.size()) + L" 个应用  ·  方向键选择  ·  Enter 启动";
+        else info = std::to_wstring(results.size()) + L" 个应用 · 方向键选择 · Enter 启动 · F8 改固定项图标";
     }
     text(info, {px(119), px(12), width - px(87), px(47)}, message.empty() ? c.secondary : c.destructive);
     if (results.empty()) {
-        std::wstring empty = L"没有匹配项";
+        std::wstring empty = answerText.empty() ? L"没有匹配项" : answerText;
         if (!GetWindowTextLengthW(search)) {
             if (page == Page::Folders) empty = trail.empty() ? L"添加本地文件夹，快速浏览其中的内容" : L"没有可显示的项目";
             else if (page == Page::Recent) empty = library.tracking ? L"还没有可用的记录" : L"最近使用已关闭。开启后仅在本机加密保存。";
@@ -591,7 +701,7 @@ void Launcher::paint(HDC dc) const
     const auto index = n ? current / grid.capacity() + 1 : 0;
     text(std::to_wstring(index) + L" / " + std::to_wstring(n),
          {px(16), height - px(48), width - px(159), height - px(14)}, c.secondary, DT_RIGHT);
-    if (page == Page::Grid || page == Page::Search)
+    if (!arranging() && (page == Page::Grid || page == Page::Search))
         text(L"PgUp / PgDn 翻页  ·  Esc 关闭", {px(24), height - px(48), width - px(255), height - px(14)}, c.secondary);
     RestoreDC(dc, saved);
 }
@@ -610,6 +720,46 @@ void Launcher::draw(const DRAWITEMSTRUCT& item) const
     const bool active = (item.itemState & (ODS_FOCUS | ODS_SELECTED)) || (tile && index == current);
     const bool down = (item.itemState & ODS_SELECTED) != 0;
     const auto fill = down ? c.press : active ? c.selection : c.card;
+#if defined(VITRA_L_STACKS)
+    if (tile && stackPanel.placement) {
+        const auto& cell = stackPanel.cells[offset];
+        const auto& label = cell.label;
+        Tile image;
+        image.app = stackPanel.view.folder(results[index]) ? 1 : 3;
+        const auto& entry = items[results[index]];
+        using namespace visuals;
+        {
+            Graphics g(dc);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            const float cx = (label.left + label.right) * .5f;
+            const float cy = (label.top + label.bottom) * .5f;
+            g.TranslateTransform(cx, cy);
+            g.RotateTransform(cell.angle * 57.29578f);
+            g.TranslateTransform(-cx, -cy);
+            RectF bounds(float(label.left) + 1, float(label.top) + 1,
+                         float(label.right - label.left) - 2, float(label.bottom - label.top) - 2);
+            box(g, bounds, float(px(12)), brush(fill), brush(fill));
+            if (active || c.contrast) edge(g, bounds, float(px(12)), brush(c.accent), scale);
+            const auto pad = float(px(8));
+            bounds.Inflate(-pad, 0.f);
+            if (!stackPanel.placement->placement.fan) {
+                const float gap = cell.icon.right + pad - bounds.X;
+                bounds.X += gap;
+                bounds.Width -= gap;
+            }
+            StringFormat format;
+            format.SetFormatFlags(StringFormatFlagsNoWrap);
+            format.SetTrimming(StringTrimmingEllipsisCharacter);
+            format.SetLineAlignment(StringAlignmentCenter);
+            Font face(dc, font);
+            SolidBrush ink(brush(active && c.contrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : c.text));
+            g.DrawString(entry.label.c_str(), -1, &face, bounds, &format, &ink);
+        }
+        paintGlyph(dc, cell.icon, image);
+        RestoreDC(dc, saved);
+        return;
+    }
+#endif
     if (active || !tile) {
         using namespace visuals;
         Graphics g(dc);
@@ -629,7 +779,14 @@ void Launcher::draw(const DRAWITEMSTRUCT& item) const
         const int y = (r.bottom - iconSize - (list ? 0 : px(24))) / 2;
         Tile image;
         image.app = page == Page::Folders ? (record < folders ? 1 : 3) : builtinId(entry.source);
+#if defined(VITRA_L_STACKS)
+        if (stackPanel.view.snapshot) image.app = stackPanel.view.folder(record) ? 1 : 3;
+#endif
         if (page != Page::Folders) image.icon = icons.find(image.app ? image.app : uint64_t(16 + offset));
+        if (groupTile(record)) {
+            image.app = 1;
+            image.icon = {};
+        }
         paintGlyph(dc, {x, y, x + iconSize, y + iconSize}, image);
         if (list) { r.left = x + iconSize + px(15); flags = DT_LEFT; }
         else { r.top = y + iconSize + px(3); r.bottom = r.top + px(23); }
@@ -643,17 +800,45 @@ void Launcher::draw(const DRAWITEMSTRUCT& item) const
     RestoreDC(dc, saved);
 }
 
-void Launcher::choose(int index)
+void Launcher::choose(int index, bool customize)
 {
-    if (index < 0 || index >= int(results.size())) return;
+    if (composing || index < 0 || index >= int(results.size())) return;
     const auto record = results[index];
+    if (customize && (page == Page::Folders || reselect || moving || refreshing ||
+                      renaming || lifted || groupTile(record))) return;
     const auto item = items[record];
+    if (arranging()) {
+        if (renaming) return;
+        if (moving) {
+            current = index;
+            editGrid(primaryId);
+            return;
+        }
+        if (groupTile(record)) {
+            openGroup = record;
+            showTiles(0);
+            return;
+        }
+    }
     if (page != Page::Folders) {
         close(true);
         choice = item;
-        SendMessageW(owner, selected, 0, 0);
+        SendMessageW(owner, customize ? customizeIcon : selected, 0, 0);
         choice.reset();
-    } else if (record < folders) {
+#if defined(VITRA_L_STACKS)
+    } else if (!trail.empty()) {
+        if (current != index) display(index);
+        if (stackPanel.pending) return;
+        if (!stackPanel.verify(window, item, stackPanel.view.folder(record)))
+            message = L"暂时无法核对，请稍后重试";
+        InvalidateRect(window, nullptr, FALSE);
+#endif
+    } else enterStack(item, record < folders);
+}
+
+void Launcher::enterStack(const AppEntry& item, bool folder)
+{
+    if (folder) {
         trail.push_back(item.source);
         refreshing = true;
         SetWindowTextW(search, L"");
@@ -668,15 +853,181 @@ void Launcher::choose(int index)
     }
 }
 
+#if defined(VITRA_L_STACKS)
+void Launcher::readStack()
+{
+    using Result = launcher::StackPanel::View::Result;
+    auto& state = stackPanel;
+    if (!visible() || page != Page::Folders || trail.empty() || refreshing || modal || composing) return;
+    if (state.view.request) {
+        if (auto batch = state.reader->take(state.view.request)) {
+            const auto error = batch->error;
+            const auto previous = results.empty() ? std::wstring{} : items[results[current]].source;
+            const auto focus = GetFocus();
+            const bool tile = focus && IsChild(window, focus) && GetDlgCtrlID(focus) >= firstTile;
+            cancelTilePress(window);
+            const auto result = state.view.accept(std::move(*batch), stack::Reader::batchSize, items);
+            if (result == Result::Stale) return;
+            if (result == Result::Failed || result == Result::Invalid || result == Result::Limited) {
+                state.reader->cancel();
+                state.pending.reset();
+                message = result == Result::Limited ? L"已显示前 8,192 项" : state.error(error);
+            } else message.clear();
+            filter();
+            if (!previous.empty()) {
+                const auto it = std::find_if(results.begin(), results.end(),
+                    [&](size_t i) { return items[i].source == previous; });
+                if (it != results.end()) {
+                    display(int(it - results.begin()));
+                    if (tile) SetFocus(GetDlgItem(window, firstTile + current % grid.capacity()));
+                }
+            }
+        }
+    }
+    if (state.pending && state.ready()) {
+        const auto selection = std::exchange(state.pending, std::nullopt);
+        bool valid = false;
+        try {
+            valid = state.check.get();
+        } catch (...) {
+            // No invocation if the worker could not validate the directory.
+        }
+        if (state.view.snapshot && selection->request == state.view.snapshot->request &&
+            !results.empty() && selection->item.source == items[results[current]].source) {
+            if (!valid) {
+                state.cancel(window);
+                items.clear();
+                message = state.error(stack::Error::Changed);
+                filter();
+                return;
+            }
+            enterStack(selection->item, selection->folder);
+            return;
+        }
+    }
+    if (!state.view.request && !state.pending) KillTimer(window, state.timer);
+}
+#endif
+
 void Launcher::pageBy(int delta)
 {
-    if (results.empty()) return;
+    if (results.empty() || renaming) return;
     const int pageIndex = current / grid.capacity();
     const int next = std::clamp(pageIndex + delta, 0, grid.pages(int(results.size())) - 1);
     if (next == pageIndex) return;
+    reselect = false;
     const bool focused = GetDlgCtrlID(GetFocus()) >= firstTile;
     display(next * grid.capacity());
-    if (focused) SetFocus(GetDlgItem(window, firstTile));
+    if (focused && !(lifted && dragging)) SetFocus(GetDlgItem(window, firstTile));
+}
+
+bool Launcher::setLayout(std::optional<launcher::Layout> value)
+{
+    if (visible() && !needsLayout()) return false;
+    organization = std::move(value);
+    return true;
+}
+
+bool Launcher::groupTile(size_t index) const
+{
+    return arranging() && !openGroup && index < organization->tiles().size() && organization->tiles()[index].folder;
+}
+
+void Launcher::showTiles(size_t focus)
+{
+    message.clear();
+    serial += items.size() + 1;
+    items = organization->entries(openGroup);
+    results.resize(items.size());
+    std::iota(results.begin(), results.end(), size_t{});
+    display(int(focus));
+    SetFocus(search);
+}
+
+void Launcher::filter()
+{
+    if (renaming) return;
+    if (organized && !composing && filtered != (GetWindowTextLengthW(search) != 0)) {
+        filtered = GetWindowTextLengthW(search) != 0;
+        lifted.reset();
+        moving.reset();
+        member.reset();
+        openGroup.reset();
+        message.clear();
+        serial += items.size() + 1;
+        items = filtered ? catalog : organization->entries({});
+    }
+    filterItems();
+}
+
+void Launcher::editGrid(int action)
+{
+    if (!arranging() || results.empty() || composing) return;
+    lifted.reset();
+    auto& model = *organization;
+    const auto at = results[current];
+    size_t focus = at;
+    bool ok = true;
+    if (renaming) {
+        if (action != primaryId && action != secondaryId) return;
+        if (action == primaryId) {
+            wchar_t title[129]{};
+            GetWindowTextW(search, title, ARRAYSIZE(title));
+            if (model.tiles()[at].name != title && !model.rename(at, title)) {
+                message = L"名称需为 1–64 个字符，或配置已变化，请重试";
+                InvalidateRect(window, nullptr, FALSE);
+                return;
+            }
+        }
+        SetWindowTextW(search, L"");
+        renaming = false;
+    } else if (moving) {
+        if (action == VK_ESCAPE || (action == secondaryId && (member || groupTile(*moving)))) {
+            focus = *moving;
+            if (member) {
+                openGroup = moving;
+                focus = *member;
+            }
+        } else if (action == secondaryId || action == 'G') {
+            if (member || groupTile(*moving)) return;
+            ok = model.merge(*moving, at, model.newGroupId(), L"新分组");
+            if (*moving < at) --focus;
+        } else if (action == primaryId || action == 'M') {
+            ok = member ? model.extract(*moving, *member, at) :
+                 *moving == at || model.move(*moving, at);
+        } else return;
+        moving.reset();
+        member.reset();
+    } else if (action == primaryId || action == 'M') {
+        if (openGroup) {
+            member = at;
+            moving = openGroup;
+            focus = *openGroup;
+            openGroup.reset();
+        } else moving = at;
+    } else if (openGroup && (action == secondaryId || action == VK_ESCAPE)) {
+        focus = *openGroup;
+        openGroup.reset();
+    } else if (action == 'Z' || action == secondaryId) {
+        if (!model.canUndo()) return;
+        ok = model.undo();
+        if (ok) openGroup.reset();
+    } else if (action == 'U' && groupTile(at)) {
+        ok = model.dissolve(at);
+    } else if (action == VK_F2 && groupTile(at)) {
+        message.clear();
+        renaming = true;
+        SetWindowTextW(search, model.tiles()[at].name.c_str());
+        SendMessageW(search, EM_SETSEL, 0, -1);
+        display(current);
+        SetFocus(search);
+        return;
+    } else return;
+    showTiles(focus);
+    if (!ok) {
+        message = L"未能更改布局，原布局已保留，请重试";
+        InvalidateRect(window, nullptr, FALSE);
+    }
 }
 
 void Launcher::command(int id)
@@ -686,6 +1037,7 @@ void Launcher::command(int id)
     } else if (id == closeId) close(true);
     else if (id == prevId || id == nextId) pageBy(id == nextId ? 1 : -1);
     else if (id == primaryId || id == secondaryId) {
+        if (arranging()) return editGrid(id);
         auto next = library;
         if (page == Page::Recent) {
             if (id == primaryId) next.tracking = !next.tracking;
@@ -733,6 +1085,27 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
     if (composing || modal) return false;
     const int id = GetDlgCtrlID(child);
     const bool repeat = (l & (1LL << 30)) != 0;
+    if (w == VK_F8) {
+        if (!repeat && child == search) choose(current, true);
+        else if (!repeat && id >= firstTile && id < firstTile + grid.capacity())
+            choose(current / grid.capacity() * grid.capacity() + id - firstTile, true);
+        return true;
+    }
+    if (arranging() && !results.empty()) {
+        if (renaming && (w == VK_RETURN || w == VK_ESCAPE)) {
+            if (!repeat) editGrid(w == VK_RETURN && id != secondaryId ? primaryId : secondaryId);
+            return true;
+        }
+        if (renaming && w != VK_F4 && w != VK_F6 && w != VK_TAB) return false;
+        if (w == VK_ESCAPE && (moving || openGroup)) {
+            if (!repeat) editGrid(VK_ESCAPE);
+            return true;
+        }
+        if (w == VK_F2 || (GetKeyState(VK_CONTROL) < 0 && (w == 'M' || w == 'G' || w == 'Z' || w == 'U'))) {
+            if (!repeat) editGrid(int(w));
+            return true;
+        }
+    }
     if (w == VK_ESCAPE) { close(true); return true; }
     if (w == VK_F4 || w == VK_F6) {
         if (!repeat) {
@@ -748,8 +1121,9 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
     }
     if (w == VK_RETURN) {
         if (!repeat) {
-            if (child == search) choose(current);
-            else command(id);
+            if (child == search) {
+                if (!reselect) choose(current);
+            } else command(id);
         }
         return true;
     }
@@ -759,29 +1133,80 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
         return true;
     }
     if (w == VK_NEXT || w == VK_PRIOR) { pageBy(w == VK_NEXT ? 1 : -1); return true; }
-    if (w == VK_BACK && child != search && page == Page::Folders && !trail.empty()) {
+    if (w == VK_BACK && (child != search || !GetWindowTextLengthW(search)) &&
+        page == Page::Folders && !trail.empty()) {
         command(primaryId);
         return true;
     }
     if (w < VK_LEFT || w > VK_DOWN || results.empty()) return false;
     if (child == search && (w == VK_LEFT || w == VK_RIGHT) && GetWindowTextLengthW(search)) return false;
     if (child != search && id < firstTile) return false;
+#if defined(VITRA_L_STACKS)
+    if (stackPanel.bottomUp && (w == VK_UP || w == VK_DOWN)) w = w == VK_UP ? VK_DOWN : VK_UP;
+#endif
     const int next = grid.move(current, int(results.size()), (w == VK_RIGHT) - (w == VK_LEFT),
                                 (w == VK_DOWN) - (w == VK_UP));
-    if (next != current) display(next);
+    if (next != current || reselect) {
+        reselect = false;
+        display(next);
+    }
     if (child != search) SetFocus(GetDlgItem(window, firstTile + current % grid.capacity()));
     return true;
+}
+
+bool Launcher::gridMouse(HWND child, UINT msg, WPARAM w, LPARAM l)
+{
+    if (msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED) lifted.reset();
+    if (!arranging() || openGroup || moving || composing || renaming || refreshing ||
+        GetDlgCtrlID(child) < firstTile) return false;
+    POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+    MapWindowPoints(child, window, &point, 1);
+    if (msg == WM_LBUTTONDOWN) {
+        lifted = size_t(current / grid.capacity() * grid.capacity() + GetDlgCtrlID(child) - firstTile);
+        dragging = false;
+        dragStart = point;
+    } else if (lifted && GetCapture() == child) {
+        if (msg == WM_MOUSEMOVE && (w & MK_LBUTTON) &&
+            (std::abs(point.x - dragStart.x) >= GetSystemMetrics(SM_CXDRAG) ||
+             std::abs(point.y - dragStart.y) >= GetSystemMetrics(SM_CYDRAG))) dragging = true;
+        if (msg == WM_LBUTTONUP && dragging) {
+            const auto from = *lifted;
+            lifted.reset();
+            SendMessageW(child, WM_CANCELMODE, 0, 0);
+            const auto hit = ChildWindowFromPointEx(window, point, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+            const int slot = hit ? GetDlgCtrlID(hit) - firstTile : -1;
+            const int target = current / grid.capacity() * grid.capacity() + slot;
+            if (slot >= 0 && slot < grid.capacity() && target < int(results.size()) &&
+                from < results.size() && from != size_t(target) && (!(w & MK_CONTROL) || !groupTile(from))) {
+                moving = from;
+                current = target;
+                editGrid(w & MK_CONTROL ? secondaryId : primaryId);
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 LRESULT CALLBACK Launcher::childProc(HWND child, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data)
 {
     auto& panel = *reinterpret_cast<Launcher*>(data);
-    if (msg == WM_IME_STARTCOMPOSITION) panel.composing = true;
-    if (msg == WM_IME_ENDCOMPOSITION) panel.composing = false;
+    if (child == panel.search && msg == WM_IME_STARTCOMPOSITION) panel.composing = true;
+    if (child == panel.search && msg == WM_IME_ENDCOMPOSITION) {
+        const auto result = DefSubclassProc(child, msg, w, l);
+        panel.composing = false;
+        wchar_t query[129]{};
+        GetWindowTextW(child, query, ARRAYSIZE(query));
+        if (panel.visible() && !panel.refreshing && query != panel.committed) panel.filter();
+        return result;
+    }
     if (msg == WM_KEYDOWN && panel.visible() && panel.key(child, w, l)) return 0;
     if (msg == WM_CHAR && !panel.composing && (w == VK_RETURN || w == VK_ESCAPE || w == VK_TAB)) return 0;
     if (msg == WM_MOUSEWHEEL) return SendMessageW(panel.window, msg, w, l);
+    if ((msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_MOUSEMOVE ||
+         msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED) && panel.gridMouse(child, msg, w, l)) return 0;
     if (msg == WM_SETFOCUS && GetDlgCtrlID(child) >= firstTile && panel.visible() && !panel.refreshing) {
+        if (panel.renaming) return DefSubclassProc(child, msg, w, l);
         const auto index = panel.current / panel.grid.capacity() * panel.grid.capacity() + GetDlgCtrlID(child) - firstTile;
         if (index != panel.current && index < int(panel.results.size())) {
             const int previous = panel.current;
@@ -817,9 +1242,17 @@ LRESULT CALLBACK Launcher::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         if (const auto steps = p.wheel / WHEEL_DELTA) p.pageBy(-steps);
         p.wheel %= WHEEL_DELTA;
         return 0;
+#if defined(VITRA_L_STACKS)
+    case WM_TIMER:
+        if (w == launcher::StackPanel::timer) p.readStack();
+        return 0;
+#endif
     case WM_COMMAND:
+#if defined(VITRA_L_STACKS)
+        if (LOWORD(w) == queryId && HIWORD(w) == EN_CHANGE) p.stackPanel.pending.reset();
+#endif
         if (!p.visible() || p.refreshing || p.modal) return 0;
-        if (LOWORD(w) == queryId && HIWORD(w) == EN_CHANGE) p.filter();
+        if (LOWORD(w) == queryId && HIWORD(w) == EN_CHANGE && !p.composing) p.filter();
         else if (HIWORD(w) == BN_CLICKED && l && GetDlgItem(hwnd, LOWORD(w)) == reinterpret_cast<HWND>(l))
             p.command(LOWORD(w));
         return 0;

@@ -9,8 +9,9 @@ mod damage;
 #[path = "../../../abi/vitra_glass.rs"]
 mod ffi;
 mod grouping;
+mod search;
 mod preferences;
-pub use preferences::{install_preferences, VG_DISPLAYS, VG_LAUNCHER};
+pub use preferences::{install_preferences, VG_DISPLAYS, VG_DISPLAY_LINKS, VG_ICONS, VG_LAUNCHER, VG_LAYOUT};
 mod tray_policy;
 pub use tray_policy::install_tray_preferences;
 mod visibility;
@@ -28,7 +29,7 @@ pub use ffi::{
     VG_MATERIAL, VG_EDIT_PREVIEW, VG_EDIT_APPLY, VG_EDIT_CANCEL, VG_EDIT_UNDO,
     VG_EDIT_VISIBILITY, VgDockStyle,
     VG_DOCK_ACTIVE, VG_DOCK_ACTIVITY, VG_DOCK_CHANGED, VG_DOCK_EDIT, VG_DOCK_ITEMS, VG_DOCK_PINNED, VG_DOCK_UNDO,
-    VgDockItem, VgDockPin, VgDockWindow,
+    VG_DOCK_REPAIR, VgDockItem, VgDockPin, VgDockWindow,
 };
 
 /// Unique, thread-affine owner. Native events are polled on the creating thread.
@@ -57,6 +58,20 @@ fn check(code: i32) -> Result<(), i32> {
 pub fn display_key() -> u64 {
     // SAFETY: reads only the immutable display selector for this process.
     unsafe { ffi::vg_display_key() }
+}
+
+pub fn prepare_displays() -> bool {
+    // SAFETY: synchronous, value-only startup before spawning the native host.
+    unsafe { ffi::vg_prepare_displays() >= 0 }
+}
+
+/// Physical selectors and approved storage keys may differ after a rebind.
+/// None suppresses all access. The bool enables the cross-process commit fence.
+pub fn profile_scope() -> Option<(u64, bool)> {
+    let mut key = 0;
+    // SAFETY: writes one u64 synchronously and retains no pointer.
+    let state = unsafe { ffi::vg_profile_scope(&mut key) };
+    (state >= 0).then_some((key, state > 0))
 }
 
 /// Independent Win32 recovery prompt, before host or renderer creation.
@@ -88,6 +103,7 @@ impl Host {
         let scene = dock_scene(0, items, false)?;
         damage::register();
         grouping::register();
+        search::register();
         tray_policy::register();
         let mut raw = ptr::null_mut();
         // SAFETY: native startup copies the bounded slices before spawning the UI thread.
@@ -131,6 +147,18 @@ impl Host {
         // SAFETY: the host copies one previously approved binding to our output.
         check(unsafe { ffi::vg_dock_restore_pin(self.raw.as_ptr(), app, &mut pin) })?;
         Ok(pin)
+    }
+
+    pub fn read_repair(&mut self, app: u64, undo: bool) -> Result<VgDockPin, i32> {
+        let mut pin = VgDockPin::default();
+        // SAFETY: the host copies one pending or archived approval into our buffer.
+        check(unsafe { ffi::vg_dock_read_repair(self.raw.as_ptr(), app, u32::from(undo), &mut pin) })?;
+        Ok(pin)
+    }
+
+    pub fn finish_repair(&mut self, app: u64, commit: bool) -> Result<(), i32> {
+        // SAFETY: the native side retains ownership and validates the pending slot.
+        check(unsafe { ffi::vg_dock_finish_repair(self.raw.as_ptr(), app, u32::from(commit)) })
     }
 
     pub fn dock_read(&mut self) -> Result<(u64, Vec<VgDockWindow>), i32> {

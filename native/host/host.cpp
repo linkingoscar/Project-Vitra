@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iterator>
 
 namespace {
@@ -409,6 +410,76 @@ bool VgHost::propose(const VgDockPin& pin)
     return true;
 }
 
+bool VgHost::repair(const VgDockPin& expected, const VgDockPin& candidate)
+{
+    std::lock_guard guard(mutex);
+    if (!dock || stopping || dock->repair || dock->pending || expected.app != candidate.app ||
+        !validPin(candidate) || !std::memcmp(&candidate, &expected, sizeof(expected))) return false;
+    const auto it = dock->bindings.find(expected.app);
+    if (it == dock->bindings.end() || std::memcmp(&it->second, &expected, sizeof(expected))) return false;
+    // A tentative path never replaces the active launch record.
+    dock->repair = std::make_unique<Dock::Repair>();
+    dock->repair->expected = expected;
+    dock->repair->proposed = candidate;
+    dock->edits[dock->pending++] = VG_DOCK_REPAIR + uint32_t(candidate.app);
+    changed.notify_one();
+    return true;
+}
+
+int VgHost::readRepair(uint64_t app, bool undo, VgDockPin& out)
+{
+    std::lock_guard guard(mutex);
+    if (!dock || stopping) return VG_CLOSING;
+    const auto current = dock->bindings.find(app);
+    auto& pending = dock->repair;
+    if (undo) {
+        if (pending || !dock->archivedRepair || dock->archived.app != app ||
+            current == dock->bindings.end()) return VG_INVALID;
+        pending = std::make_unique<Dock::Repair>();
+        pending->expected = current->second;
+        pending->proposed = dock->archived;
+        pending->undo = true;
+    }
+    if (!pending || pending->proposed.app != app || pending->delivered) return VG_INVALID;
+    if (current == dock->bindings.end() ||
+        std::memcmp(&current->second, &pending->expected, sizeof(VgDockPin))) {
+        pending.reset();
+        return VG_EXPIRED;
+    }
+    pending->delivered = true;
+    out = pending->proposed;
+    return VG_OK;
+}
+
+int VgHost::finishRepair(uint64_t app, bool commit)
+{
+    std::lock_guard guard(mutex);
+    if (!dock || stopping) return VG_CLOSING;
+    auto& pending = dock->repair;
+    if (!pending || !pending->delivered || pending->proposed.app != app) return VG_INVALID;
+    if (commit) {
+        const auto it = dock->bindings.find(app);
+        if (it == dock->bindings.end() || std::memcmp(&it->second, &pending->expected, sizeof(VgDockPin))) {
+            pending.reset();
+            return VG_EXPIRED;
+        }
+        SecureZeroMemory(&dock->archived, sizeof(VgDockPin));
+        dock->archivedRepair = !pending->undo;
+        if (dock->archivedRepair) dock->archived = pending->expected;
+        it->second = pending->proposed;
+        dock->bindingChanged = true;
+        dock->scene.reset(); // Discard any scene built against the old binding.
+    }
+    pending.reset();
+    return VG_OK;
+}
+
+bool VgHost::takeBindingChange()
+{
+    std::lock_guard guard(mutex);
+    return dock && std::exchange(dock->bindingChanged, false);
+}
+
 int VgHost::readPin(uint64_t app, VgDockPin& out)
 {
     std::lock_guard guard(mutex);
@@ -436,6 +507,7 @@ int VgHost::archivePin(uint64_t app)
     if (!dock || stopping) return VG_CLOSING;
     const auto it = dock->bindings.find(app);
     if (app && it == dock->bindings.end()) return VG_INVALID;
+    dock->archivedRepair = false;
     SecureZeroMemory(&dock->archived, sizeof(VgDockPin));
     if (app) {
         dock->archived = it->second;
@@ -449,7 +521,7 @@ int VgHost::restorePin(uint64_t app, VgDockPin& out)
 {
     std::lock_guard guard(mutex);
     if (!dock || stopping) return VG_CLOSING;
-    if (!customSlot(app) || dock->archived.app != app) return VG_INVALID;
+    if (!customSlot(app) || dock->archivedRepair || dock->archived.app != app) return VG_INVALID;
     // A new proposal can already own the freed slot. Never replace it, even
     // if its label matches. Keep the archive until the disk commit succeeds.
     if (!dock->bindings.emplace(app, dock->archived).second) return VG_BUSY;
@@ -625,6 +697,18 @@ extern "C" int32_t __cdecl vg_dock_restore_pin(VgHost* host, uint64_t app, VgDoc
 {
     if (!host || !out || !customSlot(app)) return VG_INVALID;
     return boundary([&] { return host->restorePin(app, *out); });
+}
+
+extern "C" int32_t __cdecl vg_dock_read_repair(VgHost* host, uint64_t app, uint32_t undo, VgDockPin* out)
+{
+    if (!host || !customSlot(app) || !out || undo > 1) return VG_INVALID;
+    return boundary([&] { return host->readRepair(app, undo != 0, *out); });
+}
+
+extern "C" int32_t __cdecl vg_dock_finish_repair(VgHost* host, uint64_t app, uint32_t commit)
+{
+    if (!host || !customSlot(app) || commit > 1) return VG_INVALID;
+    return boundary([&] { return host->finishRepair(app, commit != 0); });
 }
 
 extern "C" int32_t __cdecl vg_dock_read(VgHost* host, VgDockInventory* out)

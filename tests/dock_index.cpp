@@ -1,6 +1,7 @@
 // Use a private Programs folder. Inspect embedded application icons only;
 // neither the shortcut nor any installed application is launched.
 #include "app_index.h"
+#include "shell_tools/repair.h"
 
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -19,14 +20,123 @@ void require(bool ok, const char* why)
     if (!ok) throw std::runtime_error(why);
 }
 
-void shortcut(const fs::path& link, const std::wstring& program)
+void shortcut(const fs::path& link, const std::wstring& program, const wchar_t* args = L"")
 {
     Microsoft::WRL::ComPtr<IShellLinkW> shell;
     Microsoft::WRL::ComPtr<IPersistFile> file;
     require(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
                                        IID_PPV_ARGS(shell.GetAddressOf()))) &&
-            SUCCEEDED(shell->SetPath(program.c_str())) && SUCCEEDED(shell.As(&file)) &&
+            SUCCEEDED(shell->SetPath(program.c_str())) && SUCCEEDED(shell->SetArguments(args)) &&
+            SUCCEEDED(shell.As(&file)) &&
             SUCCEEDED(file->Save(link.c_str(), TRUE)), "fixture shortcut");
+}
+
+// Cases from Lumedesktop 1883ecf dock_target_repair_test.cpp, adapted for
+// review-only results. All files including the PE copies belong to this test.
+void repairs(const fs::path& root)
+{
+    using namespace vitra::dock::repair;
+    namespace rules = vitra::dock::repair::detail;
+    wchar_t module[1024]{};
+    const auto length = GetModuleFileNameW(nullptr, module, ARRAYSIZE(module));
+    require(length && length < ARRAYSIZE(module), "fixture module");
+    const auto install = [&](const fs::path& name) {
+        const auto path = root / name;
+        fs::create_directories(path.parent_path());
+        require(fs::copy_file(module, path), "private PE");
+        return path.native();
+    };
+    const auto original = install(L"编辑器\\app-1.8.0\\bin\\Edit.exe");
+    const auto pin = resolveLaunch(original);
+    require(pin.has_value(), "original executable");
+    install(L"编辑器\\app-9.0-beta\\bin\\Edit.exe");
+    install(L"编辑器\\v9.0\\bin\\Edit.exe");
+    install(L"编辑器\\app-1.7\\bin\\Edit.exe");
+    install(L"编辑器\\app-9.0\\Edit.exe");
+    const auto other = install(L"别的应用\\app-9.0\\bin\\Edit.exe");
+    require(inspect(*pin).status == Status::Intact && fs::remove(original), "intact pin");
+    require(inspect(*pin).status == Status::Invalid, "wrong product, version, channel or suffix");
+    install(L"编辑器\\app-1.9\\bin\\Edit.exe");
+    const auto newest = install(L"编辑器\\app-1.10\\bin\\Edit.exe");
+    auto found = inspect(*pin);
+    require(found.status == Status::Review && found.candidates.size() == 1 &&
+            found.candidates[0].evidence == Evidence::VersionDirectory &&
+            found.candidates[0].binding.target == newest && found.candidates[0].changed.source &&
+            found.candidates[0].changed.target && found.candidates[0].changed.workdir &&
+            found.original.source == original && !fs::exists(original), "numeric upgrade diff");
+    install(L"编辑器\\app-1.010.0\\bin\\Edit.exe");
+    require(inspect(*pin).status == Status::Ambiguous, "equal releases");
+    for (int i = 0; i < 513; ++i)
+        require(fs::create_directory(root / L"编辑器" / (L"extra-" + std::to_wstring(i))), "version scan fixture");
+    const auto capped = inspect(*pin);
+    require(capped.status == Status::Incomplete &&
+            (capped.coverage == Coverage::Truncated || capped.coverage == Coverage::TimedOut),
+            "partial version directory misclassified");
+    require(rules::appPathMatches(L"C:\\Edit\\bin\\Edit.exe", L"D:\\Programs\\Edit\\bin\\Edit.exe") &&
+            !rules::appPathMatches(L"C:\\Edit\\bin\\Edit.exe", L"D:\\Wrong\\bin\\Edit.exe") &&
+            !rules::appPathMatches(L"C:\\Edit\\bin\\Edit.exe", L"D:\\Edit\\Edit.exe"), "App Paths suffix");
+    const auto link = root / L"任意名称.lnk";
+    shortcut(link, newest, L"--profile=Work");
+    const auto known = resolveLaunch(link.native());
+    require(known && inspect(*known).status == Status::Intact, "live shortcut");
+    shortcut(link, newest, L"--profile=work");
+    auto changed = inspect(*known);
+    require(changed.status == Status::Review && changed.candidates.front().changed.args &&
+            !changed.candidates.front().changed.target && changed.original.args == L"--profile=Work" &&
+            changed.candidates.front().binding.args == L"--profile=work", "argument case");
+    shortcut(link, other, known->args.c_str());
+    changed = inspect(*known);
+    require(changed.status == Status::Review && changed.candidates.front().changed.target &&
+            !changed.candidates.front().changed.source && fs::remove(link), "repointed shortcut");
+    const auto moved = root / L"改名.lnk";
+    shortcut(moved, newest, known->args.c_str());
+    const auto current = resolveLaunch(moved.native());
+    require(current && sameLaunch(*known, *current), "fixture link rename");
+    std::vector<Launch> links{*current, *current};
+    found = inspect(*known, {links, Coverage::Complete});
+    require(found.status == Status::Review && found.candidates.size() == 1 &&
+            found.candidates.front().evidence == Evidence::CachedShortcut &&
+            found.candidates.front().changed.source && !found.candidates.front().changed.args,
+            "source-only change and identical duplicates");
+    require(inspect(*known).status == Status::Incomplete &&
+            inspect(*known, {links, Coverage::Denied}).status == Status::Denied &&
+            inspect(*known, {links, Coverage::TimedOut}).status == Status::Incomplete &&
+            inspect(*known, {links, Coverage::Truncated}).status == Status::Incomplete, "partial catalog");
+    links.back().source = (root / L"第二个.lnk").native();
+    require(inspect(*known, {links, Coverage::Complete}).status == Status::Ambiguous, "two sources");
+    for (int i = 0; i < 63; ++i) {
+        links.push_back(*current);
+        links.back().source = (root / (L"alt-" + std::to_wstring(i) + L".lnk")).native();
+    }
+    const auto limited = inspect(*known, {links, Coverage::Complete});
+    require(limited.candidates.size() == 64 && limited.status == Status::Incomplete &&
+            limited.coverage == Coverage::Truncated &&
+            inspect(*known, {links, Coverage::Denied}).status == Status::Denied &&
+            inspect(*known, {links, Coverage::TimedOut}).coverage == Coverage::TimedOut,
+            "candidate cap masked an access failure or timeout");
+    links.resize(1);
+    links.resize(4097, links.front());
+    require(inspect(*known, {links, Coverage::Complete}).status == Status::Incomplete, "catalog budget");
+    links.resize(1);
+    links.front().target = other;
+    require(inspect(*known, {links, Coverage::Complete}).status == Status::Invalid, "filename is not identity");
+    Launch host = *known;
+    host.target = links.front().target = L"C:\\Apps\\chrome.exe";
+    require(inspect(host, {links, Coverage::Complete}).status == Status::Ambiguous, "shared host");
+    Launch package{L"Example", L"shell:AppsFolder\\Family_suffix!App", {}, {}, {}, L"Family_suffix!App"};
+    auto sibling = package;
+    sibling.model = L"Family_suffix!Other";
+    require(rules::current(package, package).status == Status::Intact &&
+            rules::current(package, sibling).status == Status::Invalid &&
+            inspect(sibling).status == Status::Invalid, "full package identity");
+    package.model = L"Win32.Profile";
+    package.source = L"shell:AppsFolder\\" + package.model;
+    require(inspect(package).status == Status::Invalid, "desktop model promoted to package");
+    Report denied{*known};
+    rules::failure(denied, ERROR_ACCESS_DENIED);
+    rules::finish(denied);
+    require(denied.status == Status::Denied, "permission failure confused with missing file");
+    std::puts("Repair candidates: versions, App Paths, links, arguments, ambiguity, packages and coverage passed");
 }
 
 void exercise()
@@ -86,6 +196,13 @@ void exercise()
     require(!image.Empty() && image.Bytes() == direct.Bytes() && image.ByteSize() == 48 * 48 * 4,
             "shortcut and program icon mismatch");
     require(fs::remove(entries[0].source) && fileIcon(entries[0].source, 48).Empty(), "deleted shortcut accepted");
+    const auto repairRoot = root / L"repairs";
+    require(fs::create_directory(repairRoot), "private repair tree");
+    struct RemoveRepairs {
+        fs::path path;
+        ~RemoveRepairs() { std::error_code ec; fs::remove_all(path, ec); }
+    } removeRepairs{repairRoot};
+    repairs(fs::canonical(repairRoot));
 }
 } // namespace
 

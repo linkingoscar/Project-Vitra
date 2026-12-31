@@ -13,7 +13,7 @@ namespace vitra::dock {
 enum class Action { Window, Pin, New, Apps, Browse, Index, Refresh, Select, Running, Clear, Frost, Pause,
                     Focus, Quit, More, Previous, Visibility, Tray, Settings, MaterialEditor, UndoMaterial,
                     Presentation, RetryGlass, Launchpad, Spotlight, Folders, Recents, Displays,
-                    IconPack, UndoPins, Minimize };
+                    IconPack, UndoPins, Minimize, RebindDisplay, Repair, ChooseIcon, RestoreIcon, UndoIcon };
 struct Row {
     std::wstring text;
     Action action;

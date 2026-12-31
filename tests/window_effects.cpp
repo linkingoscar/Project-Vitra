@@ -1,5 +1,6 @@
 // Exercise only test-owned windows. No desktop capture or third-party HWNDs.
 #include "window_effects.h"
+#include "preview_snapshot.h"
 #include "visuals.h"
 #include "lume_dock_spring.h"
 
@@ -111,6 +112,205 @@ struct Fixture {
     ~Fixture() { if (window) DestroyWindow(window); }
 };
 
+void pages(HWND input, const WNDCLASSW& wc, RECT tile)
+{
+    constexpr uint64_t app = 16, first = 1ull << 40;
+    std::array<Fixture, 32> targets{};
+    PreviewSnapshot list{1, app};
+    WindowEffects effects;
+    const auto open = [&] {
+        ++list.session;
+        require(effects.preview(input, list, tile, 0, 1, true), "open paged snapshot");
+        return LPARAM(list.session);
+    };
+    MSG msg{};
+    const auto posted = [&] {
+        return PeekMessageW(&msg, input, WindowEffects::selected, WindowEffects::selected, PM_REMOVE);
+    };
+    const auto enter = [&](size_t index) {
+        require(effects.previewKey(VK_RETURN), "Enter escaped");
+        effects.tick();
+        require(posted() && msg.wParam == first + index && msg.lParam == LPARAM(list.session),
+                "wrong session or window");
+    };
+    for (size_t n : {1, 4, 5, 12, 32}) {
+        while (list.targets.size() < n) {
+            const auto i = list.targets.size();
+            auto& hwnd = targets[i].window;
+            hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | (i == 2 ? WS_EX_LAYERED : 0), wc.lpszClassName,
+                                   L"Same title", WS_OVERLAPPEDWINDOW,
+                                   90, 80, 240, 160, nullptr, nullptr, wc.hInstance, nullptr);
+            require(hwnd != nullptr, "create preview source");
+            if (i == 2) require(SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) != FALSE, "set opacity");
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+            list.targets.push_back({{app, first + i, L"App", L"同名窗口", false},
+                                    IconSource{app, first + i, hwnd, GetCurrentProcessId()}});
+        }
+        open();
+        require(effects.livePreviews() == std::min<size_t>(4, n), "unbounded or missing DWM registrations");
+        require(!effects.previewKey(VK_F4) && effects.previewKey(VK_END), "End or F4 routing");
+        require(effects.livePreviews() == (n - 1) % 4 + 1, "stale page registrations");
+        enter(n - 1);
+        require(!effects.consumeSelection(msg.wParam) && !effects.consumeSelection(msg.wParam, msg.lParam - 1) &&
+                effects.consumeSelection(msg.wParam, msg.lParam) && !effects.consumeSelection(msg.wParam, msg.lParam) &&
+                !effects.active() && !effects.livePreviews(), "session bypass or repeated activation");
+    }
+
+    const auto prior = open();
+    require(effects.previewKey(VK_NEXT), "Page Down");
+    enter(4);
+    const auto latest = open();
+    require(!effects.preview(input, list, tile, 0, 1) && effects.previewKey(VK_NEXT), "replayed snapshot");
+    enter(4);
+    require(!effects.consumeSelection(first + 4, prior) && effects.consumeSelection(first + 4, latest),
+            "same token across two openings");
+    open();
+    require(effects.previewKey(VK_NEXT), "reach fifth target");
+    list.targets[4].window.title = L"改名 & 测试";
+    list.targets.erase(list.targets.begin());
+    open();
+    enter(4);
+    require(effects.consumeSelection(msg.wParam, msg.lParam), "rename or reorder lost selection");
+
+    open();
+    require(effects.previewKey(VK_END), "reach final target");
+    DestroyWindow(targets.back().window);
+    targets.back().window = nullptr;
+    require(effects.previewKey(VK_RETURN) && !posted(), "accepted closed target");
+    list.targets.pop_back();
+    open();
+    open(); // Another reorder/refresh cannot approve the replacement.
+    require(effects.previewKey(VK_RETURN) && !posted(), "Enter selected a replacement");
+    require(effects.previewKey(VK_HOME) && effects.previewKey(VK_ESCAPE) && !effects.active(), "Esc failed");
+
+    list.targets[0].source.reset();
+    open();
+    require(effects.livePreviews() == 3 && effects.previewKey(VK_RETURN) && !posted(), "missing source renumbered list");
+    require(effects.previewKey(VK_RIGHT), "move past missing source");
+    enter(2);
+    require(effects.consumeSelection(msg.wParam, msg.lParam), "failed to recover from title-only target");
+    // A real, excluded target can still be selected by caption. No DWM relation.
+    const auto protectedWindow = targets[2].window;
+    require(SetWindowDisplayAffinity(protectedWindow, WDA_EXCLUDEFROMCAPTURE) != FALSE, "protect test target");
+    open();
+    require(effects.livePreviews() == 2 && effects.previewKey(VK_RIGHT), "captured protected window");
+    enter(2);
+    require(effects.consumeSelection(msg.wParam, msg.lParam), "protected caption not selectable");
+    require(SetWindowDisplayAffinity(protectedWindow, WDA_NONE) != FALSE, "clear protection");
+    open();
+    HWND popup{};
+    while ((popup = FindWindowExW(nullptr, popup, L"VitraWindowEffects", nullptr)))
+        if (GetWindow(popup, GW_OWNER) == input) break;
+    RECT client{};
+    require(popup && GetClientRect(popup, &client), "missing preview popup");
+    const auto arrow = MAKELPARAM(client.right - 18, client.bottom - 18);
+    SendMessageW(popup, WM_LBUTTONDOWN, MK_LBUTTON, arrow);
+    SendMessageW(popup, WM_LBUTTONUP, 0, arrow);
+    UpdateWindow(popup);
+    SendMessageW(popup, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(35, 35));
+    require(effects.previewKey(VK_NEXT), "flip during press");
+    SendMessageW(popup, WM_LBUTTONUP, 0, MAKELPARAM(35, 35));
+    require(!posted(), "press crossed pages");
+    enter(9);
+    require(effects.previewKey(VK_ESCAPE) && !effects.consumeSelection(msg.wParam, msg.lParam),
+            "canceled pending selection survived");
+    std::puts("DWM pages 1/4/5/12/32, fallback captions, token focus and stale-session rejection passed");
+}
+
+// Exercise the real popup, owned source and SC_MINIMIZE at deterministic
+// QPC samples. The fixture plays the owner and alone can restore the source.
+double motionNow{};
+void interruptions(HWND input, const WNDCLASSW& wc, RECT tile)
+{
+    // Hosted runners can disable system animation. Supply a preference only
+    // to this fixture, leaving desktop settings and exclusion checks intact.
+    WindowEffects effects([] { return motionNow; }, [] { return true; });
+    uint64_t previous{};
+    enum class Interrupt { restore, revoke, protectedSource, destroy, display, external, moved };
+    const auto run = [&](double at, bool reverse) {
+        for (auto action : {Interrupt::restore, Interrupt::revoke, Interrupt::destroy, Interrupt::display,
+                            Interrupt::external, Interrupt::moved, Interrupt::protectedSource}) {
+            if (!reverse && action == Interrupt::restore) continue;
+            const bool protect = action == Interrupt::protectedSource;
+            Fixture app{CreateWindowExW(WS_EX_TOOLWINDOW | (protect ? WS_EX_LAYERED : 0),
+                                        wc.lpszClassName, L"Motion", WS_OVERLAPPEDWINDOW,
+                                        90, 80, 350, 260, nullptr, nullptr, wc.hInstance, nullptr)};
+            const auto hwnd = app.window;
+            require(hwnd != nullptr, "create motion fixture");
+            if (protect) require(SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) != FALSE, "set opacity");
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+            const IconSource source{16, 77, hwnd, GetCurrentProcessId()};
+            const auto calls = minimized;
+            motionNow = 10.;
+            require(effects.minimize(input, source, tile, 0, 1) && effects.animating(), "missing minimize flight");
+            const auto session = effects.flightSession();
+            require(session > previous && !effects.turnBack(previous, source, tile, 0), "reused flight session");
+            previous = session;
+            require(effects.minimize(input, source, tile, 0, 1) && effects.flightSession() == session,
+                    "repeated minimize restarted flight");
+            MSG msg{};
+            require(PeekMessageW(&msg, hwnd, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE), "missing command");
+            DispatchMessageW(&msg);
+            require(minimized == calls + 1 && IsIconic(hwnd) &&
+                    !PeekMessageW(&msg, hwnd, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE), "duplicate minimize");
+            effects.tick();
+            motionNow += at;
+            require(!effects.tickMotion() && effects.animating(), "flight terminated before interruption");
+            HWND popup{};
+            while ((popup = FindWindowExW(nullptr, popup, L"VitraWindowEffects", nullptr)))
+                if (GetWindow(popup, GW_OWNER) == input) break;
+            require(popup && IsWindowVisible(popup), "missing cover");
+            auto stale = source;
+            ++stale.pid;
+            require(!effects.turnBack(session, stale, tile, 0), "wrong PID reversed flight");
+            stale = source;
+            ++stale.token;
+            require(!effects.turnBack(session, stale, tile, 0), "wrong token reversed flight");
+            if (reverse) {
+                require(effects.turnBack(session, source, tile, 0) && effects.turnBack(session, source, tile, 0),
+                        "turn in flight");
+                motionNow += at / 2;
+                require(!effects.tickMotion() && effects.animating(), "early landing");
+            }
+            if (action == Interrupt::moved) {
+                auto shifted = tile;
+                OffsetRect(&shifted, 25, 0);
+                require(!effects.turnBack(session, source, shifted, 0), "followed stale icon");
+            }
+            if (action == Interrupt::revoke) effects.close(); // I's F4 and lock path
+            if (protect) require(SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != FALSE,
+                                 "protect a source during flight");
+            if (action == Interrupt::destroy) {
+                DestroyWindow(hwnd);
+                app.window = nullptr;
+            }
+            if (action == Interrupt::display) {
+                SendMessageW(popup, WM_DISPLAYCHANGE, 32, MAKELPARAM(1280, 720));
+                require(!IsWindowVisible(popup), "display change left a cover");
+            }
+            if (action == Interrupt::external) ShowWindow(hwnd, SW_RESTORE);
+            motionNow += action == Interrupt::restore ? at / 2 + .005 : .001;
+            const auto ready = effects.tickMotion();
+            require(!effects.active() && !IsWindow(popup) && !effects.tickMotion() &&
+                    !effects.turnBack(session, source, tile, 0), "residual flight or request");
+            if (action == Interrupt::restore) {
+                require(ready && ready->session == session && ready->app == source.app && ready->token == source.token &&
+                        ready->pid == source.pid && ready->hwnd == hwnd && IsIconic(hwnd), "invalid landing");
+                ShowWindow(hwnd, SW_RESTORE);
+                require(!IsIconic(hwnd) && IsWindowVisible(hwnd), "owner could not restore");
+            } else require(!ready, "cancellation emitted a stale restore");
+            require(minimized == calls + 1, "second minimize after reversal");
+        }
+    };
+    for (double at : {.020, .220, .380}) {
+        run(at, false);
+        run(at, true);
+    }
+    std::puts("DWM 39 cases at 20/220/380 ms: both directions, restore, revoke, protection, close, display and moved tile passed");
+}
+
 void windows()
 {
     WNDCLASSW wc{};
@@ -146,6 +346,7 @@ void windows()
         return;
     }
     DwmUnregisterThumbnail(test);
+    pages(input, wc, tile);
     require(effect.preview(input, {stale, source, source}, tile, 0, 1) && effect.active(), "thumbnail failed");
     const auto findPopup = [&] {
         HWND candidate{};
@@ -213,6 +414,11 @@ void windows()
     require(!effect.active(), "hidden source retained a preview");
     ShowWindow(target, SW_SHOWNOACTIVATE);
     require(effect.minimize(input, source, tile, 0, 1), "minimize failed");
+    BOOL enabled{};
+    if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled) {
+        require(!effect.flightSession() && !effect.active(), "ignored system reduced motion");
+        std::puts("System animations disabled: direct minimize with no overlay passed");
+    }
     require(PeekMessageW(&msg, target, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE), "missing minimize command");
     DispatchMessageW(&msg);
     require(minimized == 1 && IsIconic(target), "command did not minimize the test window");
@@ -220,6 +426,7 @@ void windows()
     ShowWindow(target, SW_RESTORE);
     effect.tick();
     require(!effect.active() && minimized == 1, "restore did not cancel the flight");
+    interruptions(input, wc, tile);
     std::puts("DWM thumbnail, stale identities, activation, minimize and restore passed");
 }
 }

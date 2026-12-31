@@ -3,6 +3,10 @@
 
 pub mod dock;
 pub mod grouping;
+pub mod launcher {
+    pub mod answer;
+    pub mod search;
+}
 pub mod positioning;
 pub mod regions;
 pub mod tray;

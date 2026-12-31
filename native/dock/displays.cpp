@@ -2,8 +2,11 @@
 // native/core/shell/displays.cpp, MIT. Copyright (c) 2026 wynter-yaxley
 // and Atrium Desktop contributors.
 #include "displays.h"
+#include "display_profile.h"
 #include "profile_directory.h"
+#include "reliability/display_paths.h"
 #include "vitra_preferences.h"
+#include <shellscalingapi.h>
 #include <array>
 #include <span>
 #include <algorithm>
@@ -20,13 +23,49 @@ uint64_t keyFor(std::wstring_view id)
     return key ? key : 1;
 }
 
+bool collectPaths(std::vector<Screen>& screens)
+{
+    // One snapshot for all monitors. Retry only a bounded size race on hotplug.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        UINT32 n{}, m{};
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &n, &m) != ERROR_SUCCESS ||
+            !n || !m || n > 1024 || m > 4096) return false;
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(n);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(m);
+        const auto result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &n, paths.data(), &m, modes.data(), nullptr);
+        if (result == ERROR_INSUFFICIENT_BUFFER) continue;
+        if (result != ERROR_SUCCESS) return false;
+        modes.resize(m);
+        paths.resize(n);
+        for (const auto& path : paths) {
+            const auto pos = sourcePosition(path, modes);
+            if (!pos) return false;
+            DISPLAYCONFIG_TARGET_DEVICE_NAME name{};
+            name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(name),
+                           path.targetInfo.adapterId, path.targetInfo.id};
+            DisplayPath route{path.targetInfo.adapterId, path.targetInfo.id};
+            if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS) {
+                if (*name.monitorDevicePath) route.interfaceKey = keyFor(name.monitorDevicePath);
+                if (name.flags.edidIdsValid)
+                    route.model = (DWORD(name.edidManufactureId) << 16) | name.edidProductCodeId;
+            }
+            for (auto& screen : screens)
+                if (screen.monitor.left == pos->x && screen.monitor.top == pos->y)
+                    screen.paths.push_back(route);
+        }
+        return true;
+    }
+    return false;
+}
+} // namespace
+
 std::vector<Screen> connectedDisplays()
 {
     std::vector<Screen> displays;
-    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+    const auto complete = EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
         MONITORINFOEXW info{};
         info.cbSize = sizeof(info);
-        if (!GetMonitorInfoW(monitor, &info)) return TRUE;
+        if (!GetMonitorInfoW(monitor, &info)) return FALSE;
         std::wstring id = info.szDevice;
         DISPLAY_DEVICEW device{sizeof(device)};
         for (DWORD i = 0; EnumDisplayDevicesW(info.szDevice, i, &device, EDD_GET_DEVICE_INTERFACE_NAME); ++i) {
@@ -39,13 +78,19 @@ std::vector<Screen> connectedDisplays()
         auto& list = *reinterpret_cast<std::vector<Screen>*>(data);
         const std::wstring name = info.szDevice;
         const auto pos = name.find(L"DISPLAY");
+        UINT dx{}, dy{};
+        if (FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dx, &dy))) dx = 0;
         list.push_back({monitor, keyFor(id), (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
-                        pos == name.npos ? name : L"屏幕 " + name.substr(pos + 7)});
+                        pos == name.npos ? name : L"屏幕 " + name.substr(pos + 7),
+                        info.rcMonitor, info.rcWork, dx});
         return TRUE;
     }, reinterpret_cast<LPARAM>(&displays));
+    const bool valid = complete && collectPaths(displays);
+    for (auto& screen : displays) screen.incomplete = !valid || screen.paths.empty();
     return displays;
 }
 
+namespace {
 uint64_t savedHome()
 {
     const auto dir = profileDirectory();
@@ -95,6 +140,25 @@ struct Signals {
 };
 
 LONG read(volatile LONG& field) { return InterlockedCompareExchange(&field, 0, 0); }
+
+// An incomplete child command line must never silently open the main
+// profile. Inspect the inherited channel before Rust can create a journal.
+bool verifiedOwner()
+{
+    const auto& s = displaySelector();
+    if (!s.valid) return false;
+    if (!s.key) return true;
+    const auto owner = reinterpret_cast<HWND>(s.owner);
+    DWORD pid{};
+    if (!GetWindowThreadProcessId(owner, &pid) || panelOf(pid) != owner ||
+        UINT_PTR(GetPropW(owner, group)) != s.group) return false;
+    auto* state = static_cast<Signals*>(MapViewOfFile(HANDLE(s.channel), FILE_MAP_READ | FILE_MAP_WRITE,
+                                                    0, 0, sizeof(Signals)));
+    if (!state) return false;
+    const bool valid = state->key == s.key && state->groupId == s.group && read(state->request) >= 0;
+    UnmapViewOfFile(state);
+    return valid;
+}
 
 HANDLE startDock(HWND parent, uint64_t key, UINT_PTR generation, HANDLE channel)
 {
@@ -150,7 +214,7 @@ struct Displays::Channel {
 struct Displays::Child {
     std::unique_ptr<Channel> channel;
     HANDLE process{};
-    ULONGLONG started{}, retryAt{}, closingAt{};
+    ULONGLONG started{}, retryAt{}, closingAt{}, joined{};
     bool wanted{}, gaveUp{}, dismissed{};
     unsigned attempts{};
     std::wstring label;
@@ -163,37 +227,112 @@ struct Displays::Child {
     ~Child() { release(); }
 };
 
-Displays::Displays(Screens screens) : enumerate(screens ? screens : connectedDisplays) {}
+Displays::Displays(Screens screens) : profile(Profile::startup()),
+    enumerate(screens ? screens : connectedDisplays) {}
+
+namespace {
+bool sameRoute(const DisplayPath& a, const DisplayPath& b)
+{
+    return a.adapter.LowPart == b.adapter.LowPart && a.adapter.HighPart == b.adapter.HighPart &&
+           a.target == b.target;
+}
+
+const ScreenMatch* primaryOf(const DisplayTopology& scan)
+{
+    const ScreenMatch* primary{};
+    for (const auto& match : scan.matches) {
+        if (!match.screen.primary) continue;
+        if (primary) return nullptr;
+        primary = &match;
+    }
+    return primary;
+}
+} // namespace
+
+DisplayTopology identifyDisplays(uint64_t revision, std::vector<Screen> screens, std::span<const Screen> history)
+{
+    DisplayTopology result{revision};
+    for (auto& screen : screens) result.matches.push_back({std::move(screen)});
+    for (auto& match : result.matches) {
+        const auto& screen = match.screen;
+        auto& state = match.identity;
+        if (!screen.handle || !screen.key || screen.incomplete) state = ScreenIdentity::Incomplete;
+        for (const auto& route : screen.paths) {
+            if (!route.interfaceKey) state = ScreenIdentity::Incomplete;
+            else if (route.interfaceKey != screen.key) state = ScreenIdentity::Rebind;
+        }
+        if (screen.paths.size() > 1) state = ScreenIdentity::Clone;
+        for (const auto& other : result.matches) {
+            if (&other == &match) continue;
+            if (other.screen.key == screen.key || other.screen.handle == screen.handle)
+                state = ScreenIdentity::Collision;
+            for (const auto& a : screen.paths)
+                for (const auto& b : other.screen.paths)
+                    if (sameRoute(a, b) || (a.interfaceKey && a.interfaceKey == b.interfaceKey))
+                        state = ScreenIdentity::Collision;
+        }
+
+        // Identical models and reused ports can suggest a rebind but cannot
+        // establish continuity. Never pick the first historical candidate.
+        unsigned exact{};
+        for (const auto& old : history) {
+            if (!old.key) continue;
+            const bool sameKey = screen.key == old.key;
+            bool candidate = sameKey;
+            if (sameKey) ++exact;
+            for (const auto& a : screen.paths) {
+                if (a.interfaceKey == old.key) candidate = true;
+                for (const auto& b : old.paths) {
+                    const bool sameModel = a.model && a.model == b.model;
+                    const bool sameInterface = a.interfaceKey && a.interfaceKey == b.interfaceKey;
+                    if (sameInterface || sameModel || sameRoute(a, b)) candidate = true;
+                    if (state == ScreenIdentity::Unique &&
+                        ((sameInterface && !sameKey) || (sameKey &&
+                         ((a.model && b.model && !sameModel) ||
+                          (a.interfaceKey && b.interfaceKey && !sameInterface)))))
+                        state = ScreenIdentity::Rebind;
+                }
+            }
+            if (candidate) match.candidates.push_back(old.key);
+        }
+        if (state == ScreenIdentity::Unique && (exact > 1 || (!exact && !match.candidates.empty())))
+            state = ScreenIdentity::Rebind;
+        std::sort(match.candidates.begin(), match.candidates.end());
+        match.candidates.erase(std::unique(match.candidates.begin(), match.candidates.end()), match.candidates.end());
+    }
+    return result;
+}
+
+HMONITOR DisplayTopology::resolve(uint64_t home, uint64_t satellite) const
+{
+    const auto key = satellite ? satellite : home;
+    if (key) {
+        for (const auto& match : matches)
+            if (match.screen.key == key)
+                return match.identity == ScreenIdentity::Unique ? match.screen.handle : nullptr;
+    }
+    const auto primary = primaryOf(*this);
+    return !satellite && primary && primary->identity == ScreenIdentity::Unique ? primary->screen.handle : nullptr;
+}
 
 HMONITOR resolveScreen(const std::vector<Screen>& screens, uint64_t home, uint64_t satellite)
 {
-    HMONITOR fallback{};
-    for (const auto& screen : screens) {
-        if (screen.key == (satellite ? satellite : home)) return screen.handle;
-        if (screen.primary) fallback = screen.handle;
-    }
-    return satellite ? nullptr : fallback;
+    return identifyDisplays(0, screens).resolve(home, satellite);
 }
 
 bool Displays::start(HWND owner)
 {
+    if (!verifiedOwner()) return false;
     input = owner;
     if (const auto key = displayKey()) {
         wchar_t name[64]{};
         swprintf_s(name, L"Local\\VitraDock-display-%016llx", key);
         instance = CreateMutexW(nullptr, FALSE, name);
         if (!instance || GetLastError() == ERROR_ALREADY_EXISTS) return false;
-        HANDLE channel{};
-        int count{};
-        auto args = CommandLineToArgvW(GetCommandLineW(), &count);
-        for (int i = 1; args && i < count; ++i)
-            if (std::wstring_view(args[i]).starts_with(L"--owner="))
-                parent = reinterpret_cast<HWND>(wcstoull(args[i] + 8, nullptr, 10));
-            else if (std::wstring_view(args[i]).starts_with(L"--group="))
-                generation = wcstoull(args[i] + 8, nullptr, 10);
-            else if (std::wstring_view(args[i]).starts_with(L"--channel="))
-                channel = HANDLE(wcstoull(args[i] + 10, nullptr, 10));
-        if (args) LocalFree(args);
+        const auto& selected = displaySelector();
+        parent = reinterpret_cast<HWND>(selected.owner);
+        generation = selected.group;
+        const auto channel = HANDLE(selected.channel);
         DWORD pid{};
         if (!parent || !GetWindowThreadProcessId(parent, &pid) || panelOf(pid) != parent) return false;
         ownerProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -203,10 +342,10 @@ bool Displays::start(HWND owner)
             incoming->state->groupId != generation || requested() < 0) return false;
         SetHandleInformation(channel, HANDLE_FLAG_INHERIT, 0);
     } else {
-        home = savedHome();
+        home = profile->managed ? profile->links.home : savedHome();
         if (home) {
             generation = GetTickCount64() | 1;
-            if (!SetPropW(input, group, HANDLE(generation))) home = 0;
+            if (!SetPropW(input, group, HANDLE(generation))) return false;
         }
     }
     refresh(false);
@@ -218,15 +357,16 @@ bool Displays::configure()
     if (displayKey()) return false;
     uint64_t next{};
     if (!home) {
-        for (const auto& screen : enumerate())
-            if (screen.primary) next = screen.key;
-        if (!next) return false;
+        const auto candidate = identifyDisplays(scan.revision + 1, enumerate());
+        const auto primary = primaryOf(candidate);
+        if (!primary || primary->identity != ScreenIdentity::Unique) return false;
+        next = primary->screen.key;
     }
     if (next) {
         generation = GetTickCount64() | 1;
         if (!SetPropW(input, group, HANDLE(generation))) return false;
     }
-    if (!saveHome(home, next)) {
+    if (!(profile->managed ? setHome(next) : saveHome(home, next))) {
         if (next) RemovePropW(input, group);
         return false;
     }
@@ -238,33 +378,47 @@ bool Displays::configure()
 
 void Displays::refresh(bool spawn)
 {
-    const auto screens = enumerate();
-    current = resolveScreen(screens, home, displayKey());
+    scan = profile->links.classify(scan.revision + 1, enumerate());
+    current = scan.resolve(home, displayKey());
     if (parent) {
+        route();
+        if (quarantine) current = nullptr;
         // A satellite may notice a short disconnect on its own, after the
         // coordinator has already seen the monitor come back. Its ordinary
         // WM_CLOSE still exits with code zero. Remember why it had to exit.
         if (!current && incoming) InterlockedExchange(&incoming->state->detached, 1);
         return;
     }
-    spawnAllowed = spawn;
+    const bool resolved = home && current;
+    // Keep the local panel accessible on a single primary even if a clone
+    // prevents selecting profiles. No children or preference writes here.
+    if (!current)
+        if (const auto primary = primaryOf(scan)) current = primary->screen.handle;
+    route();
+    const bool groupResolved = resolved && !quarantine;
+    spawnAllowed = spawn && groupResolved;
     for (auto& [key, child] : running) {
-        const auto other = resolveScreen(screens, 0, key);
-        const bool wanted = home && current && other && other != current;
+        const auto other = scan.resolve(0, key);
+        const bool wanted = groupResolved && other && other != current;
         if (!wanted) stop(*child);
         if (child->wanted != wanted) {
             child->attempts = 0;
             child->retryAt = 0;
             child->gaveUp = false;
             child->dismissed = false;
+            if (wanted) child->joined = GetTickCount64();
         }
         child->wanted = wanted;
     }
-    if (!home || !current) return;
-    for (const auto& screen : screens) {
-        if (screen.handle == current) continue;
+    if (!groupResolved) return;
+    for (const auto& match : scan.matches) {
+        const auto& screen = match.screen;
+        if (match.identity != ScreenIdentity::Unique || screen.handle == current) continue;
         auto& child = running[screen.key];
-        if (!child) child = std::make_unique<Child>();
+        if (!child) {
+            child = std::make_unique<Child>();
+            child->joined = GetTickCount64();
+        }
         child->wanted = true;
         child->label = screen.label.empty() ? L"副屏" : screen.label;
     }
@@ -369,10 +523,14 @@ Displays::Report Displays::poll(bool localStopped, bool allowStart)
     Report report{};
     if (parent) return report;
     const auto now = GetTickCount64();
+    const auto pending = [&](const std::wstring& label, ULONGLONG joined) {
+        append(report.pending, label);
+        if (now >= std::max(began, joined) + 2000) report.timeout = true;
+    };
     if (active) {
         report.total = 1;
         if (localStopped) ++report.stopped;
-        else append(report.pending, L"主 Dock");
+        else pending(L"主 Dock", 0);
     }
     for (auto it = running.begin(); it != running.end();) {
         auto& child = *it->second;
@@ -412,15 +570,14 @@ Displays::Report Displays::poll(bool localStopped, bool allowStart)
         if (!active) {
             if (child.process && !child.closingAt && read(child.channel->state->request) > 0) {
                 releaseWhenStopped(child);
-                if (read(child.channel->state->request) > 0) append(report.pending, child.label);
+                if (read(child.channel->state->request) > 0) pending(child.label, child.joined);
             }
             continue;
         }
         ++report.total;
         if (ready && read(child.channel->state->confirmed) == round) ++report.stopped;
-        else append(report.pending, child.label);
+        else pending(child.label, child.joined);
     }
-    report.timeout = !report.pending.empty() && now >= began + 2000;
     return report;
 }
 
@@ -441,3 +598,11 @@ Displays::~Displays()
     if (ownerProcess) CloseHandle(ownerProcess);
 }
 } // namespace vitra::dock
+
+extern "C" int32_t __cdecl vg_prepare_displays(void)
+{
+    try {
+        if (!vitra::dock::verifiedOwner()) return -1;
+        return vitra::dock::profiles::prepare(vitra::dock::connectedDisplays());
+    } catch (...) { return -1; }
+}

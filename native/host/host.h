@@ -23,6 +23,16 @@ struct VgHost {
         std::optional<VgDockScene> scene;
         std::array<uint32_t, 16> edits{};
         std::map<uint64_t, VgDockPin> bindings;
+        struct Repair {
+            VgDockPin expected{}, proposed{};
+            bool delivered{}, undo{};
+            ~Repair() {
+                SecureZeroMemory(&expected, sizeof(expected));
+                SecureZeroMemory(&proposed, sizeof(proposed));
+            }
+        };
+        std::unique_ptr<Repair> repair;
+        bool archivedRepair{}, bindingChanged{};
         VgDockPin archived{};
         ~Dock() { SecureZeroMemory(&archived, sizeof(archived)); }
         size_t pending{};
@@ -37,6 +47,10 @@ struct VgHost {
     std::optional<VgDockScene> takeScene();
     bool edit(uint32_t reason);
     bool propose(const VgDockPin& pin);
+    bool repair(const VgDockPin& expected, const VgDockPin& candidate);
+    int readRepair(uint64_t app, bool undo, VgDockPin& out);
+    int finishRepair(uint64_t app, bool commit);
+    bool takeBindingChange();
     int readPin(uint64_t app, VgDockPin& out);
     int forgetPin(uint64_t app);
     int archivePin(uint64_t app);

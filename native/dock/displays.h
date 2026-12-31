@@ -3,16 +3,48 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace vitra::dock {
+// Adapter/target identifies one route in a scan, never a durable monitor ID.
+struct DisplayPath {
+    LUID adapter{};
+    UINT target{};
+    uint64_t interfaceKey{};
+    DWORD model{};
+};
+
 struct Screen {
     HMONITOR handle{};
     uint64_t key{};
     bool primary{};
     std::wstring label;
+    RECT monitor{}, work{}; // physical pixels under PerMonitorV2
+    UINT dpi{};             // zero if unknown
+    std::vector<DisplayPath> paths;
+    bool incomplete{};      // legacy injected snapshots may omit path evidence
 };
+
+enum class ScreenIdentity { Unique, Incomplete, Collision, Clone, Rebind };
+struct ScreenMatch {
+    Screen screen;
+    ScreenIdentity identity{};
+    std::vector<uint64_t> candidates; // historical keys, suggestions only
+};
+struct DisplayTopology {
+    uint64_t revision{};
+    std::vector<ScreenMatch> matches;
+    HMONITOR resolve(uint64_t home, uint64_t satellite) const;
+};
+
+// Owned values. The caller supplies a scan number independent of F4 and
+// discards a late result before selecting any profile. No file or grant I/O.
+std::vector<Screen> connectedDisplays();
+DisplayTopology identifyDisplays(uint64_t revision, std::vector<Screen> screens,
+                                 std::span<const Screen> history = {});
 
 // The old single-screen profile follows its original monitor while attached,
 // falling back to the primary. Never remap a satellite onto a different monitor.
@@ -20,6 +52,16 @@ HMONITOR resolveScreen(const std::vector<Screen>& connected, uint64_t home, uint
 
 class Displays {
 public:
+    struct Binding {
+        size_t option{}, count{};
+        uint64_t revision{}, version{}, from{}, to{}, profile{};
+        DWORD model{};
+        std::wstring prompt;
+    };
+    std::optional<Binding> rebinding(size_t option = 0) const;
+    bool commitBinding(const Binding& request);
+    uint64_t identityEpoch() const { return routeEpoch; }
+    bool isolated() const { return quarantine; }
     using Screens = std::vector<Screen> (*)();
     static constexpr UINT stopForPresentation = WM_APP + 65;
     explicit Displays(Screens enumerate = nullptr);
@@ -44,11 +86,19 @@ public:
     bool satellite() const { return parent != nullptr; }
     bool connected() const;
     HMONITOR screen() const { return current; }
+    const DisplayTopology& topology() const { return scan; }
     bool enabled() const { return home != 0; }
 private:
+    struct Profile;
+    std::unique_ptr<Profile> profile;
+    uint64_t routeEpoch{};
+    bool quarantine{};
+    void route();
+    bool setHome(uint64_t next);
     struct Channel;
     struct Child;
     Screens enumerate;
+    DisplayTopology scan;
     HWND input{}, parent{};
     HMONITOR current{};
     uint64_t home{};

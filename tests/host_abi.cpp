@@ -152,6 +152,45 @@ void pinUndoProtocol()
     std::puts("Dock pin undo ABI: empty history, approved bindings, collisions and retry passed");
 }
 
+void repairProtocol()
+{
+    VgHost host;
+    host.dock = std::make_unique<VgHost::Dock>();
+    VgDockPin pin{}, out{};
+    pin.app = 16;
+    pin.label[0] = pin.source[0] = pin.target[0] = 'A';
+    pin.args[0] = 'X';
+    auto candidate = pin;
+    candidate.args[0] = 'x';
+    VgEvent event{sizeof(VgEvent)};
+    require(host.propose(pin) && host.poll(0, event) == VG_OK, "fixture pin");
+    require(!host.repair(candidate, pin) && !host.repair(pin, pin), "outdated or unchanged binding");
+    for (const auto commit : {0u, 1u}) {
+        require(host.repair(pin, candidate) && !host.repair(pin, candidate) &&
+                host.poll(0, event) == VG_OK && event.reason == VG_DOCK_REPAIR + pin.app,
+                "repair queue ownership");
+        require(vg_dock_finish_repair(&host, 16, 1) == VG_INVALID &&
+                vg_dock_read_repair(&host, 17, 0, &out) == VG_INVALID &&
+                vg_dock_read_repair(&host, 16, 0, &out) == VG_OK && out.args[0] == 'x' &&
+                vg_dock_read_repair(&host, 16, 0, &out) == VG_INVALID &&
+                vg_dock_pin(&host, 16, &out) == VG_OK && out.args[0] == 'X',
+                "tentative binding escaped before disk commit");
+        require(vg_dock_finish_repair(&host, 16, commit) == VG_OK &&
+                vg_dock_pin(&host, 16, &out) == VG_OK && out.args[0] == (commit ? 'x' : 'X') &&
+                host.takeBindingChange() == bool(commit) && !host.takeBindingChange(),
+                "repair rollback or single publication");
+    }
+    require(vg_dock_restore_pin(&host, 16, &out) == VG_INVALID, "removal undo exposed repair archive");
+    for (const auto commit : {0u, 1u}) {
+        require(vg_dock_read_repair(&host, 16, 1, &out) == VG_OK && out.args[0] == 'X' &&
+                vg_dock_finish_repair(&host, 16, commit) == VG_OK &&
+                vg_dock_pin(&host, 16, &out) == VG_OK && out.args[0] == (commit ? 'X' : 'x'),
+                "failed undo lost the original binding");
+    }
+    require(vg_dock_read_repair(&host, 16, 1, &out) == VG_INVALID, "repair undo replayed");
+    std::puts("Dock repair: exact approvals, staging, rollback and one-shot undo passed");
+}
+
 void settingsProtocol()
 {
     VgHost host;
@@ -453,6 +492,7 @@ int main()
         cycleProtocol();
         visibilityProtocol();
         pinUndoProtocol();
+        repairProtocol();
         settingsProtocol();
         materialProtocol();
         require(vg_create(VG_ABI_VERSION + 1, &host) == VG_VERSION && !host, "ABI version mismatch");

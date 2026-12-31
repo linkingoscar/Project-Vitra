@@ -170,9 +170,9 @@ bool validLaunch(const Launch& launch)
     return current && sameLaunch(*current, launch);
 }
 
-bool startLaunch(const Launch& launch, DWORD* processId, FILETIME* created)
+bool startLaunch(const Launch& launch, DWORD* processId, FILETIME* created, const LaunchApproval& approve)
 {
-    if (!validLaunch(launch)) return false;
+    if (!validLaunch(launch) || (approve && !approve())) return false;
     std::wstring line = QuoteArg(launch.target);
     if (!launch.args.empty()) line += L" " + launch.args;
     STARTUPINFOW startup{sizeof(startup)};

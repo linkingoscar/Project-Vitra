@@ -3,6 +3,7 @@
 #include "launcher.h"
 #include "visuals.h"
 #include "vitra_preferences.h"
+#include "e13/l/listing.h"
 
 #include <filesystem>
 #include <fstream>
@@ -69,6 +70,31 @@ void models(const fs::path& root)
     require(launcher::matches(apps, L"  eDIT ") == std::vector<size_t>{1, 0}, "prefix before substring");
     require(launcher::matches(apps, L"记事") == std::vector<size_t>{2} &&
             launcher::matches(apps, L"a.exe --test").empty(), "local labels only");
+    using namespace launcher;
+    const std::vector<AppEntry> names{{L"WX tool", L"a"}, {L"微信", L"b"}, {L"wx", L"c"},
+                                      {L"my wx", L"d"}, {L"WX", L"e"}};
+    const std::vector<size_t> fallback{2, 4, 0, 3};
+    require(matches(names, L"wx") == fallback, "NLS exact before prefixes, stable ties");
+    const auto rank = [](uint64_t catalog, uint64_t query, std::wstring_view text, std::wstring_view locale,
+                         std::span<const Candidate> entries) -> std::optional<Batch> {
+        require(catalog == 11 && text == L"wx" && !locale.empty() && entries.size() == 5 &&
+                entries[0].local == Local::Prefix && entries[1].label == L"微信" &&
+                entries[1].local == Local::Miss && entries[2].local == Local::Exact &&
+                entries[3].local == Local::Contains, "one complete NLS snapshot");
+        Batch reply{catalog, query, {{2, Reason::Exact}, {4, Reason::Exact}, {0, Reason::Prefix},
+                                     {1, Reason::Alias}, {3, Reason::Contains}}};
+        if (query == 2) ++reply.catalog;
+        if (query == 3) --reply.query;
+        if (query == 4) reply.hits[3].index = entries.size();
+        if (query == 5) reply.hits[3].index = 0;
+        if (query == 6) std::swap(reply.hits[0], reply.hits[1]);
+        if (query == 7) reply.hits.pop_back();
+        if (query == 8) return {};
+        return reply;
+    };
+    require(matches(names, L" wx ", rank, 11, 1) == std::vector<size_t>{2, 4, 0, 1, 3}, "batch order");
+    for (uint64_t q = 2; q <= 8; ++q)
+        require(matches(names, L"wx", rank, 11, q) == fallback, "bad batch falls back atomically");
 
     fs::create_directory(root / L"child");
     std::ofstream(root / L"visible.txt") << "fixture";
@@ -142,19 +168,182 @@ void pictures(const fs::path& root)
     }
 }
 
+void organize(Launcher& panel)
+{
+    std::vector<launcher::Placement> saved;
+    bool locked{};
+    require(panel.setLayout(launcher::Layout([&](std::span<const launcher::Placement> patch) {
+        if (locked) return false;
+        saved.assign(patch.begin(), patch.end());
+        return true;
+    })), "inject independent layout writer");
+    std::vector<AppEntry> apps;
+    for (int i = 0; i < 60; ++i)
+        apps.push_back({L"工具" + std::to_wstring(i), L"fixture:" + std::to_wstring(i)});
+    require(panel.show(Launcher::Page::Grid, 1.f, apps, false), "organized grid");
+    const auto hwnd = panel.handle();
+    const auto search = GetDlgItem(hwnd, 101);
+    const auto key = [&](WPARAM w) { SendMessageW(search, WM_KEYDOWN, w, 0); };
+    const auto button = [&](int id) { SendDlgItemMessageW(hwnd, id, BM_CLICK, 0, 0); };
+    const auto first = [&] {
+        wchar_t text[128]{};
+        GetDlgItemTextW(hwnd, 110, text, ARRAYSIZE(text));
+        return std::wstring(text);
+    };
+    button(103);
+    key(VK_RIGHT);
+    button(104);
+    require(first() == L"新分组" && saved.size() == 1 && saved[0].tile.folder, "merge via controls");
+    key(VK_F2);
+    SetWindowTextW(search, L"工作");
+    key(VK_RETURN);
+    require(first() == L"工作" && saved[0].tile.name == L"工作", "rename inline");
+    SetWindowTextW(search, L"工具0");
+    require(first() == L"工具0", "search includes grouped apps");
+    SetWindowTextW(search, L"");
+    key(VK_RETURN);
+    require(first() == L"工具1", "enter group without launching");
+    button(103);
+    key(VK_NEXT);
+    key(VK_RETURN);
+    require(IsWindowEnabled(GetDlgItem(hwnd, 105)) && !saved.empty() &&
+            !saved.front().tile.folder, "extract across pages");
+    button(104);
+    key(VK_PRIOR);
+    require(first() == L"工作" && saved.size() == 1 && saved[0].tile.folder, "undo extraction");
+    locked = true;
+    button(103);
+    key(VK_RIGHT);
+    key(VK_RETURN);
+    require(first() == L"工作" && panel.visible(), "write failure must not publish draft");
+    locked = false;
+    button(104);
+    button(104);
+    require(first() == L"工具0" && saved.empty(), "undo rename and grouping");
+
+    const auto from = GetDlgItem(hwnd, 110);
+    const auto to = GetDlgItem(hwnd, 111);
+    const auto wheelNext = [&] {
+        SendMessageW(from, WM_MOUSEWHEEL, MAKEWPARAM(MK_LBUTTON, -WHEEL_DELTA), 0);
+    };
+    for (bool wheel : {true, false}) {
+        SendMessageW(from, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, 12));
+        require(GetCapture() == from, "tile press must capture");
+        if (wheel) wheelNext();
+        else SendMessageW(from, WM_KEYDOWN, VK_NEXT, 0);
+        require(first() != L"工具0" && GetCapture() != from, "page change cancels pending click");
+        SendMessageW(from, WM_LBUTTONUP, 0, MAKELPARAM(12, 12));
+        require(panel.visible() && saved.empty(), "release must not launch or move the replacement");
+        key(VK_PRIOR);
+        require(first() == L"工具0", "return after cancelled click");
+    }
+    POINT pt{12, 12};
+    MapWindowPoints(to, from, &pt, 1);
+    SendMessageW(from, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, 12));
+    SendMessageW(from, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(pt.x, pt.y));
+    wheelNext();
+    require(first() != L"工具0" && GetCapture() == from, "cross-page drag keeps capture");
+    SendMessageW(from, WM_LBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
+    require(panel.visible() && saved.size() == 1 && saved.front().tile.id == apps.front().source &&
+            saved.front().position > 1, "cross-page drop moves the original source");
+    key(VK_PRIOR);
+    button(104);
+    require(first() == L"工具0" && saved.empty(), "undo cross-page drop");
+
+    SendMessageW(from, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, 12));
+    SendMessageW(from, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(pt.x, pt.y));
+    SendMessageW(from, WM_LBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
+    require(first() == L"工具1" && saved.size() == 1 && panel.visible(), "drag reorder, no launch");
+    panel.close();
+    require(panel.setLayout({}), "detach mock layout writer");
+}
+
 struct Owner {
     Launcher panel;
     std::optional<AppEntry> result;
+    std::optional<AppEntry> icon;
     static LRESULT CALLBACK proc(HWND window, UINT msg, WPARAM w, LPARAM l)
     {
-        if (msg == Launcher::selected) {
+        if (msg == Launcher::selected || msg == Launcher::customizeIcon) {
             auto owner = reinterpret_cast<Owner*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-            owner->result = owner->panel.take();
+            (msg == Launcher::selected ? owner->result : owner->icon) = owner->panel.take();
             return 0;
         }
         return DefWindowProcW(window, msg, w, l);
     }
 };
+
+#if defined(VITRA_L_STACKS)
+// Exercise only a temporary root and owned HWNDs. No file is ever activated.
+void streaming(Launcher& panel, const fs::path& root)
+{
+    const auto hwnd = panel.handle();
+    const auto search = GetDlgItem(hwnd, 101);
+    const auto child = root / L"child";
+    struct Generated {
+        fs::path directory;
+        ~Generated()
+        {
+            std::error_code ec;
+            for (int i = 1; i <= 1000; ++i)
+                fs::remove(directory / (L"项目" + std::to_wstring(i) + L".txt"), ec);
+        }
+    } cleanup{child};
+    for (int i = 1; i <= 1000; ++i)
+        require(bool(std::ofstream(child / (L"项目" + std::to_wstring(i) + L".txt")) << i), "stack fixture");
+
+    const auto wait = [&](const wchar_t* expected) {
+        const auto deadline = GetTickCount64() + 6000;
+        do {
+            MSG msg{};
+            while (PeekMessageW(&msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE)) DispatchMessageW(&msg);
+            wchar_t label[260]{};
+            GetDlgItemTextW(hwnd, 110, label, ARRAYSIZE(label));
+            if (IsWindowVisible(GetDlgItem(hwnd, 110)) && std::wstring_view(label) == expected) return;
+            Sleep(2);
+        } while (GetTickCount64() < deadline);
+        throw std::runtime_error("async stack selection or timeout");
+    };
+    const auto press = [&](WPARAM key) { SendMessageW(search, WM_KEYDOWN, key, 0); };
+    const auto open = [&] {
+        require(panel.show(Launcher::Page::Folders, 1.f, {}, false), "open stacks");
+        press(VK_RETURN);
+        SetWindowTextW(search, L"child");
+        wait(L"child");
+        press(VK_RETURN);
+        const auto deadline = GetTickCount64() + 6000;
+        while (GetWindowTextLengthW(search) && GetTickCount64() < deadline) {
+            MSG msg{};
+            while (PeekMessageW(&msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE)) DispatchMessageW(&msg);
+            Sleep(2);
+        }
+        require(!GetWindowTextLengthW(search), "parent identity check and descent");
+    };
+
+    open();
+    press(VK_ESCAPE);
+    require(!panel.visible(), "cancel while reading");
+    open();
+    SetWindowTextW(search, L"项目1000.txt");
+    wait(L"项目1000.txt");
+    require(GetFocus() == search, "typing focus changed during publication");
+    SetWindowTextW(search, L"项目513.txt");
+    wait(L"项目513.txt");
+    SetWindowTextW(search, L"");
+    UpdateWindow(hwnd);
+    press(VK_NEXT);
+    require(IsWindowEnabled(GetDlgItem(hwnd, 105)) != FALSE, "next stack page");
+    press(VK_PRIOR);
+    require(!IsWindowEnabled(GetDlgItem(hwnd, 105)), "return to first page");
+    SendDlgItemMessageW(hwnd, 104, BM_CLICK, 0, 0);
+    SendDlgItemMessageW(hwnd, 103, BM_CLICK, 0, 0);
+    SetWindowTextW(search, L"child");
+    wait(L"child");
+    press(VK_ESCAPE);
+    require(!panel.visible() && fs::exists(child / L"项目1000.txt"), "back or dismiss deleted an item");
+    std::puts("L3: real S2 reader, close/reopen, 513/1000, filter, keyboard paging and return passed");
+}
+#endif
 
 void controls(const fs::path& root)
 {
@@ -179,17 +368,65 @@ void controls(const fs::path& root)
     SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
     require(!panel.visible() && owner.result && owner.result->source == apps.back().source, "pending search preserved");
     owner.result.reset();
+    require(panel.show(Launcher::Page::Search, 1.f, apps, false), "show icon selection");
+    SetWindowTextW(search, L"calc");
+    SendMessageW(search, WM_KEYDOWN, VK_F8, 0);
+    require(!panel.visible() && owner.icon && owner.icon->source == apps.back().source && !owner.result,
+            "customizing a search result never requests launch");
+    owner.icon.reset();
+    const std::vector<AppEntry> old{{L"微信工具", launcher::builtin(1)}, {L"微信工具", launcher::builtin(2)}};
+    const std::vector<AppEntry> fresh{{L"微信", launcher::builtin(3)}, old[0], old[1]};
+    for (bool tile : {false, true}) {
+        require(panel.show(Launcher::Page::Search, 1.f, old, true), "show partial results");
+        SetWindowTextW(search, L"微信");
+        SendMessageW(search, WM_KEYDOWN, VK_DOWN, 0);
+        if (tile) SetFocus(GetDlgItem(panel.handle(), 111));
+        panel.update(fresh);
+        const auto focus = tile ? GetDlgItem(panel.handle(), 112) : search;
+        require(GetFocus() == focus, "refresh retained keyboard focus");
+        SendMessageW(focus, WM_KEYDOWN, VK_RETURN, 0);
+        require(owner.result && owner.result->source == old[1].source, "selection retained by source");
+        owner.result.reset();
+    }
+    require(panel.show(Launcher::Page::Search, 1.f, old, true), "show IME search");
+    SendMessageW(search, WM_IME_STARTCOMPOSITION, 0, 0);
+    SetWindowTextW(search, L"微信");
+    panel.update(fresh);
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
+    SendMessageW(panel.handle(), WM_COMMAND, MAKEWPARAM(110, BN_CLICKED),
+                 reinterpret_cast<LPARAM>(GetDlgItem(panel.handle(), 110)));
+    require(panel.visible() && !owner.result, "no activation while composing");
+    SendMessageW(search, WM_IME_ENDCOMPOSITION, 0, 0);
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 1LL << 30);
+    require(panel.visible() && !owner.result, "commit autorepeat ignored");
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
+    require(owner.result && owner.result->source == fresh[0].source, "committed exact result");
+    owner.result.reset();
+    require(panel.show(Launcher::Page::Search, 1.f, old, true), "show disappearing result");
+    panel.update({fresh[0]});
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
+    require(panel.visible() && !owner.result, "no implicit substitute");
+    SendMessageW(search, WM_KEYDOWN, VK_DOWN, 0);
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
+    require(owner.result && owner.result->source == fresh[0].source, "explicit reselection");
+    owner.result.reset();
     require(panel.show(Launcher::Page::Grid, 1.f, apps, false), "show grid");
     UpdateWindow(panel.handle());
     SendMessageW(search, WM_KEYDOWN, VK_RIGHT, 0);
     SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
     require(owner.result && owner.result->source == apps.back().source, "grid keyboard activation");
     owner.result.reset();
+    organize(panel);
+    require(!owner.result, "grid edit must never send a launch request");
     require(panel.show(Launcher::Page::Folders, 1.f, {}, false), "show folder stacks");
     SendDlgItemMessageW(panel.handle(), 110, BM_CLICK, 0, 0);
     require(panel.visible() && !owner.result, "stack click browses without launching");
     SendMessageW(search, WM_KEYDOWN, VK_ESCAPE, 0);
     require(!panel.visible(), "escape dismisses panel");
+#if defined(VITRA_L_STACKS)
+    streaming(panel, root);
+    require(!owner.result, "browsing sent a launch request");
+#endif
     require(panel.show(Launcher::Page::Recent, 1.f, apps, false), "show history");
     SendDlgItemMessageW(panel.handle(), 103, BM_CLICK, 0, 0);
     require(panel.remember(apps[0].source), "record after explicit opt-in");
@@ -236,6 +473,7 @@ int main()
     int exitCode = 0;
     try {
         Fixture fixture;
+        listing_fixture::run();
         models(fixture.root);
         pictures(fixture.root);
         controls(fixture.root);

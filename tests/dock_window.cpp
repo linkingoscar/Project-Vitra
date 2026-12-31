@@ -3,9 +3,15 @@
 #include <windows.h>
 #include <wtsapi32.h>
 #include "bar.h"
+#include "visuals.h"
+#include <wincrypt.h>
+#include <dpapi.h>
+
+#pragma comment(lib, "crypt32.lib")
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <source_location>
 #include <stdexcept>
@@ -121,6 +127,86 @@ std::string prefix(const std::filesystem::path& path)
     const auto ok = ReadFile(file, bytes, sizeof(bytes), &n, nullptr);
     CloseHandle(file);
     return ok ? std::string(bytes, n) : std::string{};
+}
+
+void makeIcon(const std::filesystem::path& file)
+{
+    Gdiplus::GdiplusStartupInput options;
+    ULONG_PTR token{};
+    require(Gdiplus::GdiplusStartup(&token, &options, nullptr) == Gdiplus::Ok, "start fixture encoder");
+    // Same local GDI+ PNG encoder as the launcher and single-icon fixtures.
+    constexpr CLSID png{0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
+    {
+        Gdiplus::Bitmap bitmap(32, 32, PixelFormat32bppARGB);
+        {
+            Gdiplus::Graphics canvas(&bitmap);
+            canvas.Clear(Gdiplus::Color(255, 234, 76, 21));
+        }
+        require(bitmap.Save(file.c_str(), &png) == Gdiplus::Ok, "write fixture icon");
+    }
+    Gdiplus::GdiplusShutdown(token);
+}
+
+bool iconSnapshot(const std::filesystem::path& profile, bool custom)
+{
+    auto bytes = prefix(profile / L"Vitra" / L"icons.v1");
+    if (bytes.empty()) return false;
+    DATA_BLOB input{DWORD(bytes.size()), reinterpret_cast<BYTE*>(bytes.data())}, output{};
+    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output))
+        return false;
+    std::wstring expected = L"VitraIcons1";
+    if (custom) {
+        expected.push_back(0);
+        expected += L"builtin:1";
+        expected.push_back(0);
+        expected += (profile / L"fixture.png").native();
+    }
+    const bool matches = output.cbData == expected.size() * sizeof(wchar_t) &&
+                         !std::memcmp(output.pbData, expected.data(), output.cbData);
+    LocalFree(output.pbData);
+    return matches;
+}
+
+void editSyntheticIcon(const PROCESS_INFORMATION& child, HWND panel, const std::filesystem::path& profile,
+                       bool restart, const std::string& original)
+{
+    // The previous run may have moved the first built-in to the second slot.
+    // From the bottom of the context menu, Up always lands on an icon command
+    // for that pin, independent of the number of currently running windows.
+    const auto iconCommand = [&] {
+        require(PostMessageW(panel, WM_KEYDOWN, VK_HOME, 0) &&
+                (!restart || !original.starts_with("2\n1\n") || PostMessageW(panel, WM_KEYDOWN, VK_RIGHT, 0)) &&
+                PostMessageW(panel, WM_KEYDOWN, VK_APPS, 0), "queue built-in icon menu");
+        HWND menu{};
+        waitFor(child.hProcess, [&] {
+            menu = visible(child.dwProcessId, L"VitraDockMenu");
+            return readyMenu(menu, panel);
+        }, "built-in icon menu did not open");
+        send(menu, WM_KEYDOWN, VK_END, 0);
+        send(menu, WM_KEYDOWN, VK_UP, 0);
+        send(menu, WM_KEYDOWN, VK_RETURN, 0);
+    };
+    if (!restart) {
+        for (UINT_PTR choice : {1u, 2u}) {
+            const auto value = reinterpret_cast<HANDLE>(choice);
+            require(SetPropW(panel, L"TestIconChoice", value) != FALSE, "set icon fixture decision");
+            iconCommand();
+            waitFor(child.hProcess, [&] { return GetPropW(panel, L"TestIconReviewed") == value; },
+                    "single-icon preview not reviewed");
+            if (choice == 1)
+                require(!std::filesystem::exists(profile / L"Vitra" / L"icons.v1"), "cancel wrote icon data");
+        }
+        waitFor(child.hProcess, [&] { return iconSnapshot(profile, true); }, "PNG approval not saved");
+    } else {
+        require(iconSnapshot(profile, true), "wrong icon after restart");
+        iconCommand(); // Restore inherited icon. No picker decision is available.
+        waitFor(child.hProcess, [&] { return iconSnapshot(profile, false); }, "restore icon not saved");
+        chooseSetting(child, panel, 14); // UndoIcon directly precedes UndoPins in live mode.
+        waitFor(child.hProcess, [&] { return iconSnapshot(profile, true); }, "icon undo did not persist");
+        require(!GetPropW(panel, L"TestIconReviewed"), "restore or undo opened a picker");
+        std::puts("Synthetic Dock single icon: keyboard preview, cancel, apply, restart, restore and undo passed");
+    }
+    send(panel, WM_KEYDOWN, VK_ESCAPE, 0);
 }
 
 void editSyntheticPin(const PROCESS_INFORMATION& child, HWND panel, const std::filesystem::path& order,
@@ -335,6 +421,7 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
 
     // Verify the complete UI -> Rust edit -> atomic commit path in this
     // child's private profile. Never click a launcher as part of this test.
+    if (synthetic) editSyntheticIcon(child, panel, profile, restart, original);
     const auto order = profile / L"Vitra" / L"dock-v1.txt";
     if (!restart && bar.right - bar.left >= MulDiv(216, height, 80)) {
         require(!std::filesystem::exists(order), "wrote settings without an edit");
@@ -433,6 +520,10 @@ void run(const wchar_t* path, bool synthetic)
         L"-" + std::to_wstring(GetTickCount64()) + (synthetic ? L"-synthetic" : L"-solid"));
     require(fs::create_directory(profile) && SetEnvironmentVariableW(L"LOCALAPPDATA", profile.c_str()),
             "could not isolate Dock settings");
+    if (synthetic) {
+        makeIcon(profile / L"fixture.png");
+        require(SetEnvironmentVariableW(L"VITRA_TEST_ICON_FIXTURE", L"1") != FALSE, "opt into icon fixture");
+    }
     std::string original;
     instance(path, synthetic, profile, false, original);
     if (synthetic) {
@@ -440,6 +531,10 @@ void run(const wchar_t* path, bool synthetic)
         std::puts("Synthetic Dock pin, protected profile, restart, unpin and order recovery passed");
     }
     const auto settings = profile / L"Vitra";
+    DeleteFileW((profile / L"fixture.png").c_str());
+    DeleteFileW((settings / L"icons.v1").c_str());
+    DeleteFileW((settings / L"icons.v1.lock").c_str());
+    DeleteFileW((settings / L"display-links.v1.lock").c_str());
     DeleteFileW((settings / L"dock-v1.txt").c_str());
     DeleteFileW((settings / L"dock-v1.bak").c_str());
     DeleteFileW((settings / L"dock-v1.txt.lock").c_str());
