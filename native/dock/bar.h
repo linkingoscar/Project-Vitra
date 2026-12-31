@@ -4,6 +4,7 @@
 #include "lume_frame_clock.h"
 #include "app_index.h"
 #include "catalog.h"
+#include "preview_snapshot.h"
 #include "window_effects.h"
 #include "drop.h"
 #include "icons.h"
@@ -73,6 +74,8 @@ private:
     PinDrop drop;
     Catalog catalog;
     WindowEffects effects;
+    PreviewSnapshot previewSession;
+    uint64_t previewSerial{};
     uint32_t behavior{};
     UINT shellHook{};
     std::map<uint64_t, uint64_t> alerts;
