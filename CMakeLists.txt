@@ -225,4 +225,5 @@ if(BUILD_TESTING)
     set_tests_properties(desktop.wgc_window PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
     set_tests_properties(demo.window demo.composition desktop.window desktop.wgc_window host.protocol
         PROPERTIES RUN_SERIAL TRUE)
+    add_subdirectory(tests/e13)
 endif()

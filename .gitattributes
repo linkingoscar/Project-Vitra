@@ -9,6 +9,7 @@
 # Keep the upstream blob IDs stable on Windows checkouts.
 /third-party/atrium/** -text
 /third-party/atrium-dock/** -text
+/third-party/macdock/** -text
 /third-party/licenses/** -text
 # Upstream intentionally tracks this notice with CRLF line endings.
 /third-party/licenses/Lumedesktop.txt whitespace=cr-at-eol
