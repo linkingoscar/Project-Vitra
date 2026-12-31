@@ -19,7 +19,7 @@ std::vector<Screen> topology()
 
 int32_t __cdecl preferences(uint32_t kind, const uint8_t* before, uint32_t n, const uint8_t* after, uint32_t m)
 {
-    if (kind != VG_DISPLAYS || n != (saved ? 8 : 0) || (n && memcmp(before, &saved, n)) ||
+    if (kind != VG_DISPLAYS || n != (saved ? 8u : 0u) || (n && memcmp(before, &saved, n)) ||
         (m && m != 8)) return 0;
     if (m) memcpy(&saved, after, m);
     else saved = 0;

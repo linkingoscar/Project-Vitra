@@ -58,8 +58,8 @@ void motion4k()
                        {-3822, -820, -3730, -728}, {-114, -1870, -22, -1778}};
     std::array<double, frames * 4> costs{};
     int commands{}, samples{}, skipped{};
-    const int small = genie::sliceCount({0, 0, 480, 300}, 0);
-    require(small >= 12 && small < 32, "small window over-allocated thumbnails");
+    const int smallSlices = genie::sliceCount({0, 0, 480, 300}, 0);
+    require(smallSlices >= 12 && smallSlices < 32, "small window over-allocated thumbnails");
     for (unsigned edge = 0; edge < 4; ++edge) {
         const int slices = genie::sliceCount(from, edge);
         require(slices == genie::rows, "4K flight lost mesh detail");
@@ -92,7 +92,7 @@ void motion4k()
     std::sort(costs.begin(), costs.end());
     std::printf("Genie 4K 160Hz simulation: %d samples, CPU geometry+region P95 %.4f ms, "
                 "dirty slices %d, unchanged %d, small-window slices %d\n",
-                samples, costs[(samples * 95 + 99) / 100 - 1], commands, skipped, small);
+                samples, costs[(samples * 95 + 99) / 100 - 1], commands, skipped, smallSlices);
 }
 
 unsigned minimized{};
@@ -147,11 +147,15 @@ void windows()
     }
     DwmUnregisterThumbnail(test);
     require(effect.preview(input, {stale, source, source}, tile, 0, 1) && effect.active(), "thumbnail failed");
-    HWND popup{};
-    while ((popup = FindWindowExW(nullptr, popup, L"VitraWindowEffects", nullptr))) {
-        if (GetWindowThreadProcessId(popup, nullptr) == GetCurrentThreadId() && GetWindow(popup, GW_OWNER) == input)
-            break;
-    }
+    const auto findPopup = [&] {
+        HWND candidate{};
+        while ((candidate = FindWindowExW(nullptr, candidate, L"VitraWindowEffects", nullptr))) {
+            if (GetWindowThreadProcessId(candidate, nullptr) == GetCurrentThreadId() &&
+                GetWindow(candidate, GW_OWNER) == input) break;
+        }
+        return candidate;
+    };
+    const auto popup = findPopup();
     require(popup && GetWindowDisplayAffinity(popup, &affinity) && affinity == WDA_EXCLUDEFROMCAPTURE,
             "preview leaked a non-excluded surface");
     require(effect.previewing() && effect.animating(), "preview missing entry animation");
@@ -169,12 +173,32 @@ void windows()
     require(!effect.consumeSelection(source.token), "accepted an unsolicited window token");
     SendMessageW(popup, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(35, 35));
     SendMessageW(popup, WM_LBUTTONUP, 0, MAKELPARAM(35, 35));
+    effect.tick(); // A watchdog message was already ahead of the posted click.
     MSG msg{};
     require(PeekMessageW(&msg, input, WindowEffects::selected, WindowEffects::selected, PM_REMOVE) &&
             msg.wParam == source.token, "preview lost the validated activation token");
     require(!effect.consumeSelection(source.token + 1) && effect.consumeSelection(msg.wParam) &&
             !effect.consumeSelection(msg.wParam), "mismatched or repeated selection accepted");
     require(!effect.active() && !IsWindow(popup), "selected preview was not released");
+    const auto clickDuringEntry = [&] {
+        require(effect.preview(input, {source}, tile, 0, 1) && effect.animating(), "animate next preview");
+        const auto current = findPopup();
+        require(current != nullptr, "missing new preview");
+        SendMessageW(current, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(35, 35));
+        SendMessageW(current, WM_LBUTTONUP, 0, MAKELPARAM(35, 35));
+        effect.tick(); // A previously scheduled animation frame wins the race.
+        require(effect.active() && !effect.animating() &&
+                PeekMessageW(&msg, input, WindowEffects::selected, WindowEffects::selected, PM_REMOVE) &&
+                msg.wParam == source.token, "frame dropped the pending click");
+        return msg.wParam;
+    };
+    const auto early = clickDuringEntry();
+    require(effect.consumeSelection(early) && !effect.active(), "entry click was not consumed");
+    const auto expired = clickDuringEntry();
+    Sleep(290);
+    require(!effect.consumeSelection(expired), "expired click accepted before watchdog");
+    effect.tick();
+    require(!effect.active(), "expired click retained a thumbnail");
     const auto handles = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
     for (int n = 0; n < 12; ++n) {
         require(effect.preview(input, {source}, tile, 0, 1, true) && effect.previewing() && !effect.animating(),
@@ -182,8 +206,9 @@ void windows()
         effect.close();
     }
     require(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= handles + 3, "preview leaked GDI objects");
-    require(effect.preview(input, {source}, tile, 0, 1), "reopen preview");
+    const auto hidden = clickDuringEntry();
     ShowWindow(target, SW_HIDE);
+    require(!effect.consumeSelection(hidden), "hidden source accepted a pending click");
     effect.tick();
     require(!effect.active(), "hidden source retained a preview");
     ShowWindow(target, SW_SHOWNOACTIVATE);

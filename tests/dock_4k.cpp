@@ -238,7 +238,7 @@ Pixels exercise(Lens& lens, const Source& source, const Pixels& desktopImage, Mo
     const uint64_t expected = mode == Mode::Local ? area(silk) : mode == Mode::Outside ? 0 : area(storage);
     const auto final = readback(lens);
     require(cache.get() == allocation && copied == expected*hz && paints > hz/2 &&
-            redraws == (mode == Mode::Outside ? 0 : hz) && (final == original) == (mode == Mode::Outside),
+            redraws == (mode == Mode::Outside ? 0u : unsigned(hz)) && (final == original) == (mode == Mode::Outside),
             "damage, animation, or cache reuse invariant failed");
     std::printf("Dock 4K %s frames=%d glass=%u paints=%u copy_bytes/frame=%llu cache_bytes=%llu "
                 "overlay_redraw_pct=%.2f icon_p95_ms=%.3f p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f "

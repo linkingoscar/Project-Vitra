@@ -161,7 +161,7 @@ struct WindowEffects::State {
     bool flight{}, dismissed{}, entering{}, tracking{}, rendered{};
     int count{}, slices{}, hot{-1}, pressed{-1}, chosen{-1}, pad{}, label{};
     HFONT font{};
-    double start{}, leftAt{}, lastCheck{}, flyingSince{}, lastRefresh{}, lastRender{};
+    double start{}, leftAt{}, lastCheck{}, flyingSince{}, lastRefresh{}, lastRender{}, selectionUntil{};
     BYTE opacity{255};
     std::array<Card, 4> cards{};
     std::array<HTHUMBNAIL, genie::rows> thumbs{};
@@ -348,16 +348,30 @@ struct WindowEffects::State {
         return fade(BYTE(std::lround(255 * (1 - smooth((progress - .78f) / .19f)))));
     }
 
+    bool visible() const
+    {
+        return popup && IsWindowVisible(input) && !IsIconic(input) && IsWindowVisible(popup);
+    }
+
+    bool selectionPending(double now) const
+    {
+        return chosen >= 0 && now < selectionUntil;
+    }
+
     bool advance()
     {
-        if (dismissed || !popup || !IsWindowVisible(input) || IsIconic(input) || !IsWindowVisible(popup)) return false;
+        if (!visible()) return false;
         const double now = AnimationSeconds();
-        if (flight || !lastCheck || now - lastCheck >= .064) {
+        // An already queued frame or watchdog may run before the posted click.
+        // Keep that single selection briefly, still validating every surface.
+        if (dismissed && !selectionPending(now)) return false;
+        if (flight || dismissed || !lastCheck || now - lastCheck >= .064) {
             lastCheck = now;
             if (!excluded(popup)) return false;
             for (int i = 0; i < count; ++i)
                 if (!usable(input, cards[i].source)) return false;
         }
+        if (dismissed) return true;
         if (flight) {
             // An app can veto SC_MINIMIZE or restore itself. Never hold a
             // cover over it indefinitely or issue the command a second time.
@@ -468,7 +482,7 @@ struct WindowEffects::State {
         auto* s = reinterpret_cast<State*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!s) return DefWindowProcW(hwnd, msg, w, l);
         if (msg == WM_NCDESTROY) s->popup = nullptr;
-        if (msg == WM_CLOSE) { s->dismissed = true; return 0; }
+        if (msg == WM_CLOSE) { s->chosen = -1; s->dismissed = true; return 0; }
         if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         if (msg == WM_NCHITTEST && s->flight) return HTTRANSPARENT;
         if (msg == WM_ERASEBKGND) return TRUE;
@@ -505,9 +519,12 @@ struct WindowEffects::State {
             if (msg == WM_LBUTTONDOWN) s->pressed = i;
             else {
                 if (i >= 0 && i == s->pressed && usable(s->input, s->cards[i].source)) {
-                    s->chosen = i;
                     s->dismissed = true;
-                    PostMessageW(s->input, selected, WPARAM(s->cards[i].source.token), 0);
+                    s->entering = false;
+                    if (PostMessageW(s->input, selected, WPARAM(s->cards[i].source.token), 0)) {
+                        s->chosen = i;
+                        s->selectionUntil = AnimationSeconds() + .250;
+                    }
                 }
                 s->pressed = -1;
             }
@@ -527,7 +544,8 @@ bool WindowEffects::consumeSelection(WPARAM token)
 {
     // A posted message alone is not authority to activate a window. Consume
     // only the click still attached to this exact thumbnail and Catalog ID.
-    if (!state || state->chosen < 0 || !excluded(state->popup)) return false;
+    if (!state || !state->selectionPending(AnimationSeconds()) ||
+        !state->visible() || !excluded(state->popup)) return false;
     const auto& source = state->cards[state->chosen].source;
     if (source.token != token || !usable(state->input, source)) return false;
     close();
