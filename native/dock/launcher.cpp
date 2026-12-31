@@ -200,7 +200,7 @@ std::optional<Library> Library::load(const std::filesystem::path& directory)
 
 namespace {
 constexpr int queryId = 101, closeId = 102, primaryId = 103, secondaryId = 104;
-constexpr int prevId = 105, nextId = 106, firstTile = 110, maxTiles = 24;
+constexpr int prevId = 105, nextId = 106, categoryId = 107, firstTile = 110, maxTiles = 24;
 constexpr int top = 113, bottom = 62;
 
 void cancelTilePress(HWND window)
@@ -312,7 +312,7 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
 #endif
     refreshing = true;
     for (int id = queryId; id < firstTile + maxTiles; ++id) {
-        if (id > nextId && id < firstTile) continue;
+        if (id > categoryId && id < firstTile) continue;
         if (GetDlgItem(window, id)) continue;
         const bool edit = id == queryId;
         const auto child = CreateWindowExW(0, edit ? L"EDIT" : L"BUTTON", L"", WS_CHILD | WS_TABSTOP |
@@ -344,6 +344,7 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
         SetWindowPos(child, nullptr, x, y, px(w), px(34), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     };
     place(closeId, L"关闭", width - px(82), px(13), 62);
+    place(categoryId, L"分类预览", width - px(184), px(13), 94);
     place(prevId, L"上页", width - px(146), height - px(48), 60);
     place(nextId, L"下页", width - px(80), height - px(48), 60);
     place(primaryId, L"", px(20), height - px(48), 105);
@@ -373,6 +374,8 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
 void Launcher::close(bool refocus)
 {
     if (!window || !search || refreshing) return;
+    if (organization) organization->cancelPreview();
+    layoutCatalog = 0;
 #if defined(VITRA_L_STACKS)
     stackPanel.cancel(window);
 #endif
@@ -621,7 +624,12 @@ void Launcher::display(int index)
         ShowWindow(child, text ? SW_SHOW : SW_HIDE);
         InvalidateRect(child, nullptr, FALSE);
     };
-    if (arranging()) {
+    button(categoryId, arranging() && layoutCatalog && categories && !openGroup && !moving &&
+           !renaming && !organization->previewing() && count ? L"分类预览" : nullptr);
+    if (arranging() && organization->previewing()) {
+        button(primaryId, openGroup ? L"返回预览" : L"应用分类");
+        button(secondaryId, L"取消预览");
+    } else if (arranging()) {
         button(primaryId, renaming ? L"确认名称" : moving ? L"放在此处" : openGroup ? L"移出" : L"移动");
         button(secondaryId, renaming ? L"取消" : moving ? (member || groupTile(*moving) ? L"取消" : L"合组") :
                openGroup ? L"返回上层" : organization->canUndo() ? L"撤销" : nullptr);
@@ -671,7 +679,9 @@ void Launcher::paint(HDC dc) const
     if (reselect) info = L"原应用已失效，请用方向键重新选择";
     if (info.empty()) {
         if (arranging()) {
-            if (renaming) info = L"输入组名，Enter 确认，Esc 取消";
+            if (organization->previewing()) info = openGroup ? L"分类预览 · " + organization->tiles()[*openGroup].name :
+                L"分类预览 · 可查看组内应用，确认后一次保存";
+            else if (renaming) info = L"输入组名，Enter 确认，Esc 取消";
             else if (moving) info = L"方向键或翻页选位置，Enter 放置，Esc 取消";
             else if (openGroup) info = organization->tiles()[*openGroup].name + L" · Esc 返回上层";
             else if (!results.empty() && groupTile(results[current])) info = L"Enter 打开组 · F2 改名 · Ctrl+U 解组";
@@ -688,7 +698,8 @@ void Launcher::paint(HDC dc) const
         else if (page == Page::Recent) info = L"仅记录从琉境启动的应用，最多 16 条";
         else info = std::to_wstring(results.size()) + L" 个应用 · 方向键选择 · Enter 启动 · F8 改固定项图标";
     }
-    text(info, {px(119), px(12), width - px(87), px(47)}, message.empty() ? c.secondary : c.destructive);
+    const int right = IsWindowVisible(GetDlgItem(window, categoryId)) ? 190 : 87;
+    text(info, {px(119), px(12), width - px(right), px(47)}, message.empty() ? c.secondary : c.destructive);
     if (results.empty()) {
         std::wstring empty = answerText.empty() ? L"没有匹配项" : answerText;
         if (!GetWindowTextLengthW(search)) {
@@ -805,6 +816,7 @@ void Launcher::choose(int index, bool customize)
     if (composing || index < 0 || index >= int(results.size())) return;
     const auto record = results[index];
     if (customize && (page == Page::Folders || reselect || moving || refreshing ||
+                      (arranging() && organization->previewing()) ||
                       renaming || lifted || groupTile(record))) return;
     const auto item = items[record];
     if (arranging()) {
@@ -819,6 +831,7 @@ void Launcher::choose(int index, bool customize)
             showTiles(0);
             return;
         }
+        if (organization->previewing()) return;
     }
     if (page != Page::Folders) {
         close(true);
@@ -921,9 +934,12 @@ void Launcher::pageBy(int delta)
     if (focused && !(lifted && dragging)) SetFocus(GetDlgItem(window, firstTile));
 }
 
-bool Launcher::setLayout(std::optional<launcher::Layout> value)
+bool Launcher::setLayout(std::optional<launcher::Layout> value, uint64_t completeCatalog,
+                         launcher::Classifier classifier)
 {
     if (visible() && !needsLayout()) return false;
+    layoutCatalog = completeCatalog;
+    categories = classifier;
     organization = std::move(value);
     return true;
 }
@@ -948,6 +964,7 @@ void Launcher::filter()
 {
     if (renaming) return;
     if (organized && !composing && filtered != (GetWindowTextLengthW(search) != 0)) {
+        organization->cancelPreview();
         filtered = GetWindowTextLengthW(search) != 0;
         lifted.reset();
         moving.reset();
@@ -968,7 +985,23 @@ void Launcher::editGrid(int action)
     const auto at = results[current];
     size_t focus = at;
     bool ok = true;
-    if (renaming) {
+    if (model.previewing()) {
+        if (openGroup && (action == primaryId || action == VK_ESCAPE)) {
+            focus = *openGroup;
+        } else if (action == secondaryId || action == VK_ESCAPE) {
+            model.cancelPreview();
+        } else if (action == primaryId) {
+            ok = model.applyPreview(layoutCatalog);
+        } else return;
+        openGroup.reset();
+    } else if (action == categoryId && !openGroup && !moving && !renaming) {
+        if (!model.preview(layoutCatalog, categories)) {
+            message = L"没有可合组的未调整应用";
+            InvalidateRect(window, nullptr, FALSE);
+            return;
+        }
+        focus = 0;
+    } else if (renaming) {
         if (action != primaryId && action != secondaryId) return;
         if (action == primaryId) {
             wchar_t title[129]{};
@@ -1036,6 +1069,7 @@ void Launcher::command(int id)
         choose(current / grid.capacity() * grid.capacity() + id - firstTile);
     } else if (id == closeId) close(true);
     else if (id == prevId || id == nextId) pageBy(id == nextId ? 1 : -1);
+    else if (id == categoryId && arranging()) editGrid(id);
     else if (id == primaryId || id == secondaryId) {
         if (arranging()) return editGrid(id);
         auto next = library;
@@ -1097,7 +1131,7 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
             return true;
         }
         if (renaming && w != VK_F4 && w != VK_F6 && w != VK_TAB) return false;
-        if (w == VK_ESCAPE && (moving || openGroup)) {
+        if (w == VK_ESCAPE && (moving || openGroup || organization->previewing())) {
             if (!repeat) editGrid(VK_ESCAPE);
             return true;
         }
@@ -1157,7 +1191,7 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
 bool Launcher::gridMouse(HWND child, UINT msg, WPARAM w, LPARAM l)
 {
     if (msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED) lifted.reset();
-    if (!arranging() || openGroup || moving || composing || renaming || refreshing ||
+    if (!arranging() || organization->previewing() || openGroup || moving || composing || renaming || refreshing ||
         GetDlgCtrlID(child) < firstTile) return false;
     POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
     MapWindowPoints(child, window, &point, 1);

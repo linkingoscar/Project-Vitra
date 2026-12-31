@@ -71,7 +71,9 @@ public:
     bool create(HWND parent, std::filesystem::path profile);
     // Install a validated layout (including the revision-aware writer)
     // before opening a grid. Omission preserves the original launcher.
-    bool setLayout(std::optional<launcher::Layout> value);
+    // A nonzero generation attests to a complete S4 snapshot for this grid.
+    bool setLayout(std::optional<launcher::Layout> value, uint64_t completeCatalog = 0,
+                   launcher::Classifier classifier = launcher::classify);
     bool needsLayout() const { return loading && page == Page::Grid; }
     HWND handle() const { return window; }
     bool visible() const { return window && IsWindowVisible(window); }
@@ -93,6 +95,8 @@ private:
     IconCache icons{loadDecoratedIcon};
     launcher::Library library;
     std::optional<launcher::Layout> organization;
+    uint64_t layoutCatalog{};
+    launcher::Classifier categories{};
     std::optional<size_t> openGroup, moving, member;
     std::optional<size_t> lifted;
     POINT dragStart{};

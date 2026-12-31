@@ -203,6 +203,17 @@ void organize(Launcher& panel)
     SetWindowTextW(search, L"");
     key(VK_RETURN);
     require(first() == L"工具1", "enter group without launching");
+    locked = true;
+    button(103);
+    key(VK_NEXT);
+    key(VK_RETURN);
+    launcher::Layout restart([](auto) { return true; });
+    require(panel.visible() && saved.size() == 1 && restart.refresh(apps) && restart.restore(saved) &&
+            restart.tiles()[0].name == L"工作" && restart.entries(0)[0].label == L"工具1",
+            "failed cross-page extraction changed last committed layout");
+    locked = false;
+    key(VK_PRIOR);
+    key(VK_RETURN);
     button(103);
     key(VK_NEXT);
     key(VK_RETURN);
@@ -254,6 +265,24 @@ void organize(Launcher& panel)
     SendMessageW(from, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(pt.x, pt.y));
     SendMessageW(from, WM_LBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
     require(first() == L"工具1" && saved.size() == 1 && panel.visible(), "drag reorder, no launch");
+    panel.close();
+    int writes = 0;
+    require(panel.setLayout(launcher::Layout([&](auto) { ++writes; return true; }), 42,
+        [](const AppEntry&) -> std::wstring_view { return L"示例分类"; }), "install complete catalog");
+    require(panel.show(Launcher::Page::Grid, 1.f, apps, false), "preview grid");
+    button(107);
+    require(first() == L"示例分类" && !writes, "no writes during preview");
+    key(VK_RETURN);
+    key(VK_RETURN);
+    require(first() == L"工具0" && panel.visible() && !writes, "preview drilldown launched");
+    key(VK_ESCAPE);
+    button(104);
+    require(first() == L"工具0" && !writes, "preview cancellation");
+    button(107);
+    button(103);
+    require(first() == L"示例分类" && writes == 1, "apply preview once");
+    button(104);
+    require(first() == L"工具0" && writes == 2, "undo entire classification");
     panel.close();
     require(panel.setLayout({}), "detach mock layout writer");
 }
