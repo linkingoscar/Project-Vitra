@@ -11,6 +11,7 @@ std::wstring pickProgram(HWND input);
 bool confirmPin(HWND input, const std::wstring& review);
 // Synthetic tests can exercise edge reveal without moving the system cursor.
 bool dockPointer(HWND input, POINT& point);
+void observeMaterial(HWND input, float transparency);
 // No-op in the product. The synthetic build signals when a test tile is ready.
 void observeDock(HWND input, uint64_t firstApp, uint32_t windows, bool active, uint64_t cycleToken);
 } // namespace vitra

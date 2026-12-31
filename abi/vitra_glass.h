@@ -33,6 +33,11 @@
 #define VG_DOCK_EDIT 9u
 /* Coalesced wakeup. Read the latest generation via vg_dock_activity. */
 #define VG_DOCK_ACTIVITY 10u
+#define VG_MATERIAL 11u
+#define VG_EDIT_PREVIEW 1u
+#define VG_EDIT_APPLY 2u
+#define VG_EDIT_CANCEL 3u
+#define VG_EDIT_UNDO 4u
 
 /* 1..8 builtins, 16..55 explicit local bindings, >=256 session-only windows.
    Pin records are copied separately, never embedded in frame snapshots. */
@@ -142,6 +147,11 @@ int32_t __cdecl vg_dock_forget_pin(VgHost *h, uint64_t app);
 int32_t __cdecl vg_dock_read(VgHost *h, VgDockInventory *out);
 int32_t __cdecl vg_dock_set(VgHost *h, const VgDockScene *scene);
 int32_t __cdecl vg_submit(VgHost *h, const VgCmd *cmd);
+/* Opt-in. A VG_MATERIAL event carries an edit ticket in seq. Read the
+   copied values before the next poll. Only terminal actions need a result. */
+int32_t __cdecl vg_material_defaults(VgHost *h, const VgCmd *clear, const VgCmd *frost);
+int32_t __cdecl vg_material_read(VgHost *h, uint64_t ticket, VgCmd *out);
+int32_t __cdecl vg_material_finish(VgHost *h, uint64_t ticket, uint32_t success);
 int32_t __cdecl vg_poll(VgHost *h, uint32_t timeout_ms, VgEvent *out);
 int32_t __cdecl vg_stop(VgHost *h, uint32_t timeout_ms);
 int32_t __cdecl vg_destroy(VgHost **h);

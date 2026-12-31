@@ -41,6 +41,12 @@ struct VgHost {
     void attach(HWND input);
     void publish(uint64_t epoch, uint32_t state, uint32_t blockers, uint32_t reason = 0, HRESULT hr = S_OK);
     void intent(uint32_t reason);
+    int defaults(const VgCmd& clear, const VgCmd& frost);
+    std::optional<VgCmd> defaults(uint32_t preset);
+    bool editMaterial(uint32_t reason, const VgCmd& values);
+    int readMaterial(uint64_t ticket, VgCmd& values);
+    int finishMaterial(uint64_t ticket, bool success);
+    std::optional<bool> takeMaterialResult();
     void complete(uint64_t seq, uint32_t kind, uint32_t reason = 0, HRESULT hr = S_OK);
     std::optional<VgCmd> next();
     bool closing();
@@ -65,6 +71,11 @@ private:
     VgEvent snapshot{sizeof(VgEvent), VG_STATE};
     std::optional<VgCmd> control, preview;
     std::optional<VgEvent> action;
+    std::array<VgCmd, 2> presets{};
+    struct Edit { uint64_t ticket; uint32_t reason; VgCmd values; };
+    std::optional<Edit> editing, delivered;
+    std::optional<bool> editResult;
+    uint64_t nextEdit{}, finalEdit{};
     std::weak_ptr<winrt::handle> cancellation;
     // One terminal slot per accepted control, plus priority and shutdown capacity.
     std::array<VgEvent, 32> replies{};

@@ -491,6 +491,8 @@ void Bar::settings(std::optional<POINT> at)
     std::vector<Row> rows;
     if (start > 0) rows.push_back({L"上一页", Action::Previous});
     if (start + count() < int(scene.count)) rows.push_back({L"下一页", Action::More});
+    rows.push_back({L"调节玻璃材质…     F2", Action::MaterialEditor});
+    rows.push_back({L"撤销上次应用     F3", Action::UndoMaterial});
     rows.push_back({L"整理托盘…", Action::Tray});
     const auto mode = host.dock->visibility.mode();
     rows.push_back({mode == VG_DOCK_AUTO ? L"✓ 自动隐藏 · 收起停采" : L"自动隐藏 · 收起停采",
@@ -606,6 +608,8 @@ void Bar::perform(Row row)
         break;
     case Action::Pin: edit(0x100 + uint32_t(row.value)); break;
     case Action::Settings: settings(); break;
+    case Action::MaterialEditor: PostMessageW(input, WM_KEYDOWN, VK_F2, 0); break;
+    case Action::UndoMaterial: PostMessageW(input, WM_KEYDOWN, VK_F3, 0); break;
     case Action::Tray: {
         menu.chosen = {};
         auto rows = organizer.select(input, row.value);

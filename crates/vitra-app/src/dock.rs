@@ -88,7 +88,11 @@ fn settings_dir(base: &Path) -> Option<PathBuf> {
     local(base).then(|| base.join("Vitra"))
 }
 
-fn regular_path(path: &Path, directory: bool) -> io::Result<()> {
+pub(crate) fn local_settings_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").and_then(|base| settings_dir(Path::new(&base)))
+}
+
+pub(crate) fn regular_path(path: &Path, directory: bool) -> io::Result<()> {
     // Decline junctions and other reparse points inside the app directory.
     const REPARSE: u32 = 0x400;
     let metadata = fs::symlink_metadata(path)?;
@@ -242,14 +246,14 @@ fn read(path: &Path) -> io::Result<Profile> {
 }
 
 // A temporary file belongs to this edit only. Never clean up a preexisting file.
-struct Staged(PathBuf);
+pub(crate) struct Staged(PathBuf);
 
 impl Staged {
     fn write(path: &Path, profile: &Profile) -> io::Result<Self> {
         Self::write_bytes(path, &profile.encode()?)
     }
 
-    fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<Self> {
+    pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<Self> {
         let mut name = path.as_os_str().to_owned();
         name.push(format!(".{}.tmp", std::process::id()));
         let temp = PathBuf::from(name);
@@ -264,7 +268,7 @@ impl Staged {
         Ok(staged)
     }
 
-    fn commit(mut self, destination: &Path) -> io::Result<()> {
+    pub(crate) fn commit(mut self, destination: &Path) -> io::Result<()> {
         fs::rename(&self.0, destination)?;
         self.0.clear();
         Ok(())
@@ -281,8 +285,7 @@ impl Drop for Staged {
 
 impl Dock {
     pub(crate) fn load() -> Self {
-        let directory = std::env::var_os("LOCALAPPDATA")
-            .and_then(|base| settings_dir(Path::new(&base)));
+        let directory = local_settings_dir();
         let (profile, safe_start) = directory.as_deref().map_or((Profile::default(), false), Self::restore);
         Self { profile, cycles: WindowCycles::default(), directory, safe_start }
     }

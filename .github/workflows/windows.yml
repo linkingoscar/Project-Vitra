@@ -136,11 +136,18 @@ jobs:
       - name: Encode synthetic previews as PNG
         run: |
           Add-Type -AssemblyName System.Drawing
-          foreach ($name in 'preview', 'desktop-preview', 'dock-preview') {
+          foreach ($name in 'preview', 'desktop-preview', 'dock-preview', 'material-preview') {
             $image = [System.Drawing.Image]::FromFile("build/$name.bmp")
             try { $image.Save("build/$name.png", [System.Drawing.Imaging.ImageFormat]::Png) }
             finally { $image.Dispose() }
           }
+      - name: Upload synthetic material editor preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VitraMaterial-preview
+          path: Project-Vitra/build/material-preview.png
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload synthetic Dock preview
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

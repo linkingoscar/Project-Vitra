@@ -120,6 +120,101 @@ void visibilityProtocol()
     std::puts("Dock activity: coalesced transitions, unchanged samples=50 idle events=0");
 }
 
+void materialProtocol()
+{
+    // Drive the editor side directly, then consume its messages through the C ABI.
+    // There is no UI thread here, so every coalescing boundary is deterministic.
+    VgHost host;
+    uint64_t epoch = 0x100000001ull;
+    VgCmd clear{sizeof(VgCmd), VG_APPLY, 41, epoch, 0, VG_CLEAR, 0.9f, 0.1f, 12.f,
+                0.8f, 0.2f, 38.f, 21.f, 0.5f, 0xabcdef, 0};
+    auto frost = clear;
+    frost.preset = VG_FROST;
+    frost.refraction = frost.dispersion = 0.f;
+    auto invalid = clear;
+    invalid.blur = std::numeric_limits<float>::quiet_NaN();
+    require(!host.defaults(VG_CLEAR) &&
+            vg_material_defaults(&host, &frost, &clear) == VG_INVALID &&
+            vg_material_defaults(&host, &invalid, &frost) == VG_INVALID &&
+            vg_material_defaults(&host, &clear, &frost) == VG_OK, "invalid material defaults contract");
+    auto draft = clear;
+    clear.blur = 0.6f;
+    const auto defaults = host.defaults(VG_CLEAR);
+    require(defaults && defaults->blur == draft.blur && host.defaults(VG_FROST) &&
+            !host.editMaterial(VG_EDIT_PREVIEW, draft), "borrowed defaults or edited a solid panel");
+
+    VgEvent event{sizeof(VgEvent)};
+    const auto publish = [&](uint32_t blockers = 0) {
+        host.publish(epoch, VG_LIVE, blockers);
+        require(vg_poll(&host, 0, &event) == VG_OK && event.kind == VG_STATE &&
+                event.epoch == epoch && event.blockers == blockers, "missing material session state");
+    };
+    const auto receive = [&](uint32_t reason) {
+        require(vg_poll(&host, 0, &event) == VG_OK && event.kind == VG_MATERIAL && event.seq &&
+                event.epoch == epoch && event.state == VG_LIVE && event.reason == reason,
+                "missing or misrouted material event");
+        return event.seq;
+    };
+    publish(VG_FULLSCREEN);
+    require(!host.editMaterial(VG_EDIT_PREVIEW, draft), "blocked panel accepted a preview");
+    publish();
+    require(!host.editMaterial(0, draft) && !host.editMaterial(VG_EDIT_PREVIEW, invalid),
+            "accepted invalid material action or values");
+    for (int i = 0; i <= 100; ++i) {
+        draft.blur = float(i) / 100.f;
+        require(host.editMaterial(VG_EDIT_PREVIEW, draft), "dropped preview before coalescing");
+    }
+    const auto preview = receive(VG_EDIT_PREVIEW);
+    VgCmd out{};
+    require(vg_material_read(&host, preview, &out) == VG_INVALID, "accepted unsized edit output");
+    out.size = sizeof(out);
+    draft.blur = 0.2f;
+    require(vg_material_read(&host, preview + 1, &out) == VG_EXPIRED &&
+            vg_material_read(&host, preview, &out) == VG_OK && out.blur == 1.f &&
+            out.tint_rgb == draft.tint_rgb && vg_material_read(&host, preview, &out) == VG_EXPIRED &&
+            vg_material_finish(&host, preview, 1) == VG_EXPIRED &&
+            vg_poll(&host, 0, &event) == VG_TIMEOUT, "preview was not a single owned, one-shot copy");
+
+    for (auto reason : {VG_EDIT_APPLY, VG_EDIT_CANCEL, VG_EDIT_UNDO}) {
+        const bool success = reason != VG_EDIT_APPLY;
+        require(host.editMaterial(VG_EDIT_PREVIEW, draft) && host.editMaterial(reason, frost) &&
+                !host.editMaterial(VG_EDIT_PREVIEW, draft) && !host.editMaterial(VG_EDIT_CANCEL, draft) &&
+                !host.defaults(VG_CLEAR), "terminal edit failed to fence subsequent edits");
+        const auto ticket = receive(reason);
+        require(ticket != preview && vg_material_read(&host, ticket, &out) == VG_OK &&
+                out.preset == VG_FROST && vg_poll(&host, 0, &event) == VG_TIMEOUT,
+                "terminal edit did not supersede the queued preview");
+        require(vg_material_finish(&host, preview, 1) == VG_EXPIRED &&
+                vg_material_finish(&host, ticket, 2) == VG_INVALID &&
+                vg_material_finish(&host, ticket, success) == VG_OK &&
+                vg_material_finish(&host, ticket, !success) == VG_EXPIRED &&
+                !host.editMaterial(VG_EDIT_PREVIEW, draft), "stale or duplicate terminal reply accepted");
+        const auto result = host.takeMaterialResult();
+        require(result && *result == success && !host.takeMaterialResult() && host.defaults(VG_CLEAR),
+                "terminal result missing, repeated or left editor blocked");
+    }
+
+    // A session transition can race polling, reading the payload or dispatching a result.
+    require(host.editMaterial(VG_EDIT_APPLY, draft), "failed to queue old-session apply");
+    draft.epoch = ++epoch;
+    publish();
+    require(vg_poll(&host, 0, &event) == VG_TIMEOUT && host.editMaterial(VG_EDIT_CANCEL, draft),
+            "queued edit survived session change");
+    const auto stale = receive(VG_EDIT_CANCEL);
+    draft.epoch = ++epoch;
+    publish();
+    require(vg_material_read(&host, stale, &out) == VG_EXPIRED &&
+            host.editMaterial(VG_EDIT_APPLY, draft), "delivered edit survived session change");
+    const auto current = receive(VG_EDIT_APPLY);
+    require(vg_material_read(&host, current, &out) == VG_OK &&
+            vg_material_finish(&host, stale, 1) == VG_EXPIRED &&
+            vg_material_finish(&host, current, 1) == VG_OK, "stale reply completed a new edit");
+    ++epoch;
+    publish();
+    require(!host.takeMaterialResult() && host.defaults(VG_CLEAR), "old result reached a new session");
+    std::puts("Material ABI: owned previews, coalescing, terminal replies and epoch expiry passed");
+}
+
 HWND ownWindow(const wchar_t* type)
 {
     HWND window{};
@@ -264,6 +359,7 @@ int main()
     try {
         cycleProtocol();
         visibilityProtocol();
+        materialProtocol();
         require(vg_create(VG_ABI_VERSION + 1, &host) == VG_VERSION && !host, "ABI version mismatch");
         VgDockScene scene{sizeof(VgDockScene), VG_DOCK_VERSION, 1};
         scene.items[0].app = 16;

@@ -2,8 +2,15 @@
 #include "monitor.h"
 #include "backdrop.h"
 #include "desktop_prompt.h"
+#include <cmath>
 
 namespace vitra {
+
+void observeMaterial(HWND input, float transparency)
+{
+    const auto ticks = UINT_PTR(std::lround(transparency * 1000.f)) + 1;
+    SetPropW(input, L"TestMaterialTransparency", reinterpret_cast<HANDLE>(ticks));
+}
 
 bool dockPointer(HWND input, POINT& point)
 {

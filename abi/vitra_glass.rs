@@ -30,6 +30,11 @@ pub const VG_CLOSED: u32 = 7;
 pub const VG_DOCK_CHANGED: u32 = 8;
 pub const VG_DOCK_EDIT: u32 = 9;
 pub const VG_DOCK_ACTIVITY: u32 = 10;
+pub const VG_MATERIAL: u32 = 11;
+pub const VG_EDIT_PREVIEW: u32 = 1;
+pub const VG_EDIT_APPLY: u32 = 2;
+pub const VG_EDIT_CANCEL: u32 = 3;
+pub const VG_EDIT_UNDO: u32 = 4;
 
 pub const VG_DOCK_VERSION: u32 = 0x0003_0000;
 pub const VG_DOCK_ROLLBACK: u32 = 1;
@@ -181,6 +186,9 @@ unsafe extern "C" {
     pub fn vg_dock_read(h: *mut VgHost, out: *mut VgDockInventory) -> i32;
     pub fn vg_dock_set(h: *mut VgHost, scene: *const VgDockScene) -> i32;
     pub fn vg_submit(h: *mut VgHost, cmd: *const VgCmd) -> i32;
+    pub fn vg_material_defaults(h: *mut VgHost, clear: *const VgCmd, frost: *const VgCmd) -> i32;
+    pub fn vg_material_read(h: *mut VgHost, ticket: u64, out: *mut VgCmd) -> i32;
+    pub fn vg_material_finish(h: *mut VgHost, ticket: u64, success: u32) -> i32;
     pub fn vg_poll(h: *mut VgHost, timeout_ms: u32, out: *mut VgEvent) -> i32;
     pub fn vg_stop(h: *mut VgHost, timeout_ms: u32) -> i32;
     pub fn vg_destroy(h: *mut *mut VgHost) -> i32;

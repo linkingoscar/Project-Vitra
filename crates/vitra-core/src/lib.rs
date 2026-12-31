@@ -97,6 +97,7 @@ enum Choice {
 /// A recovered device, an unblocked desktop or a late receipt never does.
 pub struct Controller {
     solid_start: bool,
+    startup: Preset,
     state: Option<(u64, Mode)>,
     pending: Option<(u64, Choice)>,
     next_seq: u64,
@@ -106,8 +107,13 @@ pub struct Controller {
 
 impl Controller {
     pub fn new(solid_start: bool) -> Self {
+        Self::with_preset(solid_start, Preset::Clear)
+    }
+
+    pub fn with_preset(solid_start: bool, startup: Preset) -> Self {
         Self {
             solid_start,
+            startup,
             state: None,
             pending: None,
             next_seq: 1,
@@ -124,7 +130,7 @@ impl Controller {
             let choice = if self.solid_start {
                 Choice::Solid
             } else {
-                Choice::Glass(Preset::Clear)
+                Choice::Glass(self.startup)
             };
             self.pending = Some((epoch, choice));
         }
@@ -168,6 +174,19 @@ impl Controller {
             action,
             preset,
         })
+    }
+
+    /// The editor shares the monotonic command stream, but cannot request
+    /// consent, consume a preset choice or acquire a new capture session.
+    pub fn material_command(&mut self, epoch: u64, preset: Preset) -> Option<Command> {
+        if self.closed || self.pending.is_some() || self.in_flight.is_some()
+            || self.state != Some((epoch, Mode::Live))
+        {
+            return None;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        Some(Command { seq, epoch, action: Action::Apply, preset })
     }
 
     pub fn accepted(&mut self) {
