@@ -1,8 +1,63 @@
-//! Windows x64 ABI proposal. No native host is linked in the offscreen milestone.
+//! Windows x64 ABI. Keep the numeric values in sync with vitra_glass.h.
 
 use core::mem::{align_of, offset_of, size_of};
 
 pub const VG_ABI_VERSION: u32 = 0x0001_0000;
+
+pub const VG_SYNC: u32 = 1;
+pub const VG_PREVIEW: u32 = 2;
+pub const VG_APPLY: u32 = 3;
+pub const VG_RETRY: u32 = 4;
+pub const VG_INHIBIT: u32 = 5;
+
+pub const VG_ALLOW: u32 = 1;
+pub const VG_PAUSE: u32 = 2;
+pub const VG_DEMO: u32 = 4;
+pub const VG_HIDE: u32 = 8;
+pub const VG_REDUCED: u32 = 16;
+pub const VG_RESUME: u32 = 32;
+
+pub const VG_CLEAR: u32 = 0;
+pub const VG_FROST: u32 = 1;
+
+pub const VG_STATE: u32 = 1;
+pub const VG_APPLIED: u32 = 2;
+pub const VG_REJECTED: u32 = 3;
+pub const VG_QUIESCED: u32 = 4;
+pub const VG_FAULT: u32 = 5;
+pub const VG_INTENT: u32 = 6;
+pub const VG_CLOSED: u32 = 7;
+
+pub const VG_SOLID: u32 = 0;
+pub const VG_STARTING: u32 = 1;
+pub const VG_LIVE: u32 = 2;
+pub const VG_STOPPING: u32 = 3;
+pub const VG_HIDDEN: u32 = 4;
+
+pub const VG_MANUAL: u32 = 1;
+pub const VG_FULLSCREEN: u32 = 2;
+pub const VG_LOCKED: u32 = 4;
+pub const VG_SLEEP: u32 = 8;
+pub const VG_DISPLAY: u32 = 16;
+pub const VG_PRESENTATION: u32 = 32;
+
+pub const VG_WANT_CLEAR: u32 = 1;
+pub const VG_WANT_FROST: u32 = 2;
+pub const VG_DENIED: u32 = 3;
+pub const VG_DEVICE: u32 = 4;
+pub const VG_EXCLUSION: u32 = 5;
+pub const VG_REVOKED: u32 = 6;
+pub const VG_STALE: u32 = 7;
+pub const VG_SHUTDOWN: u32 = 8;
+
+pub const VG_OK: i32 = 0;
+pub const VG_TIMEOUT: i32 = 1;
+pub const VG_INVALID: i32 = -1;
+pub const VG_VERSION: i32 = -2;
+pub const VG_EXPIRED: i32 = -3;
+pub const VG_BUSY: i32 = -4;
+pub const VG_CLOSING: i32 = -5;
+pub const VG_FAILED: i32 = -6;
 
 #[repr(C)]
 pub struct VgHost {
@@ -10,6 +65,7 @@ pub struct VgHost {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct VgCmd {
     pub size: u32,
     pub op: u32,
@@ -30,6 +86,7 @@ pub struct VgCmd {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct VgEvent {
     pub size: u32,
     pub kind: u32,

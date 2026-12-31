@@ -13,6 +13,7 @@ struct Geometry {
     RECT area{};
     RECT panel{};
     float scale{};
+    float radiusDip{38.f};
 
     void layout(int w, int h, float dpiScale)
     {
@@ -41,10 +42,13 @@ struct Geometry {
         fit();
     }
 
-    int radius() const
+    int radius(float dip) const
     {
-        return static_cast<int>(std::min(px(38), std::min(width(panel), height(panel)) / 2));
+        const auto radiusPx = px(std::clamp(dip, 0.f, 64.f));
+        return static_cast<int>(std::min(radiusPx, std::min(width(panel), height(panel)) / 2));
     }
+
+    int radius() const { return radius(radiusDip); }
 
     int hit(POINT p) const
     {

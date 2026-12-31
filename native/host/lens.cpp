@@ -85,18 +85,75 @@ void Lens::setBackdrop(const std::vector<std::uint32_t>& pixels, int w, int h)
 
 bool Lens::draw(const Geometry& g, Material material)
 {
-    return render(g, material, background.get(), false);
+    return render(g, material, background.get(), false, {});
 }
 
-bool Lens::drawDesktop(const Geometry& g, Material material, ID3D11Texture2D* frame)
+bool Lens::drawDesktop(const Geometry& g, Material material, ID3D11Texture2D* frame, const VgCmd& params)
 {
-    return render(g, material, frame, true);
+    return render(g, material, frame, true, params);
 }
 
-bool Lens::render(const Geometry& g, Material material, ID3D11Texture2D* source, bool desktop)
+atrium::GlassParams mapMaterial(const Geometry& g, Material material, const VgCmd& params)
+{
+    const bool frost = material == Material::Frost;
+    atrium::GlassParams p{};
+    p.inset = float(g.panel.left - surfaceBounds(g).left);
+    p.tintA = 1;
+    p.lightX = -0.6f;
+    p.lightY = -0.8f;
+
+    // Keep the grid demo and legacy callers pixel-compatible.
+    if (!params.size) {
+        p.radius = float(g.radius());
+        p.edge = 21 * g.scale;
+        p.refract = frost ? 0.f : std::min(48.f, 19 * g.scale);
+        p.dispersion = frost ? 0.f : 0.17f;
+        p.blurMix = frost ? 1.f : 0.18f;
+        p.blurLod = frost ? 4.6f : 2.4f;
+        p.tintMix = frost ? 0.33f : 0.105f;
+        p.tintR = 0.68f;
+        p.tintG = 0.84f;
+        p.tintB = 1;
+        p.highlight = frost ? 0.4f : 0.84f;
+        p.shadow = 0.50f;
+        return p;
+    }
+    if (params.size != sizeof(VgCmd)) throw std::invalid_argument("invalid material size");
+    for (float value : {params.transparency, params.blur, params.refraction, params.highlight,
+                        params.dispersion, params.radius, params.edge, params.shadow}) {
+        if (!std::isfinite(value)) throw std::invalid_argument("nonfinite material parameter");
+    }
+    const auto unit = [](float v) { return std::clamp(v, 0.f, 1.f); };
+    p.tintMix = 1.f - unit(params.transparency);
+    p.tintR = ((params.tint_rgb >> 16) & 255u) / 255.f;
+    p.tintG = ((params.tint_rgb >> 8) & 255u) / 255.f;
+    p.tintB = (params.tint_rgb & 255u) / 255.f;
+    const float blur = unit(params.blur);
+    p.blurMix = std::min(1.f, 4.f * blur);
+    p.blurLod = 1.f + 4.5f * blur;
+    p.highlight = unit(params.highlight);
+    p.shadow = unit(params.shadow);
+    p.radius = float(g.radius(params.radius));
+    const float half = 0.5f * std::min(g.panel.right - g.panel.left, g.panel.bottom - g.panel.top);
+    p.edge = std::min(half, std::clamp(params.edge, 1.f, 24.f) * g.scale);
+    if (!frost) {
+        p.dispersion = unit(params.dispersion);
+        // Budget the outermost RGB offset and the shader's five-tap blur.
+        constexpr float pad = float(atrium::GlassRenderer::kPad) - 1.f;
+        float limit = pad;
+        if (p.blurMix < 1.f) limit = pad / (1.f + p.dispersion);
+        if (p.blurMix > 0.f) limit = std::min(limit, pad - 0.75f * std::exp2(p.blurLod));
+        p.refract = std::min(limit, std::clamp(params.refraction, 0.f, 24.f) * g.scale);
+    }
+    return p;
+}
+
+bool Lens::render(const Geometry& g, Material material, ID3D11Texture2D* source,
+                  bool desktop, const VgCmd& params)
 {
     if (!source || material == Material::Solid)
         throw std::logic_error("no glass source");
+    const auto p = mapMaterial(g, material, params);
     const auto bounds = surfaceBounds(g);
     const int w = bounds.right - bounds.left, h = bounds.bottom - bounds.top;
     using Renderer = atrium::GlassRenderer;
@@ -113,23 +170,6 @@ bool Lens::render(const Geometry& g, Material material, ID3D11Texture2D* source,
     renderer->SetOffset(desktop ? POINT{} : POINT{bounds.left, bounds.top});
     if (!desktop) renderer->Poll(); // Never map the desktop luminance grid on the CPU.
     renderer->UpdateBackdrop(source, bounds.left, bounds.top);
-    const bool frost = material == Material::Frost;
-    atrium::GlassParams p{};
-    p.inset = float(g.panel.left - bounds.left);
-    p.radius = float(g.radius());
-    p.edge = 21 * g.scale;
-    p.refract = frost ? 0.f : std::min(48.f, 19 * g.scale);
-    p.dispersion = frost ? 0.f : 0.17f;
-    p.blurMix = frost ? 1.f : 0.18f;
-    p.blurLod = frost ? 4.6f : 2.4f;
-    p.tintMix = frost ? 0.33f : 0.105f;
-    p.tintR = 0.68f;
-    p.tintG = 0.84f;
-    p.tintB = p.tintA = 1;
-    p.highlight = frost ? 0.4f : 0.84f;
-    p.shadow = 0.50f;
-    p.lightX = -0.6f;
-    p.lightY = -0.8f;
     if (!renderer->HasBackdrop() || !renderer->Present(p, [&](auto* dc) { overlay(dc, g, bounds, desktop); }))
         throw std::runtime_error("glass presentation failed");
     return !renderer->LastPresentBusy();

@@ -1,6 +1,7 @@
 // WGC integration test. The only source is our own unadorned red/blue HWND.
 #include "last_frame.h"
 #include "monitor.h"
+#include "session_signal.h"
 
 #include <roapi.h>
 #include <cstdio>
@@ -8,6 +9,32 @@
 
 namespace {
 constexpr int width = 320, height = 180;
+
+void checkLateCallbacks()
+{
+    using vitra::SessionSignal;
+    auto old = std::make_shared<SessionSignal>();
+    std::weak_ptr<SessionSignal> lifetime = old;
+    {
+        auto frame = SessionSignal::callback(old, false);
+        auto closed = SessionSignal::callback(old, true);
+        frame(nullptr, nullptr);
+        winrt::check_bool(WaitForSingleObject(old->event(), 0) == WAIT_OBJECT_0 && !old->lost());
+        old->retire();
+        old.reset();
+        auto current = std::make_shared<SessionSignal>();
+        // WGC delivers both events after teardown and registration of the new session.
+        frame(nullptr, nullptr);
+        closed(nullptr, nullptr);
+        auto retired = lifetime.lock();
+        winrt::check_bool(retired && !retired->lost() && WaitForSingleObject(retired->event(), 0) == WAIT_TIMEOUT);
+        winrt::check_bool(!current->lost() && WaitForSingleObject(current->event(), 0) == WAIT_TIMEOUT);
+        SessionSignal::callback(current, true)(nullptr, nullptr);
+        winrt::check_bool(current->lost() && WaitForSingleObject(current->event(), 0) == WAIT_OBJECT_0);
+    }
+    winrt::check_bool(lifetime.expired());
+    std::puts("WGC retired callbacks isolated and released");
+}
 
 LRESULT CALLBACK paint(HWND hwnd, UINT message, WPARAM w, LPARAM l)
 {
@@ -88,6 +115,7 @@ int main()
         const HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
         try {
             winrt::check_hresult(hr);
+            checkLateCallbacks();
             capture(owned, cancel.get());
             std::puts("WGC window passed");
             result = 0;

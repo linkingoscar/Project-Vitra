@@ -2,6 +2,7 @@
 // Copyright (c) 2026 wynter-yaxley and Atrium Desktop contributors.
 // MIT license, see third-party/atrium/LICENSE.
 #include "monitor.h"
+#include "session_signal.h"
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
@@ -9,7 +10,6 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 
-#include <atomic>
 #include <optional>
 #include <utility>
 
@@ -17,25 +17,6 @@ namespace vitra {
 namespace {
 namespace capture = winrt::Windows::Graphics::Capture;
 namespace directx = winrt::Windows::Graphics::DirectX;
-
-// A late callback retains only its own signal, never the host or a recycled HANDLE.
-struct Signal {
-    winrt::handle ready;
-    std::atomic<bool> active{true}, closed{false};
-
-    Signal()
-    {
-        ready.attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-        winrt::check_bool(ready.get());
-    }
-
-    void notify(bool ended) noexcept
-    {
-        if (!active.load()) return;
-        if (ended) closed.store(true);
-        SetEvent(ready.get());
-    }
-};
 
 struct FrameLease {
     capture::Direct3D11CaptureFrame frame;
@@ -56,7 +37,7 @@ struct FrameLease {
 } // namespace
 
 struct MonitorCapture::State {
-    std::shared_ptr<Signal> signal = std::make_shared<Signal>();
+    std::shared_ptr<SessionSignal> signal = std::make_shared<SessionSignal>();
     winrt::com_ptr<ID3D11DeviceContext> context;
     directx::Direct3D11::IDirect3DDevice device{nullptr};
     capture::GraphicsCaptureItem item{nullptr};
@@ -68,7 +49,7 @@ struct MonitorCapture::State {
     ~State()
     {
         // Also runs if any step of session setup throws.
-        signal->active.store(false);
+        signal->retire();
         if (arrived) pool.FrameArrived(*arrived);
         if (closed) item.Closed(*closed);
         try { if (session) session.Close(); } catch (...) {}
@@ -102,7 +83,7 @@ MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR monitor, int wid
                                                   winrt::put_abi(s.item)));
 #endif
     if (!s.item) throw winrt::hresult_error(E_FAIL);
-    s.closed = s.item.Closed([signal = s.signal](auto&&, auto&&) noexcept { signal->notify(true); });
+    s.closed = s.item.Closed(SessionSignal::callback(s.signal, true));
     s.size = s.item.Size();
     if (s.size.Width != width || s.size.Height != height) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
 
@@ -112,7 +93,7 @@ MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR monitor, int wid
     s.device = projected.as<directx::Direct3D11::IDirect3DDevice>();
     s.pool = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
         s.device, directx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, s.size);
-    s.arrived = s.pool.FrameArrived([signal = s.signal](auto&&, auto&&) noexcept { signal->notify(false); });
+    s.arrived = s.pool.FrameArrived(SessionSignal::callback(s.signal, false));
     s.session = s.pool.CreateCaptureSession(s.item);
     s.session.IsCursorCaptureEnabled(false);
     // Keep the Windows capture indicator and never switch to a different capture API.
@@ -123,8 +104,8 @@ MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR monitor, int wid
 
 MonitorCapture::~MonitorCapture() = default;
 
-HANDLE MonitorCapture::event() const noexcept { return state->signal->ready.get(); }
-bool MonitorCapture::lost() const noexcept { return state->signal->closed.load(); }
+HANDLE MonitorCapture::event() const noexcept { return state->signal->event(); }
+bool MonitorCapture::lost() const noexcept { return state->signal->lost(); }
 
 bool MonitorCapture::take(const std::function<void(ID3D11Texture2D*)>& consume)
 {
@@ -153,7 +134,7 @@ bool MonitorCapture::take(const std::function<void(ID3D11Texture2D*)>& consume)
         if (lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
         return true;
     } catch (...) {
-        s.signal->closed.store(true);
+        s.signal->fail();
         throw;
     }
 }

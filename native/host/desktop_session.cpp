@@ -2,15 +2,17 @@
 #include "last_frame.h"
 #include "monitor.h"
 
+#include <utility>
+
 namespace vitra {
 
 DesktopSession::DesktopSession(HWND owner, HWND surface, HMONITOR monitor, SIZE extent,
-                               DesktopView initial, UINT_PTR generation)
-    : view(initial), input(owner), epoch(generation)
+                               DesktopView initial, UINT_PTR generation, std::shared_ptr<winrt::handle> cancellation)
+    : stop(std::move(cancellation)), view(initial), input(owner), epoch(generation)
 {
-    stop.attach(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!stop || !stop->get()) throw winrt::hresult_invalid_argument();
     motion.attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-    winrt::check_bool(stop.get() && motion.get());
+    winrt::check_bool(motion.get());
     worker = std::thread([this, surface, monitor, extent] {
         try {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -37,8 +39,8 @@ DesktopSession::~DesktopSession()
     if (worker.joinable()) worker.join();
 }
 
-void DesktopSession::cancel() { SetEvent(stop.get()); }
-bool DesktopSession::cancelled() const { return WaitForSingleObject(stop.get(), 0) != WAIT_TIMEOUT; }
+void DesktopSession::cancel() { SetEvent(stop->get()); }
+bool DesktopSession::cancelled() const { return WaitForSingleObject(stop->get(), 0) != WAIT_TIMEOUT; }
 
 bool DesktopSession::timedOut(ULONGLONG now) const
 {
@@ -60,9 +62,9 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
     if (cancelled()) return;
     Lens lens(surface, monitor);
     if (cancelled()) return;
-    MonitorCapture source(lens.gpu(), monitor, extent.cx, extent.cy, stop.get());
+    MonitorCapture source(lens.gpu(), monitor, extent.cx, extent.cy, stop->get());
     LastFrame cache;
-    const HANDLE events[]{stop.get(), source.event(), motion.get()};
+    const HANDLE events[]{stop->get(), source.event(), motion.get()};
     ULONGLONG busySince{};
     while (!cancelled()) {
         heartbeat = GetTickCount64();
@@ -88,14 +90,20 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
         }
         if (source.lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
         if (cancelled()) return;
-        if (!lens.drawDesktop(latest.geometry, latest.material, cache.get())) {
+        if (!lens.drawDesktop(latest.geometry, latest.material, cache.get(), latest.params)) {
             const auto now = GetTickCount64();
             if (!busySince) busySince = now;
             if (now - busySince >= 1000) throw winrt::hresult_error(DXGI_ERROR_WAIT_TIMEOUT);
             continue;
         }
         busySince = 0;
-        if (!cancelled() && !source.lost() && !presented.exchange(true))
+        if (source.lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
+        if (cancelled()) return;
+        // Only a successful, non-busy present may acknowledge a command. Further
+        // frames for the same command (motion or desktop updates) need no receipt.
+        const auto previous = lastPresented.exchange(latest.params.seq);
+        const bool first = !presented.exchange(true);
+        if ((first || previous != latest.params.seq) && !cancelled() && !source.lost())
             PostMessageW(input, changed, epoch, 0);
     }
 }
