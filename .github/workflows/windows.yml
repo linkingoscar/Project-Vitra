@@ -69,6 +69,8 @@ jobs:
           Copy-Item "build/synthetic/$target/release/VitraDock.exe" build/Release/VitraDockSynthetic.exe
       - name: Verify synthetic frames and window behavior without desktop capture
         run: ctest --test-dir build -C Release --verbose --no-tests=error
+      - name: Repeat Dock restart, menu and session transitions
+        run: ctest --test-dir build -C Release -R '^dock[.]window$' --repeat until-fail:4 --output-on-failure --no-tests=error
       - name: Verify and stage portable executables with licenses and checksums
         env:
           VSLANG: '1033'
