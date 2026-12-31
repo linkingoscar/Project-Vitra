@@ -79,6 +79,11 @@ void observeStyle(HWND input, uint32_t iconDip)
     SetPropW(input, L"TestDockIconSize", reinterpret_cast<HANDLE>(ticks));
 }
 
+void observeSavedVisibility(HWND input, uint32_t mode)
+{
+    SetPropW(input, L"TestSavedVisibility", reinterpret_cast<HANDLE>(UINT_PTR(mode) + 1));
+}
+
 bool dockPointer(HWND input, POINT& point)
 {
     MONITORINFO monitor{sizeof(MONITORINFO)};

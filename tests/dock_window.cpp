@@ -164,6 +164,30 @@ void exerciseAutoHide(const PROCESS_INFORMATION& child, HWND panel, HWND art, HW
     require(!std::filesystem::exists(mode), "wrote visibility preference without an edit");
     require(IsWindowVisible(surface), "auto-hide must begin with live synthetic glass");
     constexpr int autoHide = 8;
+    // Undoing only a visibility change must preserve an unsaved preset switch.
+    // Wait for the host receipt too, since file replacement precedes it.
+    const auto edge = reinterpret_cast<HANDLE>(UINT_PTR{1});
+    require(SetPropW(panel, L"TestDockEdge", edge) != FALSE, "could not hold the Dock open");
+    const auto frost = [&] {
+        return reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestMaterialTransparency")) == 671u;
+    };
+    const auto savedMode = [&] {
+        return reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestSavedVisibility"));
+    };
+    send(panel, WM_KEYDOWN, '2', 0);
+    waitFor(child.hProcess, frost, "could not switch to frost before the shortcut");
+    chooseSetting(child, panel, autoHide);
+    waitFor(child.hProcess, [&] {
+        return savedMode() == 2u && prefix(mode).find("\"visibility\": 1") != std::string::npos;
+    }, "shortcut did not commit auto-hide");
+    send(panel, WM_KEYDOWN, VK_F3, 0);
+    waitFor(child.hProcess, [&] {
+        return savedMode() == 1u && prefix(mode).find("\"visibility\": 0") != std::string::npos;
+    }, "F3 did not restore floating mode");
+    require(frost() && IsWindowVisible(surface), "shortcut undo changed the live preset");
+    require(RemovePropW(panel, L"TestDockEdge") == edge, "could not release simulated pointer");
+    std::puts("Synthetic Dock visibility undo preserved live frost");
+
     chooseSetting(child, panel, autoHide);
     send(panel, WM_KEYDOWN, VK_ESCAPE, 0); // Release keyboard navigation.
     waitFor(child.hProcess, [&] { return prefix(mode).find("\"visibility\": 1") != std::string::npos; },
@@ -177,7 +201,6 @@ void exerciseAutoHide(const PROCESS_INFORMATION& child, HWND panel, HWND art, HW
 
     // Only the synthetic binary interprets this property. Keep the pointer
     // at the bottom edge until floating mode is committed.
-    const auto edge = reinterpret_cast<HANDLE>(UINT_PTR{1});
     require(SetPropW(panel, L"TestDockEdge", edge) != FALSE, "could not simulate edge approach");
     waitFor(child.hProcess, [&] {
         BYTE alpha{};
@@ -186,7 +209,7 @@ void exerciseAutoHide(const PROCESS_INFORMATION& child, HWND panel, HWND art, HW
                GetLayeredWindowAttributes(panel, nullptr, &alpha, nullptr) && alpha == 255;
     }, "edge did not reveal the solid Dock");
     chooseSetting(child, panel, autoHide);
-    waitFor(child.hProcess, [&] { return prefix(mode).find("\"visibility\": 0") != std::string::npos; },
+    waitFor(child.hProcess, [&] { return savedMode() == 1u && prefix(mode).find("\"visibility\": 0") != std::string::npos; },
             "floating mode was not saved");
     require(!std::filesystem::exists(profile / L"Vitra" / L"dock-visibility.txt"),
             "quick menu wrote a second visibility configuration");

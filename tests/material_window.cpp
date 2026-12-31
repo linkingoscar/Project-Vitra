@@ -201,6 +201,13 @@ struct Host {
         }
         slide(editor, Editor::IconSize, 50);
         wait([&] { return layout(true); }, "Dock size, spacing, bottom gap or right alignment did not preview");
+        const auto icons = visible(L"VitraDockArt");
+        bool below = false;
+        int remaining = 512;
+        for (auto next = GetWindow(editor, GW_HWNDNEXT); next && remaining--; next = GetWindow(next, GW_HWNDNEXT)) {
+            if (next == icons) { below = true; break; }
+        }
+        require(below, "Dock icon overlay obscured settings after resize");
     }
 
     void resetDock(HWND editor) const

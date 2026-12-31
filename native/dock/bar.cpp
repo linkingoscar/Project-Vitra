@@ -334,7 +334,8 @@ bool Bar::draw()
 
 bool Bar::show()
 {
-    return draw() && SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
+    // During resize previews, lifted icons must stay behind the settings buttons.
+    return draw() && SetWindowPos(overlay, aboveIcons(), 0, 0, 0, 0,
         SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
@@ -501,7 +502,8 @@ void Bar::settings(std::optional<POINT> at)
 {
     if (at) {
         auto shortcuts = organizer.quick();
-        shortcuts.push_back({L"Dock 设置…", Action::Settings});
+        shortcuts.push_back({L"琉境设置…", Action::MaterialEditor});
+        shortcuts.push_back({L"完整 Dock 菜单…", Action::Settings});
         shortcuts.push_back({L"退出 Vitra Dock", Action::Quit});
         popup(std::move(shortcuts), count(), at);
         return;
@@ -804,7 +806,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         break;
     case raiseIcons:
         if (IsWindowVisible(overlay) && !IsWindowVisible(menu.window))
-            SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(overlay, aboveIcons(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return 0;
     case WM_DESTROY:
         clock.Pause();

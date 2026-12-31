@@ -276,14 +276,17 @@ struct Panel {
 
     bool canEdit() const
     {
-        return !blocked() && !prompting && !demo && !awaiting && !finishing &&
+        return !blocked() && !prompting && !(restrictions() & ~VG_MANUAL) && !awaiting && !finishing &&
                ((live && session && !session->cancelled()) || (bar && !session && !live)) &&
                !IsIconic(input) && IsWindowVisible(input);
     }
 
     void edit(uint32_t action, uint32_t visibility = 0)
     {
-        if (!canEdit()) return;
+        if (!canEdit()) {
+            if (action == VG_EDIT_CANCEL && !beforeEdit && !finishing) editor.close();
+            return;
+        }
         const bool shortcut = action == VG_EDIT_UNDO || action == VG_EDIT_VISIBILITY;
         auto values = shortcut ? view.params : editor.value();
         if (!values.size) {
@@ -295,6 +298,7 @@ struct Panel {
         if (action == VG_EDIT_VISIBILITY) style.visibility = visibility;
         if (!host.editMaterial(action, values, bar ? &style : nullptr)) {
             if (action == VG_EDIT_APPLY) editor.finish(false);
+            if (action == VG_EDIT_CANCEL && !beforeEdit) editor.close();
             return;
         }
         if (!beforeEdit) beforeEdit = view.params;
@@ -304,7 +308,10 @@ struct Panel {
 
     void editKey(WPARAM key)
     {
-        if (!canEdit()) return;
+        if (!canEdit()) {
+            if (bar && !blocked() && (!visual || !registered)) bar->notice(L"窗口保护不可用，无法打开设置");
+            return;
+        }
         const auto defaults = host.defaults(view.params.preset);
         if (!defaults) return;
         if (key == VK_F3) {
@@ -384,6 +391,7 @@ struct Panel {
         if (const auto result = host.takeMaterialResult()) {
             const auto action = std::exchange(finishing, 0u);
             beforeEdit.reset();
+            if (*result && bar) observeSavedVisibility(input, savedStyle.visibility);
             if (action == VG_EDIT_VISIBILITY && bar) {
                 bar->notice(!*result ? L"保存失败，已恢复原设置" :
                     savedStyle.visibility ? L"移到工作区底边唤回 · 收起即停采" : L"保持显示");
@@ -916,7 +924,7 @@ int run(HINSTANCE instance, VgHost& host)
     }
     panel.registered = WTSRegisterSessionNotification(panel.input, NOTIFY_FOR_THIS_SESSION) != FALSE;
     if (host.dock) {
-        panel.bar = std::make_unique<dock::Bar>(host, panel.input);
+        panel.bar = std::make_unique<dock::Bar>(host, panel.input, panel.editor);
         if (!panel.bar->create()) return 1;
         panel.listen();
     }

@@ -15,7 +15,9 @@ struct Pending {
 pub(crate) struct Editor {
     store: Store,
     pub saved: Profiles,
-    undo: Option<Profiles>,
+    // Only an optical edit owns the displayed preset. Undoing a visibility
+    // shortcut must not switch a live lens to a different preset.
+    undo: Option<(Profiles, Option<Preset>)>,
     pending: Option<Pending>,
 }
 
@@ -118,7 +120,10 @@ impl Editor {
             sys::VG_EDIT_CANCEL => None,
             sys::VG_EDIT_APPLY | sys::VG_EDIT_VISIBILITY => draft(),
             sys::VG_EDIT_UNDO => match self.undo {
-                Some(previous) => Some(previous),
+                Some((previous, displayed)) => {
+                    request.preset = displayed.unwrap_or(original);
+                    Some(previous)
+                }
                 None => return host.material_finish(event.seq, false),
             },
             _ => return Err(sys::VG_VERSION),
@@ -126,11 +131,7 @@ impl Editor {
         // A failed stage takes the same render path as cancel. The UI waits
         // for restoration of the actual frame before displaying the error.
         let write = next.and_then(|n| self.store.stage(&self.saved, &n).ok().map(|d| (n, d)));
-        if let Some((target, _)) = &write {
-            if event.reason != sys::VG_EDIT_VISIBILITY {
-                request.preset = target.selected;
-            }
-        }
+        if write.is_none() { request.preset = original; }
         self.submit(host, Pending { ticket: event.seq, mode, request, original, reason: event.reason, write })
     }
 
@@ -173,7 +174,8 @@ impl Editor {
         if pending.reason == sys::VG_EDIT_UNDO {
             self.undo = None;
         } else if next != self.saved {
-            self.undo = Some(self.saved);
+            let changed_optics = pending.mode == Mode::Live && pending.reason == sys::VG_EDIT_APPLY;
+            self.undo = Some((self.saved, changed_optics.then_some(pending.original)));
         }
         self.saved = next;
         if let Some(style) = next.dock {

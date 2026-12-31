@@ -19,8 +19,8 @@ enum {
     Title = 2120, GroupA, GroupB, Feedback, Brand, Product, Session, Hint, PresetTag,
     Label = 2130, Reading = 2140, Alignment = 2150, Visibility
 };
-constexpr COLORREF primary = RGB(25, 41, 75), secondary = RGB(69, 89, 124);
-constexpr COLORREF blue = RGB(42, 74, 180), muted = RGB(111, 129, 155);
+constexpr COLORREF primary = palette::text, secondary = RGB(69, 89, 124);
+constexpr COLORREF blue = palette::accent, muted = RGB(111, 129, 155);
 
 // Two sections, six rows on each page. The heading and dividers share
 // these measurements with the native controls and keyboard focus rings.

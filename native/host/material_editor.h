@@ -28,6 +28,7 @@ public:
     bool open(HWND owner, const VgCmd& current, const VgCmd& defaults, const VgDockStyle* dock, bool live);
     void close();
     bool visible() const;
+    HWND handle() const { return window; }
     bool excluded() const;
     bool route(MSG& msg);
     VgCmd value() const { return comparing ? original : draft; }

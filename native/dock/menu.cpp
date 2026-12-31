@@ -1,4 +1,5 @@
 #include "menu.h"
+#include "visuals.h"
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -121,8 +122,15 @@ void Menu::paint()
     SelectObject(dc, GetStockObject(DC_BRUSH));
     SelectObject(dc, GetStockObject(NULL_PEN));
     SetBkMode(dc, TRANSPARENT);
-    SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_MENU) : RGB(21, 30, 52));
+    namespace palette = vitra::visuals::palette;
+    SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_MENU) : palette::mist);
     FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    if (!highContrast) {
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCPenColor(dc, palette::outline);
+        RoundRect(dc, 0, 0, r.right, r.bottom, 4 * pad, 4 * pad);
+        SelectObject(dc, GetStockObject(NULL_PEN));
+    }
     IntersectClipRect(dc, 0, pad, r.right, r.bottom - pad);
     const int offset = list.offset();
     const int first = list.hit(0);
@@ -131,10 +139,11 @@ void Menu::paint()
         const int top = pad + i * list.line - offset;
         RECT text{pad * 2, top, r.right - pad * 2, top + list.line};
         if (i == list.current) {
-            SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_HIGHLIGHT) : RGB(56, 82, 127));
+            SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_HIGHLIGHT) : palette::selection);
             RoundRect(dc, pad, text.top, r.right - pad, text.bottom, 2 * pad, 2 * pad);
         }
-        const auto ink = row.action == Action::Quit ? RGB(255, 179, 178) : RGB(239, 247, 255);
+        const auto ink = row.action == Action::Quit ? palette::destructive :
+                         i == list.current || row.action == Action::MaterialEditor ? palette::accent : palette::text;
         SetTextColor(dc, highContrast ? GetSysColor(i == list.current ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT) : ink);
         DrawTextW(dc, row.text.c_str(), -1, &text,
                   DT_END_ELLIPSIS | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -143,7 +152,7 @@ void Menu::paint()
         const int height = list.shown * list.line;
         const int thumb = std::clamp(height * list.shown / list.count, std::min(height, 2 * pad), height);
         const int y = pad + MulDiv(offset, height - thumb, int(list.scroll.Max()));
-        SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_MENUTEXT) : RGB(148, 203, 242));
+        SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_MENUTEXT) : palette::accent);
         Rectangle(dc, r.right - pad + 1, y, r.right - pad / 2, y + thumb);
     }
     RestoreDC(dc, saved);

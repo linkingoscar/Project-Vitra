@@ -13,6 +13,18 @@ using std::min;
 namespace vitra::visuals {
 using namespace Gdiplus;
 
+// GDI uses COLORREF, while GDI+ brushes take ARGB. Keep the color
+// definition shared between the menu, icon labels and settings surface.
+namespace palette {
+inline constexpr COLORREF text = RGB(25, 41, 75), accent = RGB(42, 74, 180);
+inline constexpr COLORREF mist = RGB(238, 244, 255), selection = RGB(213, 227, 255);
+inline constexpr COLORREF outline = RGB(174, 197, 237), destructive = RGB(164, 40, 58);
+inline Color brush(COLORREF c, BYTE opacity = 255)
+{
+    return Color(opacity, GetRValue(c), GetGValue(c), GetBValue(c));
+}
+}
+
 inline Color ink(unsigned rgb, unsigned opacity = 255)
 {
     return Color((opacity << 24) | rgb);

@@ -236,9 +236,9 @@ void bubble(Graphics& g, int width, int height, float scale, const Art& art)
     const float h = 31 * scale;
     box(g, {x, y+2*scale, w, h}, 11*scale, ink(0x09142d, 50), ink(0x09142d, 73));
     const RectF bounds(x, y, w, h);
-    box(g, bounds, 11*scale, ink(0x263652, 248), ink(0x0b162f, 249));
-    edge(g, bounds, 11*scale, ink(0xcde7ff, 146), scale);
-    const SolidBrush text(ink(0xffffff));
+    box(g, bounds, 11*scale, ink(0xffffff, 247), palette::brush(palette::mist, 239));
+    edge(g, bounds, 11*scale, palette::brush(palette::outline, 214), scale);
+    const SolidBrush text(palette::brush(palette::text));
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     g.DrawString(label, -1, &font, RectF(x+6*scale, y, w-12*scale, h), &format, &text);
 }
