@@ -95,6 +95,10 @@ if(BUILD_TESTING)
     target_link_libraries(vitra_dock_catalog PRIVATE vitra_scene ole32 shell32 uuid dwmapi user32)
     add_test(NAME dock.preview COMMAND vitra_dock_preview)
     add_test(NAME dock.catalog COMMAND vitra_dock_catalog)
+    add_executable(vitra_dock_profile tests/dock_profile.cpp native/dock/catalog.cpp)
+    target_link_libraries(vitra_dock_profile PRIVATE vitra_scene ole32 shell32 uuid dwmapi user32)
+    add_test(NAME dock.profile COMMAND vitra_dock_profile)
+    set_tests_properties(dock.profile PROPERTIES RUN_SERIAL TRUE TIMEOUT 45)
     add_test(NAME dock.window COMMAND vitra_dock_window
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDock.exe"
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
