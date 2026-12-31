@@ -31,6 +31,8 @@
 #define VG_CLOSED 7u
 #define VG_DOCK_CHANGED 8u
 #define VG_DOCK_EDIT 9u
+/* Coalesced wakeup. Read the latest generation via vg_dock_activity. */
+#define VG_DOCK_ACTIVITY 10u
 
 /* 1..8 builtins, 16..55 explicit local bindings, >=256 session-only windows.
    Pin records are copied separately, never embedded in frame snapshots. */

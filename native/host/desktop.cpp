@@ -443,7 +443,7 @@ struct Panel {
         if (condition == value) return;
         condition = value;
         if (value) {
-            if (bar) host.dock->visibility.activity(VG_DOCK_BLOCKED);
+            if (bar) host.activity(VG_DOCK_BLOCKED);
             tucked = false;
             pause(L"已暂停 · 需要重新授权");
         }
@@ -529,7 +529,7 @@ struct Panel {
         ++epoch;
         tucked = false;
         keepVisibleUntil = GetTickCount64() + 1500;
-        host.dock->visibility.activity(VG_DOCK_NEAR);
+        host.activity(VG_DOCK_NEAR);
         revealing = true;
         ShowWindow(input, SW_SHOWNOACTIVATE);
         revealing = false;
@@ -544,14 +544,14 @@ struct Panel {
         if (!bar) return;
         auto& state = host.dock->visibility;
         if (restricted() || prompting || (!tucked && (!IsWindowVisible(input) || IsIconic(input)))) {
-            state.activity(VG_DOCK_BLOCKED);
+            host.activity(VG_DOCK_BLOCKED);
             return;
         }
         if (!tucked && state.saveFailed.exchange(false)) bar->notice(L"隐藏设置仅本次有效");
         const auto mode = state.mode();
         if (mode == VG_DOCK_FLOAT) {
             if (tucked) revealDock();
-            else state.activity(0);
+            else host.activity(0);
             return;
         }
         const auto foreground = GetForegroundWindow();
@@ -567,7 +567,7 @@ struct Panel {
         POINT p{};
         const bool nearby = !dockPointer(input, p) || PtInRect(&zone, relative(p)) ||
             GetTickCount64() < keepVisibleUntil || bar->interacting();
-        const bool retract = state.activity((nearby ? VG_DOCK_NEAR : 0) |
+        const bool retract = host.activity((nearby ? VG_DOCK_NEAR : 0) |
                                             (maximized ? VG_DOCK_MAXIMIZED : 0));
         if (tucked) {
             if (nearby || (mode == VG_DOCK_AVOID && !maximized)) revealDock();

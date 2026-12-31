@@ -18,6 +18,7 @@ constexpr UINT resumeCycle = WM_APP + 42;
 constexpr UINT afterActivation = WM_APP + 43;
 constexpr UINT raiseIcons = WM_APP + 35;
 constexpr UINT indexReady = WM_APP + 37;
+constexpr UINT frameReady = WM_APP + 48;
 constexpr const wchar_t* apps[] = {
     L"文件资源管理器", L"Microsoft Edge", L"记事本", L"计算器", L"画图", L"设置", L"终端", L"任务管理器"
 };
@@ -257,7 +258,7 @@ void Bar::layout(Geometry& g, RECT work, float scale)
         pointerX.reset();
         art.hovered = art.pressed = -1;
         art.focused = std::min(art.focused, n);
-        layout::advance(art, dpi, {}, 0, true);
+        layout::advance(art, dpi, {}, 0, reduced, true);
     }
     g.area = work;
     g.dock = true;
@@ -328,6 +329,8 @@ void Bar::hide(bool keepIcons)
     if (keepIcons) icons.suspend();
     else icons.update({}, 1, GetTickCount64());
     for (auto& tile : art.tiles) tile.icon = {};
+    pageWheel.Reset();
+    clock.Pause();
     animating = false;
     menu.close();
     art.hovered = art.focused = art.pressed = -1;
@@ -372,24 +375,43 @@ int Bar::hit(LPARAM l) const
 DWORD Bar::motionWait(DWORD idleWait)
 {
     if (!animating) return idleWait;
-    // Share the UI wait deadline instead of relying on low priority WM_TIMER
-    // while the pointer is moving. A stationary row requires no frame wakeup.
-    constexpr double interval = 16.0;
+    // A focus or pointer event can be sent while the shell is dispatching
+    // another call. Start the worker only after returning to the UI pump.
+    if (!reduced && !clockFailed && !clock.Running() && !stopping && IsWindowVisible(input)) {
+        try { clock.Start(input, frameReady); }
+        catch (const std::system_error&) {
+            clock.Pause();
+            clockFailed = true;
+        }
+    }
+    // Lume queues one frame per display refresh. Only use a timer to recover
+    // from a stalled output or if the worker could not start.
+    const double interval = reduced ? 0. : clock.Running() ? 50. : 16.;
     const auto now = lume::platform::windows::AnimationSeconds();
     const double elapsed = (now - frame) * 1000.;
     if (elapsed < interval) return std::min(idleWait, DWORD(std::ceil(interval - elapsed)));
-    animating = layout::advance(art, dpi, pointerX, elapsed, reduced);
-    frame = now;
-    if (art.motionChanged) draw();
+    stepMotion(now);
     if (!animating) return idleWait;
     const auto cost = (lume::platform::windows::AnimationSeconds() - now) * 1000.;
     return std::min(idleWait, DWORD(std::max(1., std::ceil(interval - cost))));
 }
 
+void Bar::stepMotion(double now)
+{
+    animating = layout::advance(art, dpi, pointerX, (now - frame) * 1000., reduced);
+    frame = now;
+    if (!animating) clock.Pause();
+    if (art.motionChanged) draw();
+}
+
 void Bar::motionPreference()
 {
     BOOL enabled{};
-    reduced = !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled;
+    const bool next = !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled;
+    if (next == reduced) return;
+    reduced = next;
+    if (reduced) clock.Pause();
+    if (!art.tiles.empty() && IsWindowVisible(input)) scheduleMotion();
 }
 
 void Bar::scheduleMotion()
@@ -401,7 +423,7 @@ void Bar::scheduleMotion()
 
 void Bar::target(int hover, int focus, std::optional<double> pointer)
 {
-    if (hover < 0 || hover >= count() || (art.pressed >= 0 && art.pressed != hover)) pointer.reset();
+    if (reduced || hover < 0 || hover >= count() || (art.pressed >= 0 && art.pressed != hover)) pointer.reset();
     if (art.hovered == hover && art.focused == focus && pointerX == pointer) return;
     art.hovered = hover;
     art.focused = focus;
@@ -593,6 +615,7 @@ void Bar::perform(Row row)
     case Action::Visibility: {
         auto& visibility = host.dock->visibility;
         visibility.select(visibility.mode() == row.value ? VG_DOCK_FLOAT : uint32_t(row.value));
+        host.visibilityChanged();
         notice(visibility.mode() ? L"移到工作区底边唤回 · 收起即停采" : L"保持显示");
         break;
     }
@@ -677,6 +700,18 @@ void Bar::choose(int index, bool context, bool retry)
 
 std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactive)
 {
+    // Frame consumption and software-paint limit adapted from Lume Desktop
+    // 1883ecf, dock_window.cpp. A delayed message cannot restart motion.
+    if (msg == frameReady) {
+        clock.Consumed();
+        if (!animating || !interactive || stopping || !IsWindowVisible(input)) {
+            clock.Pause();
+            return 0;
+        }
+        const auto now = lume::platform::windows::AnimationSeconds();
+        if (now - frame >= 1. / 90.) stepMotion(now);
+        return 0;
+    }
     // Coalesce previously posted show/page requests until release. Display
     // changes and session restrictions still cancel a drag immediately.
     if (msg == relayout && art.pressed >= 0) {
@@ -752,6 +787,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return 0;
     case WM_DESTROY:
+        clock.Pause();
         organizer.cancel();
         stopping = true;
         icons.stop();
@@ -770,7 +806,10 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         target(hit(l), -1, GET_X_LPARAM(l));
         return 0;
     }
-    case WM_MOUSELEAVE: target(-1, art.focused); return 0;
+    case WM_MOUSELEAVE:
+        pageWheel.Reset();
+        target(-1, art.focused);
+        return 0;
     case WM_LBUTTONDBLCLK: {
         const int index = hit(l);
         if (index < 0 || index >= count() || art.tiles[index].count < 2) return 0;
@@ -811,7 +850,10 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         }
         return 0;
     case WM_RBUTTONUP: choose(hit(l), true); return 0;
-    case WM_MOUSEWHEEL: page(GET_WHEEL_DELTA_WPARAM(w) < 0 ? 1 : -1); return 0;
+    case WM_MOUSEWHEEL:
+        if (const int turns = pageWheel.Add(L"dock", GET_WHEEL_DELTA_WPARAM(w)))
+            page(turns < 0 ? 1 : -1);
+        return 0;
     case WM_KILLFOCUS: target(art.hovered, -1, pointerX); break;
     case WM_KEYDOWN: {
         pending.reset();

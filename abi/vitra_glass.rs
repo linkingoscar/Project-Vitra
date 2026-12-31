@@ -29,6 +29,7 @@ pub const VG_INTENT: u32 = 6;
 pub const VG_CLOSED: u32 = 7;
 pub const VG_DOCK_CHANGED: u32 = 8;
 pub const VG_DOCK_EDIT: u32 = 9;
+pub const VG_DOCK_ACTIVITY: u32 = 10;
 
 pub const VG_DOCK_VERSION: u32 = 0x0003_0000;
 pub const VG_DOCK_ROLLBACK: u32 = 1;

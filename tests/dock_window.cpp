@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <source_location>
 #include <stdexcept>
 #include <string>
 
@@ -59,10 +60,16 @@ void excluded(HWND window)
         require(affinity == WDA_EXCLUDEFROMCAPTURE, "Dock layer not excluded");
 }
 
-void send(HWND window, UINT message, WPARAM w, LPARAM l)
+void send(HWND window, UINT message, WPARAM w, LPARAM l,
+          const std::source_location site = std::source_location::current())
 {
-    require(SendMessageTimeoutW(window, message, w, l, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, nullptr) != 0,
-            "Dock message timed out");
+    SetLastError(ERROR_SUCCESS);
+    if (!SendMessageTimeoutW(window, message, w, l, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, nullptr)) {
+        const auto error = GetLastError();
+        std::fprintf(stderr, "Dock message 0x%04x at line %u failed, Win32=%lu\n", message,
+                     unsigned(site.line()), error);
+        throw std::runtime_error("Dock message timed out");
+    }
 }
 
 void queueSettings(HWND panel)
@@ -245,11 +252,15 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
     const int height = bar.bottom - bar.top;
     const int first = MulDiv(47, height, 80);
     const LPARAM point = MAKELPARAM(first, height / 2);
-    send(panel, WM_MOUSEMOVE, 0, point);
-    send(panel, WM_RBUTTONUP, 0, point);
+    // Queue the hover and context click behind the first scan. A direct
+    // cross-process send could re-enter the shell enumeration from choose().
+    require(PostMessageW(panel, WM_MOUSEMOVE, 0, point) &&
+            PostMessageW(panel, WM_RBUTTONUP, 0, point), "could not queue application menu");
     HWND menu{};
-    waitFor(child.hProcess, [&] { return (menu = visible(pid, L"VitraDockMenu")) != nullptr; },
-            "application menu did not appear");
+    waitFor(child.hProcess, [&] {
+        menu = visible(pid, L"VitraDockMenu");
+        return readyMenu(menu, panel);
+    }, "application menu did not appear");
     const auto popup = bounds(menu);
     const int anchor = bounds(panel).left + first;
     require(GetWindow(menu, GW_OWNER) == panel && contains(work, popup) &&
@@ -259,9 +270,9 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
     send(menu, WM_KEYDOWN, VK_DOWN, 0);
     send(menu, WM_KEYDOWN, VK_ESCAPE, 0);
     waitFor(child.hProcess, [&] { return !visible(pid, L"VitraDockMenu"); }, "Escape left menu open");
-    send(panel, WM_KEYDOWN, VK_HOME, 0);
-    send(panel, WM_KEYDOWN, VK_APPS, 0);
-    waitFor(child.hProcess, [&] { return visible(pid, L"VitraDockMenu") == menu; },
+    require(PostMessageW(panel, WM_KEYDOWN, VK_HOME, 0) &&
+            PostMessageW(panel, WM_KEYDOWN, VK_APPS, 0), "could not queue keyboard menu");
+    waitFor(child.hProcess, [&] { return visible(pid, L"VitraDockMenu") == menu && readyMenu(menu, panel); },
             "keyboard did not reopen application menu");
     send(menu, WM_KEYDOWN, VK_ESCAPE, 0);
     send(panel, WM_KEYDOWN, VK_ESCAPE, 0);
@@ -397,6 +408,7 @@ void run(const wchar_t* path, bool synthetic)
 
 int wmain(int argc, wchar_t** argv)
 {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc != 3) return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {

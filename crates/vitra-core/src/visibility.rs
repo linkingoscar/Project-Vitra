@@ -38,6 +38,17 @@ pub struct Visibility {
 }
 
 impl Visibility {
+    /// Earliest instant a stationary pointer can allow retraction. Changes in
+    /// activity wake the controller separately, without a periodic timer.
+    pub fn deadline(&self, mode: Mode, activity: &Activity, delay: Duration) -> Option<Duration> {
+        let slides = mode == Mode::AutoHide || (mode == Mode::AvoidMaximized && activity.maximized_here);
+        if !slides || activity.blocked || activity.fullscreen || activity.near_or_interacting {
+            return None;
+        }
+        let away = self.last_near.map_or(Duration::ZERO, |t| t.saturating_add(delay));
+        Some(away.max(self.peek_until))
+    }
+
     /// Request brief attention. Repeated requests can only extend the deadline.
     pub fn peek(&mut self, mode: Mode, activity: &Activity, now: Duration, duration: Duration) {
         if mode == Mode::AutoHide && !activity.blocked && !activity.fullscreen {
@@ -54,15 +65,13 @@ impl Visibility {
         if mode != Mode::AutoHide {
             self.peek_until = Duration::ZERO;
         }
-        let slides = mode == Mode::AutoHide || (mode == Mode::AvoidMaximized && activity.maximized_here);
         if activity.near_or_interacting {
             self.last_near = Some(now);
         }
-        let lingering = self.last_near.and_then(|t| now.checked_sub(t)).is_some_and(|age| age < delay);
-        if !slides || activity.near_or_interacting || lingering || now < self.peek_until {
-            Decision::Show
-        } else {
+        if self.deadline(mode, activity, delay).is_some_and(|t| t <= now) {
             Decision::Retract
+        } else {
+            Decision::Show
         }
     }
 }
@@ -100,6 +109,24 @@ pub fn strip(bounds: Rect, edge: Edge, thickness: i32) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_eligible_away_sample_needs_a_deadline() {
+        let mut policy = Visibility::default();
+        let mut a = Activity { near_or_interacting: true, ..Activity::default() };
+        let ms = Duration::from_millis;
+        let mode = Mode::AutoHide;
+        policy.decide(mode, &a, ms(10), ms(850));
+        assert_eq!(policy.deadline(mode, &a, ms(850)), None);
+        a.near_or_interacting = false;
+        assert_eq!(policy.deadline(mode, &a, ms(850)), Some(ms(860)));
+        assert_eq!(policy.decide(mode, &a, ms(859), ms(850)), Decision::Show);
+        assert_eq!(policy.decide(mode, &a, ms(860), ms(850)), Decision::Retract);
+        assert_eq!(policy.deadline(Mode::AvoidMaximized, &a, ms(850)), None);
+        assert_eq!(policy.deadline(Mode::Floating, &a, ms(850)), None);
+        a.blocked = true;
+        assert_eq!(policy.deadline(mode, &a, ms(850)), None);
+    }
 
     #[test]
     fn suppression_clears_attention_and_interaction() {

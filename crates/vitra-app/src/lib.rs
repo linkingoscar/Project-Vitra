@@ -51,17 +51,24 @@ fn mode(event: sys::VgEvent) -> Mode {
 fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Result<(), i32> {
     let mut controller = Controller::new(solid);
     let mut visibility = dock.as_ref().map(|d| dock::autohide::AutoHide::start(d, host)).transpose()?;
+    let mut retry = false;
     loop {
+        // The native host wakes this wait for state, input, responses and
+        // shutdown. Keep a slow watchdog and bound retries under backpressure.
+        let wait = visibility.as_ref().and_then(|v| v.wait_ms()).unwrap_or(5_000);
+        let wait = if retry { wait.min(200) } else { wait };
+        retry = false;
         // Receipts can arrive before the corresponding state. Drain queued
         // notifications before deciding what the most recent user choice means.
         for i in 0..32 {
-            let event = match host.poll(if i == 0 { 200 } else { 0 }) {
+            let event = match host.poll(if i == 0 { wait } else { 0 }) {
                 Ok(Some(event)) => event,
                 Ok(None) => break,
                 Err(sys::VG_CLOSING) => return Ok(()),
                 Err(code) => return Err(code),
             };
             match event.kind {
+                sys::VG_DOCK_ACTIVITY if visibility.is_some() => {} // Read the latest sample after draining.
                 sys::VG_DOCK_CHANGED | sys::VG_DOCK_EDIT => {
                     let model = dock.as_mut().ok_or(sys::VG_VERSION)?;
                     let edit = (event.kind == sys::VG_DOCK_EDIT).then_some(event.reason);
@@ -99,7 +106,7 @@ fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Res
         if let Some(request) = controller.command() {
             match host.submit(encode(request)?) {
                 Ok(()) => controller.accepted(),
-                Err(sys::VG_BUSY) => {} // Keep only the latest choice until capacity returns.
+                Err(sys::VG_BUSY) => retry = true,
                 Err(sys::VG_EXPIRED) => controller.expired(),
                 Err(sys::VG_CLOSING) => return Ok(()),
                 Err(code) => return Err(code),

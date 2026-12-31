@@ -96,6 +96,7 @@ if(BUILD_TESTING)
         add_test(NAME modules.${module} COMMAND vitra_modules_${module})
         set_tests_properties(modules.${module} PROPERTIES TIMEOUT 30)
     endforeach()
+    target_link_libraries(vitra_modules_lume PRIVATE dwmapi)
     # Keep the independently compiled C/C++ layout assertions.
     enable_language(C)
     configure_file(tests/abi_layout.c abi_layout_cpp.cpp COPYONLY)

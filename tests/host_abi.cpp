@@ -107,6 +107,17 @@ void visibilityProtocol()
             vg_dock_visibility_reply(&host, vg_dock_activity(&host), 1, 0) == VG_OK &&
             !ui.activity(VG_DOCK_BLOCKED), "blocked Dock accepted retraction");
     std::puts("Dock visibility ABI: modes, interaction and generation checks passed");
+    VgEvent event{sizeof(VgEvent)};
+    host.activity(VG_DOCK_NEAR);
+    host.activity(0);
+    require(host.poll(0, event) == VG_OK && event.kind == VG_DOCK_ACTIVITY &&
+            host.poll(0, event) == VG_TIMEOUT, "activity transitions did not coalesce");
+    for (int i = 0; i != 50; ++i) host.activity(0);
+    require(host.poll(0, event) == VG_TIMEOUT, "idle visibility woke the controller");
+    host.visibilityChanged();
+    require(host.poll(0, event) == VG_OK && event.kind == VG_DOCK_ACTIVITY,
+            "mode selection did not wake the controller");
+    std::puts("Dock activity: coalesced transitions, unchanged samples=50 idle events=0");
 }
 
 HWND ownWindow(const wchar_t* type)

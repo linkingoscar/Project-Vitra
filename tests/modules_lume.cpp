@@ -1,5 +1,6 @@
-// Exercise upstream geometry with synthetic values, without opening windows.
+// Exercise upstream geometry and frame pacing. No visible UI or capture.
 #include "lume_dock.h"
+#include "lume_frame_clock.h"
 #include "lume_dock_spring.h"
 #include "lume_island_shape.h"
 #include "lume_snap_geometry.h"
@@ -10,6 +11,40 @@ namespace {
 void require(bool value, const char* reason)
 {
     if (!value) throw std::runtime_error(reason);
+}
+
+void testClock()
+{
+    struct Target {
+        HWND window{};
+        ~Target() { if (window) DestroyWindow(window); }
+    } target{CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
+                             GetModuleHandleW(nullptr), nullptr)};
+    require(target.window != nullptr, "missing private frame target");
+    constexpr UINT tick = WM_APP + 48;
+    lume::platform::windows::FrameClock clock;
+    const auto next = [&] {
+        MSG msg{};
+        const auto until = GetTickCount64() + 3000;
+        while (!PeekMessageW(&msg, target.window, tick, tick, PM_REMOVE)) {
+            require(GetTickCount64() < until, "missing frame signal");
+            Sleep(1);
+        }
+    };
+    require(!clock.Running(), "started polling at rest");
+    clock.Start(target.window, tick);
+    next();
+    Sleep(75);
+    MSG extra{};
+    require(!PeekMessageW(&extra, target.window, tick, tick, PM_REMOVE), "frame queue grew during a stall");
+    clock.Consumed();
+    next();
+    clock.Pause();
+    require(!clock.Running(), "frame clock stayed active");
+    clock.Start(target.window, tick);
+    next();
+    clock.Pause();
+    std::puts("Dock frame clock: coalescing, pause and restart passed");
 }
 
 void testIsland()
@@ -90,6 +125,7 @@ int main()
         testSnap();
         testSpring();
         testDock();
+        testClock();
         std::puts("Lume modules: island, snapping, spring, popup and summon edge passed");
         return 0;
     } catch (const std::exception& e) {

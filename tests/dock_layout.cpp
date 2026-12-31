@@ -34,7 +34,7 @@ void placement(float dpi)
     const auto layer = layout::overlayHeight(dpi);
     for (int i = 0; i <= p.count; ++i) {
         art.focused = i;
-        check(!layout::advance(art, dpi, std::nullopt, 0, true), "reduced motion kept timer running");
+        check(!layout::advance(art, dpi, std::nullopt, 0, false, true), "initial layout kept timer running");
         const auto anchor = layout::menuAnchor(r, i, art, dpi);
         const LONG x = anchor.x - r.left;
         check(std::abs(x - layout::centerX(i, p.count, w, dpi)) <= 1 &&
@@ -58,7 +58,7 @@ void placement(float dpi)
     art.focused = -1;
     for (LONG px = std::lround(11 * dpi); px < w - 11 * dpi; ++px) {
         art.hovered = layout::hit({px, h / 2}, art, dpi);
-        check(!layout::advance(art, dpi, px, 16, true), "reduced motion failed to settle");
+        check(!layout::advance(art, dpi, px, 16, false, true), "snapped wave failed to settle");
         LONG previous = 0;
         for (int i = 0; i <= p.count; ++i) {
             const auto tile = tileRect(i, w, h, dpi, art);
@@ -106,18 +106,18 @@ void animation()
     Art art;
     art.tiles.resize(4);
     art.hovered = 1;
-    layout::advance(art, 1, 109, 0, true);
+    layout::advance(art, 1, 109, 0, false, true);
     const auto peak = art.row.tiles()[1].size;
     const auto neighbour = art.row.tiles()[2].size;
     check(layout::hit({135, 41}, art, 1) == 1, "test did not remain in one slot");
-    layout::advance(art, 1, 135, 16, true);
+    layout::advance(art, 1, 135, 16, false, true);
     check(art.row.tiles()[1].size < peak && art.row.tiles()[2].size > neighbour,
           "moving within one slot did not change the wave");
-    layout::advance(art, 1, 140, 16, true);
+    layout::advance(art, 1, 140, 16, false, true);
     check(std::abs(art.row.tiles()[1].size - art.row.tiles()[2].size) < .00001,
           "wave jumped at the midpoint");
-    layout::setPressed(art, 1, true);
-    check(!layout::advance(art, 1, 140, 16, true) && art.row.tiles()[1].size > layout::iconSize &&
+    layout::setPressed(art, 1, false);
+    check(!layout::advance(art, 1, 140, 16, false, true) && art.row.tiles()[1].size > layout::iconSize &&
           art.row.tiles()[2].size > layout::iconSize, "a click collapsed the wave before dragging");
     art.hovered = 2;
     check(!layout::advance(art, 1, 140, 0, false), "drag kept timer running");
@@ -207,19 +207,63 @@ void springs(double hz)
     check(layout::advance(art, dpi, {}, 1, false) && art.menuZoom.value < falling,
           "reversing V discarded velocity");
     layout::setPressed(art, count, false);
-    check(!layout::advance(art, dpi, {}, 0, true) && art.menuZoom.value == 1 &&
+    check(!layout::advance(art, dpi, {}, 0, true) && art.menuZoom.value == 0 &&
           art.pressDepth.value == 1 && art.menuZoom.velocity == 0 && art.pressDepth.velocity == 0,
           "reduced motion left a spring running");
     layout::setPressed(art, -1, true);
-    check(side(count) == 66 && art.released < 0, "reduced release deferred");
+    check(side(count) == 54 && art.released < 0, "reduced release deferred");
     art.resetMotion();
     check(art.menuZoom.value == 0 && art.pressDepth.value == 0, "page retained animation state");
+}
+
+void reducedMotion(float dpi)
+{
+    Art art;
+    constexpr int count = 3;
+    art.tiles.resize(count);
+    const int width = std::lround((layout::ends + count * layout::pitch) * dpi);
+    const int height = layout::overlayHeight(dpi);
+    const auto bounds = [&](int index) { return tileRect(index, width, height, dpi, art); };
+    layout::advance(art, dpi, {}, 0, true);
+    RECT rest[count + 1]{};
+    for (int i = 0; i <= count; ++i) rest[i] = bounds(i);
+    for (int hot : {1, count}) {
+        for (bool keyboard : {false, true}) {
+            art.hovered = keyboard ? -1 : hot;
+            art.focused = keyboard ? hot : -1;
+            const auto x = layout::centerX(hot, count, width, dpi);
+            // Toggling the system preference also clears an already settled zoom.
+            layout::advance(art, dpi, x, 0, false, true);
+            const auto zoomed = bounds(hot);
+            check(!EqualRect(&zoomed, &rest[hot]), "normal motion lost magnification");
+            check(!layout::advance(art, dpi, x, 0, true) && art.motionChanged,
+                  "reduced motion did not clear previous zoom immediately");
+            for (int i = 0; i <= count; ++i) {
+                const auto tile = bounds(i);
+                check(EqualRect(&tile, &rest[i]), "reduced motion moved an icon");
+            }
+            check(!layout::advance(art, dpi, x + 1, 16, true) && !art.motionChanged &&
+                  art.focused == (keyboard ? hot : -1) && art.hovered == (keyboard ? -1 : hot),
+                  "static pointer kept requesting frames or lost focus");
+            layout::setPressed(art, hot, true);
+            const auto down = bounds(hot);
+            check(!EqualRect(&down, &rest[hot]) && !layout::advance(art, dpi, x, 16, true),
+                  "reduced press feedback missing or animated");
+            layout::setPressed(art, -1, true);
+            const auto up = bounds(hot);
+            check(EqualRect(&up, &rest[hot]) && art.released == -1 &&
+                  !layout::advance(art, dpi, x, 16, true), "reduced release rebounded");
+        }
+    }
 }
 } // namespace
 
 int main()
 {
-    for (float dpi : {1.f, 1.25f, 1.5f, 2.f}) placement(dpi);
+    for (float dpi : {1.f, 1.25f, 1.5f, 2.f}) {
+        placement(dpi);
+        reducedMotion(dpi);
+    }
     paging();
     animation();
     for (const double hz : {30., 60., 120., 144., 240.}) springs(hz);
