@@ -52,15 +52,16 @@ Image draw(Lens& lens, const Geometry& g, Material material, const LastFrame& ca
     return readPixels(lens.gpu(), lens.offscreen());
 }
 
-Geometry page(RECT work, float dpi, int apps)
+Geometry page(RECT work, float dpi, int apps, VgDockStyle style = VG_DOCK_STYLE_DEFAULT)
 {
-    const auto layout = dock::layout::place(work, dpi, apps, 0);
+    const auto layout = dock::layout::place(work, dpi, apps, 0, dock::DockMetrics{style});
     Geometry g;
     g.dock = true;
     g.area = work;
     g.panel = layout.panel;
     g.radiusDip = 27;
     g.scale = layout.dpi;
+    g.workScale = dpi;
     return g;
 }
 
@@ -110,6 +111,15 @@ Stats exercise(Lens& lens, SIZE size, float dpi, LONG taskbar)
     const VgCopyPlan outside{1, 0, {}};
     const auto reference = full.copy(gpu, pool.get());
     const auto seed = cache.copy(gpu, pool.get(), strip, outside);
+    // No second source frame: slide to either extreme, grow and shrink the row.
+    for (VgDockStyle style : {VgDockStyle{1, 64, 28, 48, 100, 0}, VgDockStyle{2, 32, 8, 4, 0, 0}}) {
+        auto changed = page(work, dpi, 6, style);
+        const auto region = captureArea(changed, size);
+        require(EqualRect(&strip, &region.storage) && cache.covers(region.view) &&
+                draw(lens, changed, Material::Clear, cache) == draw(lens, changed, Material::Clear, full),
+                "Dock settings preview escaped the cropped cache on a static desktop");
+    }
+    std::puts("Dock settings: static frame covers extreme icon sizes, gaps and alignments");
     require(reference.pixels == pixels(screen) && seed.pixels == pixels(strip) && seed.redraw &&
             cache.get() && cache.get() != pool.get() && cache.origin().x == 0 && cache.origin().y == strip.top &&
             cache.covers(expanded.view) && !cache.covers(screen), "incomplete initial snapshot");

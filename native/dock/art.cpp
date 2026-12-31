@@ -1,64 +1,13 @@
 #include "art.h"
 #include "layout.h"
+#include "visuals.h"
 
-#include <algorithm>
 #include <cmath>
-#include <objidl.h>
-
-// Some Windows SDK versions use unqualified min/max inside GDI+ headers.
-using std::max;
-using std::min;
-#include <gdiplus.h>
 
 namespace vitra::dock {
 namespace {
 using namespace Gdiplus;
-
-Color ink(unsigned rgb, unsigned opacity = 255)
-{
-    return Color((opacity << 24) | rgb);
-}
-
-void roundPath(GraphicsPath& path, RectF r, float radius)
-{
-    const float d = std::min({radius * 2, r.Width, r.Height});
-    const float x = r.GetRight() - d, y = r.GetBottom() - d;
-    path.AddArc(RectF(r.X, r.Y, d, d), 180, 90);
-    path.AddArc(RectF(x, r.Y, d, d), 270, 90);
-    path.AddArc(RectF(x, y, d, d), 0, 90);
-    path.AddArc(RectF(r.X, y, d, d), 90, 90);
-    path.CloseFigure();
-}
-
-void box(Graphics& g, RectF r, float radius, Color top, Color bottom)
-{
-    GraphicsPath shape;
-    roundPath(shape, r, radius);
-    LinearGradientBrush brush(PointF(r.X, r.Y - 1), PointF(r.X + r.Width * 0.23f, r.GetBottom() + 1), top, bottom);
-    brush.SetWrapMode(WrapModeTileFlipXY);
-    g.FillPath(&brush, &shape);
-}
-
-void edge(Graphics& g, RectF r, float radius, Color color, float weight)
-{
-    GraphicsPath shape;
-    roundPath(shape, r, radius);
-    Pen pen(color, weight);
-    g.DrawPath(&pen, &shape);
-}
-
-void disc(Graphics& g, float x, float y, float radius, Color color)
-{
-    SolidBrush brush(color);
-    g.FillEllipse(&brush, RectF(x - radius, y - radius, radius * 2, radius * 2));
-}
-
-void line(Graphics& g, float x, float y, float u, float v, float weight, Color color)
-{
-    Pen pen(color, weight);
-    pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
-    g.DrawLine(&pen, x, y, u, v);
-}
+using namespace vitra::visuals;
 
 // Each built-in pictogram has its own silhouette on a 48-unit design grid.
 void folder(Graphics& g)
@@ -283,13 +232,13 @@ void bubble(Graphics& g, int width, int height, float scale, const Art& art)
     const float w = std::min({std::ceil(measured.Width + 22*scale), 320*scale, width - margin*2});
     if (w <= 0) return;
     const float x = std::clamp(anchor - w*0.5f, margin, std::max(margin, width - w - margin));
-    const float y = height - (notice ? 132 : 135)*scale;
+    const float y = height - (art.metrics.body() + (notice ? 52 : 55)) * scale;
     const float h = 31 * scale;
     box(g, {x, y+2*scale, w, h}, 11*scale, ink(0x09142d, 50), ink(0x09142d, 73));
     const RectF bounds(x, y, w, h);
-    box(g, bounds, 11*scale, ink(0x263652, 248), ink(0x0b162f, 249));
-    edge(g, bounds, 11*scale, ink(0xcde7ff, 146), scale);
-    const SolidBrush text(ink(0xffffff));
+    box(g, bounds, 11*scale, ink(0xffffff, 247), palette::brush(palette::mist, 239));
+    edge(g, bounds, 11*scale, palette::brush(palette::outline, 214), scale);
+    const SolidBrush text(palette::brush(palette::text));
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     g.DrawString(label, -1, &font, RectF(x+6*scale, y, w-12*scale, h), &format, &text);
 }
@@ -299,9 +248,10 @@ RECT tileRect(int index, int width, int height, float scale, const Art& art)
 {
     const int count = int(art.tiles.size());
     if (index < 0 || index > count || !std::isfinite(scale) || scale <= 0) return {};
-    double cx = layout::centerX(index, count, width, scale);
-    double cy = height - layout::baseline * scale;
-    double size = layout::iconSize;
+    const auto& m = art.metrics;
+    double cx = layout::centerX(index, count, width, scale, m);
+    double cy = height - m.baseline() * scale;
+    double size = m.icon;
     const auto row = art.row.tiles();
     if (index == count) {
         size = 36 + 8 * art.menuZoom.value;
@@ -310,7 +260,7 @@ RECT tileRect(int index, int width, int height, float scale, const Art& art)
         const auto& tile = row[index];
         size = tile.size;
         cx = (tile.left + size * .5) * scale;
-        cy = height + (tile.top + size * .5 - layout::body) * scale;
+        cy = height + (tile.top + size * .5 - m.body()) * scale;
     }
     // Keep the hit target and wave intact. The press follows the moving tile
     // in the reorder preview, then rebounds on its own slot after a click.
@@ -335,8 +285,8 @@ void Art::trackPixels(float dpi)
     previous.hovered = hovered;
     previous.focused = focused;
     previous.pressed = pressed;
-    const int width = std::lround((layout::ends + layout::pitch * count) * dpi);
-    const auto height = layout::overlayHeight(dpi);
+    const int width = std::lround((layout::ends + metrics.pitch() * count) * dpi);
+    const auto height = layout::overlayHeight(dpi, metrics);
     for (int i = 0; i <= count; ++i) {
         const auto next = tileRect(i, width, height, dpi, *this);
         auto& prior = previous.bounds[i];
@@ -355,7 +305,7 @@ void paintArt(void* pixels, int width, int height, float scale, const Art& art)
     g.SetPageUnit(UnitPixel);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-    const float x = width - layout::dividerInset * scale, y = height - layout::baseline * scale;
+    const float x = width - layout::dividerInset * scale, y = height - art.metrics.baseline() * scale;
     line(g, x, y-19*scale, x, y+19*scale, 2*scale, ink(0x0a1838, 89));
     line(g, x+scale, y-19*scale, x+scale, y+19*scale, scale, ink(0xffffff, 158));
     for (int i = 0; i <= int(art.tiles.size()); ++i)

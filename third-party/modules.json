@@ -114,6 +114,27 @@
         "adapted": [
           "crates/vitra-app/src/materials.rs"
         ]
+      },
+      {
+        "source": "src/config/codec.rs",
+        "blob": "24b4a5b5716de22c5f8a53c07a9004dde0fe057d",
+        "adapted": [
+          "crates/vitra-app/src/materials.rs"
+        ]
+      },
+      {
+        "source": "src/dock/layout.rs",
+        "blob": "0c8d947f06e4cfbe9bf1ef2477daad7af752468c",
+        "adapted": [
+          "native/dock/layout.h"
+        ]
+      },
+      {
+        "source": "src/dock/preferences.rs",
+        "blob": "00edfc517c92be18ca453e1d32b1a74b79cbdd4c",
+        "adapted": [
+          "native/dock/bar.cpp"
+        ]
       }
     ]
   },
@@ -227,6 +248,36 @@
         "blob": "23830b8187b43b95959551d9302251b5c5f4ac1e",
         "adapted": [
           "native/capture/material_apartment.h"
+        ]
+      },
+      {
+        "source": "native-rebuild/apps/settings-shell/dock/dock_page.cpp",
+        "blob": "09d37965d3880655dbfa9236fcd09961298b45a9",
+        "adapted": [
+          "native/host/material_editor.cpp"
+        ]
+      },
+      {
+        "source": "native-rebuild/apps/settings-shell/ui/navigation.h",
+        "blob": "306b387a27e21272360b89ff634112b86723508b",
+        "adapted": [
+          "native/host/material_editor.cpp"
+        ]
+      },
+      {
+        "source": "native-rebuild/apps/settings-shell/ui/settings_rows.cpp",
+        "blob": "8e8d61051ae9c400c83a5e983f1e9970c1787e0d",
+        "adapted": [
+          "native/host/material_editor.cpp",
+          "native/host/settings_paint.h"
+        ]
+      },
+      {
+        "source": "native-rebuild/apps/settings-shell/ui/settings_canvas.cpp",
+        "blob": "78f3e7d48dec0535be1bd566a6e7e17594c2d1ec",
+        "adapted": [
+          "native/host/material_editor.cpp",
+          "native/host/settings_paint.h"
         ]
       }
     ]

@@ -35,6 +35,19 @@ pub const VG_EDIT_PREVIEW: u32 = 1;
 pub const VG_EDIT_APPLY: u32 = 2;
 pub const VG_EDIT_CANCEL: u32 = 3;
 pub const VG_EDIT_UNDO: u32 = 4;
+pub const VG_EDIT_VISIBILITY: u32 = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VgDockStyle {
+    pub alignment: u32,
+    pub icon_dip: u32,
+    pub spacing: u32,
+    pub margin: u32,
+    pub intensity: u32,
+    pub visibility: u32,
+}
+const _: () = assert!(std::mem::size_of::<VgDockStyle>() == 24);
 
 pub const VG_DOCK_VERSION: u32 = 0x0003_0000;
 pub const VG_DOCK_ROLLBACK: u32 = 1;
@@ -189,6 +202,9 @@ unsafe extern "C" {
     pub fn vg_material_defaults(h: *mut VgHost, clear: *const VgCmd, frost: *const VgCmd) -> i32;
     pub fn vg_material_read(h: *mut VgHost, ticket: u64, out: *mut VgCmd) -> i32;
     pub fn vg_material_finish(h: *mut VgHost, ticket: u64, success: u32) -> i32;
+    pub fn vg_settings_read(h: *mut VgHost, ticket: u64, out: *mut VgCmd, style: *mut VgDockStyle) -> i32;
+    pub fn vg_settings_submit(h: *mut VgHost, cmd: *const VgCmd, style: *const VgDockStyle) -> i32;
+    pub fn vg_dock_style(h: *mut VgHost, saved: *const VgDockStyle) -> i32;
     pub fn vg_poll(h: *mut VgHost, timeout_ms: u32, out: *mut VgEvent) -> i32;
     pub fn vg_stop(h: *mut VgHost, timeout_ms: u32) -> i32;
     pub fn vg_destroy(h: *mut *mut VgHost) -> i32;

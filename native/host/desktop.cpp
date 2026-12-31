@@ -1,4 +1,5 @@
 #include "desktop_chrome.h"
+#include "desktop_apartment.h"
 #include "desktop_prompt.h"
 #include "desktop_session.h"
 #include "host.h"
@@ -87,6 +88,9 @@ struct Panel {
     SIZE current{};
     DesktopView view{};
     MaterialEditor editor;
+    VgDockStyle savedStyle = VG_DOCK_STYLE_DEFAULT;
+    VgDockStyle shownStyle = VG_DOCK_STYLE_DEFAULT;
+    std::optional<VgCmd> beforeEdit;
     uint32_t finishing{};
     std::unique_ptr<dock::Bar> bar;
     dock::WindowEvents events;
@@ -133,7 +137,7 @@ struct Panel {
         return g.hit(p);
     }
 
-    void place()
+    bool place()
     {
         auto& g = view.geometry;
         const auto p = g.panel;
@@ -141,16 +145,22 @@ struct Panel {
         const bool resized = current.cx != width(p) || current.cy != height(p);
         current = {width(p), height(p)};
         constexpr UINT flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
-        SetWindowPos(input, nullptr, p.left + screen.left, p.top + screen.top, current.cx, current.cy, flags);
+        if (!SetWindowPos(input, nullptr, p.left + screen.left, p.top + screen.top, current.cx, current.cy, flags))
+            return false;
         if (resized) {
             auto region = panelRegion(g);
-            if (region && !SetWindowRgn(input, region, TRUE)) DeleteObject(region);
+            if (!region) return false;
+            if (!SetWindowRgn(input, region, TRUE)) {
+                DeleteObject(region);
+                return false;
+            }
         }
-        if (visual)
-            SetWindowPos(visual, nullptr, r.left + screen.left, r.top + screen.top, width(r), height(r), flags);
+        if (visual && !SetWindowPos(visual, nullptr, r.left + screen.left, r.top + screen.top, width(r), height(r), flags))
+            return false;
+        if (bar && IsWindowVisible(input) && !blocked() && !bar->show()) return false;
         if (session && !session->cancelled()) session->submit(view);
-        if (bar && IsWindowVisible(input) && !blocked()) bar->show();
         if (!live && resized) InvalidateRect(input, nullptr, FALSE);
+        return true;
     }
 
     bool layout()
@@ -166,9 +176,9 @@ struct Panel {
         if (bar) bar->layout(view.geometry, info.rcWork, dpi);
         else view.geometry.layoutArea(info.rcWork, dpi);
         if (view.params.size) view.geometry.radiusDip = view.params.radius;
+        view.geometry.workScale = dpi;
         current = {};
-        place();
-        return true;
+        return place();
     }
 
     void restoreAffinity()
@@ -209,6 +219,22 @@ struct Panel {
         editor.close();
         if (visual) ShowWindow(visual, SW_HIDE);
         live = false;
+        // A lock or explicit stop can preempt any preview or pending receipt.
+        // Keep the solid Dock at its committed size and position.
+        const bool restoreShape = beforeEdit && beforeEdit->size &&
+                                  beforeEdit->radius != view.geometry.radiusDip;
+        if (beforeEdit) {
+            view.params = *beforeEdit;
+            view.material = view.params.preset == VG_FROST ? Material::Frost : Material::Clear;
+            beforeEdit.reset();
+        }
+        shownStyle = savedStyle;
+        if (bar && (bar->setStyle(savedStyle) || restoreShape) && !closing) layout();
+        if (!bar && restoreShape && !closing) {
+            view.geometry.radiusDip = view.params.radius;
+            current = {};
+            place();
+        }
         stopDrag();
         if (prompting) {
             const auto popup = GetLastActivePopup(input);
@@ -238,36 +264,58 @@ struct Panel {
             host.intent(material == Material::Clear ? VG_WANT_CLEAR : VG_WANT_FROST);
     }
 
-    void setMaterial(const VgCmd& cmd)
+    void setMaterial(const VgCmd& cmd, bool relayout = false)
     {
         view.params = cmd;
         view.material = cmd.preset == VG_CLEAR ? Material::Clear : Material::Frost;
         if (bar && cmd.op != VG_PREVIEW) bar->status(live, view.material == Material::Frost);
-        if (view.geometry.radiusDip != view.params.radius) {
+        if (relayout) {
+            if (!layout()) pause(L"显示设置不可用", VG_DEVICE, E_FAIL);
+        } else if (view.geometry.radiusDip != view.params.radius) {
             view.geometry.radiusDip = view.params.radius;
             current = {};
-            place();
+            if (!place()) pause(L"显示设置不可用", VG_DEVICE, E_FAIL);
         } else if (session && !session->cancelled()) {
             session->submit(view);
         }
     }
 
-    void edit(uint32_t action)
+    bool canEdit() const
     {
-        if (!live || blocked() || finishing || !session || session->cancelled()) return;
-        const auto values = action == VG_EDIT_UNDO ? view.params : editor.value();
-        if (!host.editMaterial(action, values)) {
-            if (action == VG_EDIT_APPLY) editor.finish(false);
+        return !blocked() && !prompting && !(restrictions() & ~VG_MANUAL) && !awaiting && !finishing &&
+               ((live && session && !session->cancelled()) || (bar && !session && !live)) &&
+               !IsIconic(input) && IsWindowVisible(input);
+    }
+
+    void edit(uint32_t action, uint32_t visibility = 0)
+    {
+        if (!canEdit()) {
+            if (action == VG_EDIT_CANCEL && !beforeEdit && !finishing) editor.close();
             return;
         }
+        const bool shortcut = action == VG_EDIT_UNDO || action == VG_EDIT_VISIBILITY;
+        auto values = shortcut ? view.params : editor.value();
+        if (!values.size) {
+            const auto fallback = host.defaults(VG_CLEAR);
+            if (!fallback) return;
+            values = *fallback;
+        }
+        auto style = shortcut ? savedStyle : editor.styleValue();
+        if (action == VG_EDIT_VISIBILITY) style.visibility = visibility;
+        if (!host.editMaterial(action, values, bar ? &style : nullptr)) {
+            if (action == VG_EDIT_APPLY) editor.finish(false);
+            if (action == VG_EDIT_CANCEL && !beforeEdit) editor.close();
+            return;
+        }
+        if (!beforeEdit) beforeEdit = view.params;
         if (action != VG_EDIT_PREVIEW) finishing = action;
         if (action == VG_EDIT_CANCEL) editor.close();
     }
 
     void editKey(WPARAM key)
     {
-        if (!live || blocked() || prompting || awaiting || finishing || !session || session->cancelled()) {
-            if (bar && !blocked() && !live) bar->notice(L"请先选择清透或磨砂玻璃");
+        if (!canEdit()) {
+            if (bar && !blocked() && (!visual || !registered)) bar->notice(L"窗口保护不可用，无法打开设置");
             return;
         }
         const auto defaults = host.defaults(view.params.preset);
@@ -276,8 +324,9 @@ struct Panel {
             if (!editor.visible()) edit(VG_EDIT_UNDO);
             return;
         }
-        if (!editor.open(input, view.params, *defaults)) {
-            if (bar) bar->notice(L"无法安全显示材质编辑器");
+        const auto& initial = view.params.size ? view.params : *defaults;
+        if (!editor.open(input, initial, *defaults, bar ? &savedStyle : nullptr, live)) {
+            if (bar) bar->notice(L"无法安全显示琉境设置");
             else MessageBeep(MB_ICONWARNING);
         }
     }
@@ -338,15 +387,29 @@ struct Panel {
             SendMessageW(input, WM_CLOSE, 0, 0);
             return;
         }
+        if (bar) {
+            if (auto style = host.takeStyle()) {
+                shownStyle = savedStyle = *style;
+                if (bar->setStyle(savedStyle) && !blocked()) layout();
+                if (!session) observeStyle(input, shownStyle.icon_dip);
+            }
+        }
         if (const auto result = host.takeMaterialResult()) {
             const auto action = std::exchange(finishing, 0u);
+            beforeEdit.reset();
+            if (*result && bar) observeSavedVisibility(input, savedStyle.visibility);
+            if (action == VG_EDIT_VISIBILITY && bar) {
+                bar->notice(!*result ? L"保存失败，已恢复原设置" :
+                    savedStyle.visibility ? L"移到工作区底边唤回 · 收起即停采" : L"保持显示");
+            }
             if (action == VG_EDIT_APPLY) editor.finish(*result);
             if (action == VG_EDIT_UNDO) {
                 if (bar) bar->notice(*result ? L"已撤销上次应用" : L"无法撤销，请检查配置或应用记录");
                 else if (!*result) MessageBeep(MB_ICONWARNING);
             }
         }
-        const auto next = host.next();
+        std::optional<VgDockStyle> style;
+        const auto next = host.next(&style);
         if (!next) return;
         auto cmd = *next;
         if (cmd.op != VG_INHIBIT && cmd.epoch != epoch) {
@@ -402,7 +465,24 @@ struct Panel {
             return;
         }
         if (session && cmd.op != VG_PREVIEW) awaiting = cmd.seq;
-        setMaterial(cmd);
+        bool relayout = false;
+        if (bar && style) {
+            shownStyle = *style;
+            relayout = bar->setStyle(*style, cmd.op == VG_PREVIEW);
+        }
+        if (bar && !live && !session && style) {
+            // No capture privileges or glass preset changes in solid mode.
+            if (relayout && !layout()) {
+                shownStyle = savedStyle;
+                bar->setStyle(savedStyle);
+                if (!layout()) pause(L"显示设置不可用", VG_DEVICE, E_FAIL);
+                host.complete(cmd.seq, VG_REJECTED, VG_DEVICE, E_FAIL);
+                return;
+            }
+            observeStyle(input, shownStyle.icon_dip);
+        } else {
+            setMaterial(cmd, relayout);
+        }
         if (!session && cmd.op != VG_PREVIEW) host.complete(cmd.seq, VG_APPLIED);
     }
 
@@ -476,8 +556,10 @@ struct Panel {
             SetWindowTextW(input, bar ? L"Vitra Dock · 正在采集" : L"Vitra Glass · 正在采集");
             publish();
         }
-        if (live && session->presentedSeq() == view.params.seq)
+        if (live && session->presentedSeq() == view.params.seq) {
             observeMaterial(input, view.params.transparency);
+            if (bar) observeStyle(input, shownStyle.icon_dip);
+        }
         if (live && awaiting && session->presentedSeq() == awaiting) {
             host.complete(std::exchange(awaiting, 0), VG_APPLIED);
         }
@@ -616,7 +698,7 @@ struct Panel {
                                             (maximized ? VG_DOCK_MAXIMIZED : 0));
         if (tucked) {
             if (nearby || (mode == VG_DOCK_AVOID && !maximized)) revealDock();
-        } else if (retract) {
+        } else if (retract && !nearby) {
             tucked = true;
             pause(L"自动隐藏 · 采集已停止");
         }
@@ -650,6 +732,11 @@ struct Panel {
     {
         if (msg == MaterialEditor::changed) {
             if (editor.visible() && w >= VG_EDIT_PREVIEW && w <= VG_EDIT_CANCEL) edit(uint32_t(w));
+            return 0;
+        }
+        if (msg == dock::Bar::changeVisibility && bar) {
+            if (!editor.visible() && w <= VG_DOCK_AVOID && host.defaults(view.params.preset))
+                edit(VG_EDIT_VISIBILITY, uint32_t(w));
             return 0;
         }
         if (msg == WM_KEYDOWN && (w == VK_F2 || w == VK_F3)) {
@@ -846,7 +933,7 @@ int run(HINSTANCE instance, VgHost& host)
     }
     panel.registered = WTSRegisterSessionNotification(panel.input, NOTIFY_FOR_THIS_SESSION) != FALSE;
     if (host.dock) {
-        panel.bar = std::make_unique<dock::Bar>(host, panel.input);
+        panel.bar = std::make_unique<dock::Bar>(host, panel.input, panel.editor);
         if (!panel.bar->create()) return 1;
         panel.listen();
     }
@@ -893,11 +980,11 @@ int run(HINSTANCE instance, VgHost& host)
 } // namespace
 int runDesktop(VgHost& host)
 {
-    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    DesktopApartment apartment;
+    if (FAILED(apartment.start())) return 1;
     BufferedPaintInit();
     const int result = run(GetModuleHandleW(nullptr), host);
     BufferedPaintUnInit();
-    CoUninitialize();
-    return result;
+    return FAILED(apartment.close()) ? 1 : result;
 }
 } // namespace vitra

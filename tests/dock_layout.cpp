@@ -101,6 +101,52 @@ void paging()
           layout::hit({1, 2}, Art{}, 0) == -1, "invalid scale");
 }
 
+void customLayout(float dpi)
+{
+    const RECT work{-2081, -680, -500, -5};
+    for (const auto style : {VgDockStyle{1, 32, 8, 4, 100, 0}, VgDockStyle{2, 64, 28, 48, 100, 0},
+                             VgDockStyle{0, 53, 17, 24, 50, 0}}) {
+        Art art;
+        const DockMetrics m{style};
+        art.metrics = m;
+        const auto p = layout::place(work, dpi, 40, 0, m);
+        const auto panel = p.panel;
+        const LONG w = panel.right - panel.left, h = panel.bottom - panel.top;
+        check(w == std::lround((92 + (style.icon_dip + style.spacing) * p.count) * dpi) &&
+              h == std::lround((36 + style.icon_dip) * dpi) &&
+              panel.bottom == work.bottom - std::lround(style.margin * dpi), "custom panel dimensions");
+        const LONG spare = work.right - work.left - w, inset = std::lround(12 * dpi);
+        const LONG offset = style.alignment == 1 ? inset : style.alignment == 2 ? spare - inset : spare / 2;
+        check(panel.left == work.left + offset, "custom horizontal alignment");
+        const auto next = layout::place(work, dpi, 40, layout::pageStart(0, p.slots, 40, 1), m);
+        check(next.start == p.slots && next.count > 0, "custom page size lost the next app");
+        const auto tiny = layout::place({-35, 50, 41, 128}, dpi, 40, 0, m);
+        check(tiny.count == 1 && tiny.panel.left >= -35 && tiny.panel.right <= 41 &&
+              tiny.panel.bottom <= 128 && tiny.panel.bottom - layout::overlayHeight(tiny.dpi, m) >= 50,
+              "custom Dock escaped a narrow work area");
+        art.tiles.resize(p.count);
+        const double peak = m.icon + std::min(16u, style.spacing - 2) * style.intensity / 100.;
+        for (int hot = 0; hot <= p.count; ++hot) {
+            art.hovered = hot;
+            layout::advance(art, dpi, {}, 0, false, true);
+            check(art.row.tiles().size() == art.tiles.size(), "invalid custom hover grid");
+            if (hot < p.count)
+                check(std::abs(art.row.tiles()[hot].size - peak) < .001, "incorrect custom zoom");
+            LONG right{};
+            for (int i = 0; i <= p.count; ++i) {
+                auto r = tileRect(i, w, h, dpi, art);
+                auto anchor = layout::menuAnchor(panel, i, art, dpi);
+                check(r.left >= right && r.top >= 0 && r.right <= w && r.bottom <= h &&
+                      layout::hit({r.left, r.top}, art, dpi) == i &&
+                      layout::hit({r.right - 1, r.bottom - 1}, art, dpi) == i &&
+                      anchor.x == panel.left + (r.left + r.right) / 2,
+                      "custom zoom, hit target and popup diverged");
+                right = r.right;
+            }
+        }
+    }
+}
+
 void animation()
 {
     Art art;
@@ -216,15 +262,16 @@ void springs(double hz)
     check(art.menuZoom.value == 0 && art.pressDepth.value == 0, "page retained animation state");
 }
 
-void reducedMotion(float dpi)
+void reducedMotion(float dpi, bool systemReduced)
 {
     Art art;
+    if (!systemReduced) art.metrics.strength = 0;
     constexpr int count = 3;
     art.tiles.resize(count);
     const int width = std::lround((layout::ends + count * layout::pitch) * dpi);
     const int height = layout::overlayHeight(dpi);
     const auto bounds = [&](int index) { return tileRect(index, width, height, dpi, art); };
-    layout::advance(art, dpi, {}, 0, true);
+    layout::advance(art, dpi, {}, 0, systemReduced);
     RECT rest[count + 1]{};
     for (int i = 0; i <= count; ++i) rest[i] = bounds(i);
     for (int hot : {1, count}) {
@@ -233,26 +280,28 @@ void reducedMotion(float dpi)
             art.focused = keyboard ? hot : -1;
             const auto x = layout::centerX(hot, count, width, dpi);
             // Toggling the system preference also clears an already settled zoom.
+            art.metrics.strength = 1;
             layout::advance(art, dpi, x, 0, false, true);
             const auto zoomed = bounds(hot);
             check(!EqualRect(&zoomed, &rest[hot]), "normal motion lost magnification");
-            check(!layout::advance(art, dpi, x, 0, true) && art.motionChanged,
+            if (!systemReduced) art.metrics.strength = 0;
+            check(!layout::advance(art, dpi, x, 0, systemReduced) && art.motionChanged,
                   "reduced motion did not clear previous zoom immediately");
             for (int i = 0; i <= count; ++i) {
                 const auto tile = bounds(i);
                 check(EqualRect(&tile, &rest[i]), "reduced motion moved an icon");
             }
-            check(!layout::advance(art, dpi, x + 1, 16, true) && !art.motionChanged &&
+            check(!layout::advance(art, dpi, x + 1, 16, systemReduced) && !art.motionChanged &&
                   art.focused == (keyboard ? hot : -1) && art.hovered == (keyboard ? -1 : hot),
                   "static pointer kept requesting frames or lost focus");
-            layout::setPressed(art, hot, true);
+            layout::setPressed(art, hot, systemReduced);
             const auto down = bounds(hot);
-            check(!EqualRect(&down, &rest[hot]) && !layout::advance(art, dpi, x, 16, true),
+            check(!EqualRect(&down, &rest[hot]) && !layout::advance(art, dpi, x, 16, systemReduced),
                   "reduced press feedback missing or animated");
-            layout::setPressed(art, -1, true);
+            layout::setPressed(art, -1, systemReduced);
             const auto up = bounds(hot);
             check(EqualRect(&up, &rest[hot]) && art.released == -1 &&
-                  !layout::advance(art, dpi, x, 16, true), "reduced release rebounded");
+                  !layout::advance(art, dpi, x, 16, systemReduced), "reduced release rebounded");
         }
     }
 }
@@ -262,8 +311,11 @@ int main()
 {
     for (float dpi : {1.f, 1.25f, 1.5f, 2.f}) {
         placement(dpi);
-        reducedMotion(dpi);
+        customLayout(dpi);
+        reducedMotion(dpi, true);
+        reducedMotion(dpi, false);
     }
+    std::puts("Dock settings: alignment, size, gaps, custom zoom, pagination and zero motion passed");
     paging();
     animation();
     for (const double hz : {30., 60., 120., 144., 240.}) springs(hz);

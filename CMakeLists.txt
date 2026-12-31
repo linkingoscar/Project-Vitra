@@ -178,7 +178,7 @@ if(BUILD_TESTING)
     set_tests_properties(desktop.pixels desktop.window host.protocol PROPERTIES TIMEOUT 45)
     add_executable(vitra_wgc_window tests/wgc_window.cpp native/capture/monitor.cpp)
     target_compile_definitions(vitra_wgc_window PRIVATE VITRA_WGC_TEST_WINDOW)
-    target_include_directories(vitra_wgc_window PRIVATE native/capture abi)
+    target_include_directories(vitra_wgc_window PRIVATE native/capture native/host abi)
     target_link_libraries(vitra_wgc_window PRIVATE vitra_glass windowsapp d3d11 user32 gdi32 ole32)
     add_test(NAME desktop.wgc_window COMMAND vitra_wgc_window)
     add_executable(vitra_material_window tests/material_window.cpp)
@@ -186,7 +186,8 @@ if(BUILD_TESTING)
     add_test(NAME material.window COMMAND vitra_material_window
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe"
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraGlassSynthetic.exe"
-        "${CMAKE_BINARY_DIR}/material-preview.bmp")
+        "${CMAKE_BINARY_DIR}/material-preview.bmp"
+        "${CMAKE_BINARY_DIR}/settings-preview.bmp")
     set_tests_properties(material.window PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
     set_tests_properties(desktop.wgc_window PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
     set_tests_properties(demo.window demo.composition desktop.window desktop.wgc_window host.protocol

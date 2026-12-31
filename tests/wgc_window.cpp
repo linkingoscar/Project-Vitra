@@ -4,11 +4,39 @@
 #include "session_signal.h"
 
 #include "material_apartment.h"
+#include "desktop_apartment.h"
 #include <cstdio>
+#include <cwchar>
 #include <thread>
 
 namespace {
 constexpr int width = 320, height = 180;
+
+// The hosted runner may not write a Windows Error Reporting event. Record
+// module offsets only, then let the OS terminate the failing test normally.
+void location(void* pc)
+{
+    HMODULE module{};
+    wchar_t file[MAX_PATH]{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(pc), &module) ||
+        !GetModuleFileNameW(module, file, MAX_PATH)) return;
+    const auto leaf = std::wcsrchr(file, L'\\');
+    std::printf("WGC location %ls+0x%llx\n", leaf ? leaf + 1 : file,
+                reinterpret_cast<UINT_PTR>(pc) - reinterpret_cast<UINT_PTR>(module));
+}
+
+LONG WINAPI reportFailure(EXCEPTION_POINTERS* info)
+{
+    std::printf("WGC fault on thread %lu code 0x%08lX\n", GetCurrentThreadId(),
+                info->ExceptionRecord->ExceptionCode);
+    location(info->ExceptionRecord->ExceptionAddress);
+    void* stack[24]{};
+    const auto frames = CaptureStackBackTrace(0, 24, stack, nullptr);
+    for (USHORT i = 0; i < frames; ++i) location(stack[i]);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 int failure(const char* operation)
 {
@@ -137,11 +165,13 @@ int main() try
     // CTest redirects stdout. Keep the final completed stage even if a
     // driver or provider terminates the process before normal CRT cleanup.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::puts("WGC initializing test window");
+    SetUnhandledExceptionFilter(reportFailure);
+    std::printf("WGC initializing test window on UI thread %lu\n", GetCurrentThreadId());
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // Match runDesktop. The UI owns a Win32 window, only the capture
     // worker needs a Windows Runtime apartment and activation factories.
-    winrt::check_hresult(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+    vitra::DesktopApartment desktop;
+    winrt::check_hresult(desktop.start());
     winrt::handle cancel{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     if (!cancel) return failure("CreateEventW");
     WNDCLASSW wc{};
@@ -156,6 +186,7 @@ int main() try
     UpdateWindow(owned);
     int result = 1;
     std::thread worker([&] {
+        std::printf("WGC capture thread %lu\n", GetCurrentThreadId());
         try {
             vitra::MaterialApartment apartment;
             checkLateCallbacks();
@@ -180,7 +211,7 @@ int main() try
     std::puts("WGC worker joined");
     if (!DestroyWindow(owned)) return failure("DestroyWindow");
     std::puts("WGC test window destroyed");
-    CoUninitialize();
+    winrt::check_hresult(desktop.close());
     std::puts("WGC UI apartment released");
     if (message < 0) return 1;
     if (!result) std::puts("WGC window passed");

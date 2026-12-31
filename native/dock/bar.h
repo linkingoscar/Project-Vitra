@@ -11,6 +11,7 @@
 #include "tray_organizer.h"
 #include "geometry.h"
 #include "host.h"
+#include "material_editor.h"
 
 namespace vitra::dock {
 
@@ -20,9 +21,12 @@ class Bar {
 public:
     static constexpr UINT relayout = WM_APP + 32;
     static constexpr UINT reveal = WM_APP + 41;
-    Bar(VgHost& controller, HWND owner) : host(controller), input(owner) {}
+    static constexpr UINT changeVisibility = WM_APP + 52;
+    Bar(VgHost& controller, HWND owner, const MaterialEditor& center)
+        : host(controller), input(owner), settingsCenter(center) {}
     ~Bar();
     bool create();
+    bool setStyle(const VgDockStyle& style, bool preview = false);
     void layout(Geometry& g, RECT work, float scale);
     bool show();
     void hide(bool keepIcons = false);
@@ -40,6 +44,8 @@ public:
 private:
     VgHost& host;
     HWND input{}, overlay{}, priorForeground{};
+    const MaterialEditor& settingsCenter;
+    HWND aboveIcons() const { return settingsCenter.visible() ? settingsCenter.handle() : HWND_TOPMOST; }
     struct PendingCycle { uint64_t app; HWND foreground; ULONGLONG expires; };
     std::optional<PendingCycle> pending;
     Menu menu;
@@ -59,6 +65,7 @@ private:
     Art art;
     int start{}, slots{1}, requestedPage{-1};
     float dpi{1.f};
+    float decodeSize{DockMetrics{}.peak()};
     ULONG_PTR gdiplus{};
     HDC dc{};
     HBITMAP bitmap{};

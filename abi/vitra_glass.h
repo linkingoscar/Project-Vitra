@@ -38,6 +38,14 @@
 #define VG_EDIT_APPLY 2u
 #define VG_EDIT_CANCEL 3u
 #define VG_EDIT_UNDO 4u
+#define VG_EDIT_VISIBILITY 5u
+
+/* Presentation settings travel with the corresponding edit or render command.
+   The optional extension keeps the size and offsets of VgCmd unchanged. */
+typedef struct VgDockStyle {
+    uint32_t alignment, icon_dip, spacing, margin, intensity, visibility;
+} VgDockStyle;
+#define VG_DOCK_STYLE_DEFAULT {0u, 44u, 18u, 12u, 100u, 0u}
 
 /* 1..8 builtins, 16..55 explicit local bindings, >=256 session-only windows.
    Pin records are copied separately, never embedded in frame snapshots. */
@@ -152,6 +160,9 @@ int32_t __cdecl vg_submit(VgHost *h, const VgCmd *cmd);
 int32_t __cdecl vg_material_defaults(VgHost *h, const VgCmd *clear, const VgCmd *frost);
 int32_t __cdecl vg_material_read(VgHost *h, uint64_t ticket, VgCmd *out);
 int32_t __cdecl vg_material_finish(VgHost *h, uint64_t ticket, uint32_t success);
+int32_t __cdecl vg_settings_read(VgHost *h, uint64_t ticket, VgCmd *out, VgDockStyle *style);
+int32_t __cdecl vg_settings_submit(VgHost *h, const VgCmd *cmd, const VgDockStyle *style);
+int32_t __cdecl vg_dock_style(VgHost *h, const VgDockStyle *saved);
 int32_t __cdecl vg_poll(VgHost *h, uint32_t timeout_ms, VgEvent *out);
 int32_t __cdecl vg_stop(VgHost *h, uint32_t timeout_ms);
 int32_t __cdecl vg_destroy(VgHost **h);

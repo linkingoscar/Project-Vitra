@@ -179,8 +179,14 @@ impl Controller {
     /// The editor shares the monotonic command stream, but cannot request
     /// consent, consume a preset choice or acquire a new capture session.
     pub fn material_command(&mut self, epoch: u64, preset: Preset) -> Option<Command> {
+        self.settings_command(epoch, preset, false)
+    }
+
+    pub fn settings_command(&mut self, epoch: u64, preset: Preset, dock: bool) -> Option<Command> {
+        let (current, mode) = self.state?;
+        let editable = mode == Mode::Live || (dock && matches!(mode, Mode::Solid | Mode::Paused));
         if self.closed || self.pending.is_some() || self.in_flight.is_some()
-            || self.state != Some((epoch, Mode::Live))
+            || current != epoch || !editable
         {
             return None;
         }

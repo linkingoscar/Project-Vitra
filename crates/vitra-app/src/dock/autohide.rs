@@ -1,6 +1,6 @@
 //! Wake on coalesced activity changes and the MacDock policy's hide deadline.
-use super::{regular_path, Dock, Staged};
-use std::fs::{self, File};
+use super::regular_path;
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -10,7 +10,8 @@ use vitra_sys as sys;
 const NAME: &str = "dock-visibility.txt";
 const DELAY: Duration = Duration::from_millis(850);
 
-fn read_mode(directory: &Path) -> io::Result<u32> {
+// E8 import only. All new writes go through the shared settings transaction.
+pub(crate) fn read_mode(directory: &Path) -> io::Result<u32> {
     regular_path(directory, true)?;
     let path = directory.join(NAME);
     regular_path(&path, false)?;
@@ -23,23 +24,6 @@ fn read_mode(directory: &Path) -> io::Result<u32> {
     })
 }
 
-fn save_mode(directory: &Path, mode: u32) -> io::Result<()> {
-    fs::create_dir_all(directory)?;
-    regular_path(directory, true)?;
-    let path = directory.join(NAME);
-    if let Err(e) = regular_path(&path, false) {
-        if e.kind() != io::ErrorKind::NotFound {
-            return Err(e);
-        }
-    }
-    let bytes: &[u8] = match mode {
-        sys::DOCK_AUTO => b"auto\n",
-        sys::DOCK_AVOID => b"maximized\n",
-        _ => b"floating\n",
-    };
-    Staged::write_bytes(&path, bytes)?.commit(&path)
-}
-
 pub(crate) struct AutoHide {
     since: Instant,
     policy: Visibility,
@@ -49,11 +33,8 @@ pub(crate) struct AutoHide {
 }
 
 impl AutoHide {
-    pub(crate) fn start(dock: &Dock, host: &mut sys::Host) -> Result<Self, i32> {
-        let mode = dock.directory.as_deref().and_then(|dir| read_mode(dir).ok())
-            .unwrap_or(sys::DOCK_FLOAT);
-        host.init_visibility(mode)?;
-        Ok(Self { since: Instant::now(), policy: Visibility::default(), mode, reply: None, deadline: None })
+    pub(crate) fn start(mode: u32) -> Self {
+        Self { since: Instant::now(), policy: Visibility::default(), mode, reply: None, deadline: None }
     }
 
     pub(crate) fn wait_ms(&self) -> Option<u32> {
@@ -61,14 +42,12 @@ impl AutoHide {
         Some(left.as_millis() as u32 + 1)
     }
 
-    pub(crate) fn tick(&mut self, dock: &Dock, host: &mut sys::Host) -> Result<(), i32> {
+    pub(crate) fn tick(&mut self, host: &mut sys::Host) -> Result<(), i32> {
         let sample = host.dock_activity();
         let mode = sample & sys::DOCK_MODE;
-        let mut failed = false;
         if mode != self.mode {
             self.mode = mode;
             self.policy = Visibility::default();
-            failed = !dock.directory.as_deref().is_some_and(|dir| save_mode(dir, mode).is_ok());
         }
         let requested = match mode {
             sys::DOCK_AUTO => Mode::AutoHide,
@@ -92,8 +71,8 @@ impl AutoHide {
         // near sample above. Unrelated messages cannot extend this deadline.
         activity.near_or_interacting = sample & sys::DOCK_NEAR != 0;
         self.deadline = if retract { None } else { self.policy.deadline(requested, &activity, DELAY) };
-        if self.reply != Some((sample, retract)) || failed {
-            host.reply_visibility(sample, retract, failed)?;
+        if self.reply != Some((sample, retract)) {
+            host.reply_visibility(sample, retract, false)?;
             self.reply = Some((sample, retract));
         }
         Ok(())
@@ -103,13 +82,15 @@ impl AutoHide {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
-    fn preference_is_atomic_separate_and_invalid_input_keeps_the_dock_visible() {
+    fn legacy_mode_import_keeps_the_dock_visible_on_invalid_input() {
         let dir = std::env::temp_dir().join(format!("vitra-mode-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        for mode in [sys::DOCK_AUTO, sys::DOCK_AVOID, sys::DOCK_FLOAT] {
-            save_mode(&dir, mode).unwrap();
+        for (text, mode) in [("auto\n", sys::DOCK_AUTO), ("maximized\n", sys::DOCK_AVOID),
+                             ("floating\n", sys::DOCK_FLOAT)] {
+            fs::write(dir.join(NAME), text).unwrap();
             assert_eq!(read_mode(&dir).unwrap(), mode);
         }
         let file = dir.join(NAME);

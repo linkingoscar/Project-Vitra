@@ -4,6 +4,8 @@
 
 void vitra::observeDock(HWND, uint64_t, uint32_t, bool, uint64_t) {}
 void vitra::observeMaterial(HWND, float) {}
+void vitra::observeStyle(HWND, uint32_t) {}
+void vitra::observeSavedVisibility(HWND, uint32_t) {}
 
 bool vitra::dockPointer(HWND, POINT& point)
 {

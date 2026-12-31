@@ -113,7 +113,7 @@ bool Bar::refreshIcons()
             if (++added == IconCache::sourcesPerApp) break;
         }
     }
-    icons.update(sources, std::lround(layout::maxIconSize * dpi), GetTickCount64());
+    icons.update(sources, int(std::ceil(decodeSize * dpi)), GetTickCount64());
     bool changed = false;
     for (auto& tile : art.tiles) {
         if (tile.app < 16) continue;
@@ -231,19 +231,36 @@ bool Bar::sync(bool poll)
     return true;
 }
 
+// Adapted from MacDock e625164 src/dock/preferences.rs (MIT), Copyright
+// (c) 2026 Jayson Christopher Lim. Preview the new grid with existing pixels.
+// Only the committed zoom target invalidates the async icon cache.
+bool Bar::setStyle(const VgDockStyle& style, bool preview)
+{
+    const DockMetrics next{style};
+    const bool recut = !preview && decodeSize != next.peak();
+    if (recut) decodeSize = next.peak();
+    if (next == art.metrics) return recut;
+    const bool toggle = (art.metrics.strength == 0) != (next.strength == 0);
+    art.metrics = next;
+    art.resetMotion();
+    if (toggle) motionPreference();
+    return true;
+}
+
 void Bar::layout(Geometry& g, RECT work, float scale)
 {
     deferredLayout = false;
     menu.close();
     const float oldDpi = dpi;
-    const auto placement = layout::place(work, scale, int(scene.count), requestedPage < 0 ? start : requestedPage);
+    const auto placement = layout::place(work, scale, int(scene.count),
+                                         requestedPage < 0 ? start : requestedPage, art.metrics);
     requestedPage = -1;
     dpi = placement.dpi;
     slots = placement.slots;
     start = placement.start;
     const int n = placement.count;
     std::vector<Tile> tiles;
-    bool keep = n == count() && oldDpi == dpi;
+    bool keep = n == count() && oldDpi == dpi && art.row.tiles().size() == art.tiles.size();
     for (int i = 0; i < n; ++i) {
         const auto& item = scene.items[start + i];
         wchar_t label[64]{};
@@ -278,7 +295,7 @@ bool Bar::draw()
 {
     RECT rect{};
     if (!GetWindowRect(input, &rect) || !IsWindowVisible(input) || IsIconic(input)) return false;
-    const SIZE next{rect.right - rect.left, layout::overlayHeight(dpi)};
+    const SIZE next{rect.right - rect.left, layout::overlayHeight(dpi, art.metrics)};
     if (!bitmap || next.cx != size.cx || next.cy != size.cy) {
         BITMAPINFO info{};
         auto& h = info.bmiHeader;
@@ -317,7 +334,8 @@ bool Bar::draw()
 
 bool Bar::show()
 {
-    return draw() && SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
+    // During resize previews, lifted icons must stay behind the settings buttons.
+    return draw() && SetWindowPos(overlay, aboveIcons(), 0, 0, 0, 0,
         SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
@@ -407,7 +425,8 @@ void Bar::stepMotion(double now)
 void Bar::motionPreference()
 {
     BOOL enabled{};
-    const bool next = !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled;
+    const bool next = !art.metrics.strength ||
+        !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled;
     if (next == reduced) return;
     reduced = next;
     if (reduced) clock.Pause();
@@ -483,7 +502,8 @@ void Bar::settings(std::optional<POINT> at)
 {
     if (at) {
         auto shortcuts = organizer.quick();
-        shortcuts.push_back({L"Dock 设置…", Action::Settings});
+        shortcuts.push_back({L"琉境设置…", Action::MaterialEditor});
+        shortcuts.push_back({L"完整 Dock 菜单…", Action::Settings});
         shortcuts.push_back({L"退出 Vitra Dock", Action::Quit});
         popup(std::move(shortcuts), count(), at);
         return;
@@ -491,7 +511,7 @@ void Bar::settings(std::optional<POINT> at)
     std::vector<Row> rows;
     if (start > 0) rows.push_back({L"上一页", Action::Previous});
     if (start + count() < int(scene.count)) rows.push_back({L"下一页", Action::More});
-    rows.push_back({L"调节玻璃材质…     F2", Action::MaterialEditor});
+    rows.push_back({L"琉境设置…     F2", Action::MaterialEditor});
     rows.push_back({L"撤销上次应用     F3", Action::UndoMaterial});
     rows.push_back({L"整理托盘…", Action::Tray});
     const auto mode = host.dock->visibility.mode();
@@ -618,9 +638,7 @@ void Bar::perform(Row row)
     }
     case Action::Visibility: {
         auto& visibility = host.dock->visibility;
-        visibility.select(visibility.mode() == row.value ? VG_DOCK_FLOAT : uint32_t(row.value));
-        host.visibilityChanged();
-        notice(visibility.mode() ? L"移到工作区底边唤回 · 收起即停采" : L"保持显示");
+        PostMessageW(input, changeVisibility, visibility.mode() == row.value ? VG_DOCK_FLOAT : uint32_t(row.value), 0);
         break;
     }
     case Action::Apps: {
@@ -788,7 +806,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         break;
     case raiseIcons:
         if (IsWindowVisible(overlay) && !IsWindowVisible(menu.window))
-            SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(overlay, aboveIcons(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return 0;
     case WM_DESTROY:
         clock.Pause();
