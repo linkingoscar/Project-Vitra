@@ -3,6 +3,7 @@
 #include "launcher.h"
 #include "visuals.h"
 #include "vitra_preferences.h"
+#include "e13/l/listing.h"
 
 #include <filesystem>
 #include <fstream>
@@ -236,6 +237,7 @@ int main()
     int exitCode = 0;
     try {
         Fixture fixture;
+        listing_fixture::run();
         models(fixture.root);
         pictures(fixture.root);
         controls(fixture.root);
