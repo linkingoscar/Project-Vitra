@@ -68,9 +68,9 @@ void environment()
     factory->Release();
 }
 
-struct SystemLoad {
+struct MachineCpuSample {
     vitra::zen::CpuUsage usage;
-    SystemLoad() { usage.sample(now()); }
+    MachineCpuSample() { usage.sample(now()); }
     static vitra::zen::CpuTimes now()
     {
         FILETIME i{}, k{}, u{};
@@ -233,7 +233,7 @@ struct Child {
 
 bool idle(Child& dock, int seconds)
 {
-    SystemLoad before;
+    MachineCpuSample before;
     const auto start = Clock::now();
     const auto base = dock.cpu();
     double ws{};
@@ -340,7 +340,8 @@ int wmain(int argc, wchar_t** argv) try
     if (argc != 3) return 2;
     const std::wstring mode(argv[2]);
     const bool smoke = mode == L"--smoke", soak = mode == L"--soak";
-    if (!smoke && !soak && mode != L"--protocol") return 2;
+    const bool single = mode == L"--round";
+    if (!smoke && !soak && !single && mode != L"--protocol") return 2;
     wchar_t self[4096]{};
     const auto length = GetModuleFileNameW(nullptr, self, ARRAYSIZE(self));
     const auto path = fs::absolute(argv[1]);
@@ -349,9 +350,9 @@ int wmain(int argc, wchar_t** argv) try
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     environment();
     bool met = true;
-    for (int i = 1; i <= (smoke || soak ? 1 : 3); ++i) {
+    for (int i = 1; i <= (smoke || soak || single ? 1 : 3); ++i) {
         if (!soak) {
-            SystemLoad off;
+            MachineCpuSample off;
             std::this_thread::sleep_for(smoke ? 2s : 600s);
             std::printf("Perf control round=%d Dock=off machine_cpu_pct=%.3f\n", i, off.percent());
         }
