@@ -107,6 +107,13 @@
         "adapted": [
           "crates/vitra-core/src/regions.rs"
         ]
+      },
+      {
+        "source": "src/config/storage.rs",
+        "blob": "509b9f626895239916e47f2c857803794e7f1d43",
+        "adapted": [
+          "crates/vitra-app/src/materials.rs"
+        ]
       }
     ]
   },
@@ -199,6 +206,27 @@
         "blob": "f6199a09db35fa7e996b5e952c37847e6e6d7819",
         "adapted": [
           "native/modules/lume_dock.h"
+        ]
+      },
+      {
+        "source": "native-rebuild/apps/settings-shell/material/material_page.cpp",
+        "blob": "a25e2d788610c946d5a08b3b045cec61bf604491",
+        "adapted": [
+          "native/host/material_editor.cpp"
+        ]
+      },
+      {
+        "source": "native-rebuild/apps/settings-shell/material/material_settings.cpp",
+        "blob": "8503033fe80846462b62d17e7b440e06bf7a362b",
+        "adapted": [
+          "native/host/material_editor.cpp"
+        ]
+      },
+      {
+        "source": "native-rebuild/platform/windows/material/material_engine.cpp",
+        "blob": "23830b8187b43b95959551d9302251b5c5f4ac1e",
+        "adapted": [
+          "native/capture/material_apartment.h"
         ]
       }
     ]

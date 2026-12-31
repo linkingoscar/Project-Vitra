@@ -22,6 +22,7 @@ pub use ffi::{
     VG_REDUCED, VG_REJECTED, VG_RESUME, VG_RETRY, VG_REVOKED, VG_SHUTDOWN, VG_SLEEP, VG_SOLID,
     VG_STALE, VG_STARTING, VG_STATE, VG_STOPPING, VG_SYNC, VG_TIMEOUT, VG_VERSION, VG_WANT_CLEAR,
     VG_WANT_FROST,
+    VG_MATERIAL, VG_EDIT_PREVIEW, VG_EDIT_APPLY, VG_EDIT_CANCEL, VG_EDIT_UNDO,
     VG_DOCK_ACTIVE, VG_DOCK_ACTIVITY, VG_DOCK_CHANGED, VG_DOCK_EDIT, VG_DOCK_ITEMS, VG_DOCK_PINNED,
     VgDockItem, VgDockPin, VgDockWindow,
 };
@@ -138,6 +139,28 @@ impl Host {
         let scene = dock_scene(revision, items, rollback)?;
         // SAFETY: the scene has no pointers and the native host copies it synchronously.
         check(unsafe { ffi::vg_dock_set(self.raw.as_ptr(), &scene) })
+    }
+
+    pub fn material_defaults(&mut self, mut clear: VgCmd, mut frost: VgCmd) -> Result<(), i32> {
+        clear.size = size_of::<VgCmd>() as u32;
+        frost.size = clear.size;
+        // SAFETY: both fixed-size commands are copied synchronously.
+        check(unsafe { ffi::vg_material_defaults(self.raw.as_ptr(), &clear, &frost) })
+    }
+
+    pub fn material_read(&mut self, ticket: u64) -> Result<VgCmd, i32> {
+        let mut cmd = VgCmd { size: size_of::<VgCmd>() as u32, ..VgCmd::default() };
+        // SAFETY: exclusive access to an initialized, checked output buffer.
+        check(unsafe { ffi::vg_material_read(self.raw.as_ptr(), ticket, &mut cmd) })?;
+        Ok(cmd)
+    }
+
+    pub fn material_finish(&mut self, ticket: u64, success: bool) -> Result<(), i32> {
+        // SAFETY: only an opaque ticket and a scalar cross the boundary.
+        match unsafe { ffi::vg_material_finish(self.raw.as_ptr(), ticket, success.into()) } {
+            VG_EXPIRED => Ok(()), // Native revocation already closed this editor.
+            result => check(result),
+        }
     }
 
     /// Success indicates acceptance. Terminal results arrive through poll.

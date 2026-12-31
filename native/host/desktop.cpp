@@ -2,6 +2,7 @@
 #include "desktop_prompt.h"
 #include "desktop_session.h"
 #include "host.h"
+#include "material_editor.h"
 #include "bar.h"
 #include "window_events.h"
 
@@ -85,6 +86,8 @@ struct Panel {
     POINT down{};
     SIZE current{};
     DesktopView view{};
+    MaterialEditor editor;
+    uint32_t finishing{};
     std::unique_ptr<dock::Bar> bar;
     dock::WindowEvents events;
     WPARAM refreshPending{};
@@ -162,6 +165,7 @@ struct Panel {
         const float dpi = GetDpiForWindow(input) / 96.f;
         if (bar) bar->layout(view.geometry, info.rcWork, dpi);
         else view.geometry.layoutArea(info.rcWork, dpi);
+        if (view.params.size) view.geometry.radiusDip = view.params.radius;
         current = {};
         place();
         return true;
@@ -201,6 +205,8 @@ struct Panel {
         restarting.reset();
         status = reason;
         if (session) session->cancel();
+        finishing = 0;
+        editor.close();
         if (visual) ShowWindow(visual, SW_HIDE);
         live = false;
         stopDrag();
@@ -227,7 +233,8 @@ struct Panel {
 
     void request(Material material)
     {
-        if (!blocked() && !prompting && !demo && !IsIconic(input) && IsWindowVisible(input))
+        if (!blocked() && !prompting && !demo && !editor.visible() && !finishing &&
+            !IsIconic(input) && IsWindowVisible(input))
             host.intent(material == Material::Clear ? VG_WANT_CLEAR : VG_WANT_FROST);
     }
 
@@ -235,16 +242,43 @@ struct Panel {
     {
         view.params = cmd;
         view.material = cmd.preset == VG_CLEAR ? Material::Clear : Material::Frost;
-        if (bar) {
-            view.params.radius = 27.f;
-            bar->status(live, view.material == Material::Frost);
-        }
+        if (bar && cmd.op != VG_PREVIEW) bar->status(live, view.material == Material::Frost);
         if (view.geometry.radiusDip != view.params.radius) {
             view.geometry.radiusDip = view.params.radius;
             current = {};
             place();
         } else if (session && !session->cancelled()) {
             session->submit(view);
+        }
+    }
+
+    void edit(uint32_t action)
+    {
+        if (!live || blocked() || finishing || !session || session->cancelled()) return;
+        const auto values = action == VG_EDIT_UNDO ? view.params : editor.value();
+        if (!host.editMaterial(action, values)) {
+            if (action == VG_EDIT_APPLY) editor.finish(false);
+            return;
+        }
+        if (action != VG_EDIT_PREVIEW) finishing = action;
+        if (action == VG_EDIT_CANCEL) editor.close();
+    }
+
+    void editKey(WPARAM key)
+    {
+        if (!live || blocked() || prompting || awaiting || finishing || !session || session->cancelled()) {
+            if (bar && !blocked() && !live) bar->notice(L"请先选择清透或磨砂玻璃");
+            return;
+        }
+        const auto defaults = host.defaults(view.params.preset);
+        if (!defaults) return;
+        if (key == VK_F3) {
+            if (!editor.visible()) edit(VG_EDIT_UNDO);
+            return;
+        }
+        if (!editor.open(input, view.params, *defaults)) {
+            if (bar) bar->notice(L"无法安全显示材质编辑器");
+            else MessageBeep(MB_ICONWARNING);
         }
     }
 
@@ -303,6 +337,14 @@ struct Panel {
         if (host.closing()) {
             SendMessageW(input, WM_CLOSE, 0, 0);
             return;
+        }
+        if (const auto result = host.takeMaterialResult()) {
+            const auto action = std::exchange(finishing, 0u);
+            if (action == VG_EDIT_APPLY) editor.finish(*result);
+            if (action == VG_EDIT_UNDO) {
+                if (bar) bar->notice(*result ? L"已撤销上次应用" : L"无法撤销，请检查配置或应用记录");
+                else if (!*result) MessageBeep(MB_ICONWARNING);
+            }
         }
         const auto next = host.next();
         if (!next) return;
@@ -399,7 +441,8 @@ struct Panel {
         if (session->cancelled() || blocked()) return;
         if (IsIconic(input) || !IsWindowVisible(input) || (live && !IsWindowVisible(visual))) {
             pause(L"面板已隐藏 · 采集停止");
-        } else if (!excluded(input) || !excluded(visual) || (bar && !bar->excluded())) {
+        } else if (!excluded(input) || !excluded(visual) || (bar && !bar->excluded()) ||
+                   (editor.visible() && !editor.excluded())) {
             pause(L"窗口排除已失效", VG_EXCLUSION, E_ACCESSDENIED);
         } else if (session->timedOut(GetTickCount64())) {
             pause(L"采集或呈现超时", VG_DEVICE, DXGI_ERROR_WAIT_TIMEOUT);
@@ -433,6 +476,8 @@ struct Panel {
             SetWindowTextW(input, bar ? L"Vitra Dock · 正在采集" : L"Vitra Glass · 正在采集");
             publish();
         }
+        if (live && session->presentedSeq() == view.params.seq)
+            observeMaterial(input, view.params.transparency);
         if (live && awaiting && session->presentedSeq() == awaiting) {
             host.complete(std::exchange(awaiting, 0), VG_APPLIED);
         }
@@ -566,7 +611,7 @@ struct Panel {
         if (tucked) zone.top = zone.bottom - std::max(1L, std::lround(20 * g.scale));
         POINT p{};
         const bool nearby = !dockPointer(input, p) || PtInRect(&zone, relative(p)) ||
-            GetTickCount64() < keepVisibleUntil || bar->interacting();
+            GetTickCount64() < keepVisibleUntil || bar->interacting() || editor.visible() || finishing;
         const bool retract = host.activity((nearby ? VG_DOCK_NEAR : 0) |
                                             (maximized ? VG_DOCK_MAXIMIZED : 0));
         if (tucked) {
@@ -603,6 +648,14 @@ struct Panel {
 
     LRESULT handle(UINT msg, WPARAM w, LPARAM l)
     {
+        if (msg == MaterialEditor::changed) {
+            if (editor.visible() && w >= VG_EDIT_PREVIEW && w <= VG_EDIT_CANCEL) edit(uint32_t(w));
+            return 0;
+        }
+        if (msg == WM_KEYDOWN && (w == VK_F2 || w == VK_F3)) {
+            if (!(l & (1LL << 30))) editKey(w);
+            return 0;
+        }
         if (bar) {
             if (auto result = bar->handle(msg, w, l, !restricted() && !prompting)) return *result;
             if ((blocked() || prompting) && ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
@@ -830,6 +883,7 @@ int run(HINSTANCE instance, VgHost& host)
             if (wait == WAIT_TIMEOUT || !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) continue;
             if (msg.message == WM_QUIT) break;
         } else if ((result = GetMessageW(&msg, nullptr, 0, 0)) <= 0) break;
+        if (panel.editor.route(msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

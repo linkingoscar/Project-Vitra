@@ -68,6 +68,7 @@ add_library(vitra_desktop STATIC native/host/desktop_session.cpp
 target_include_directories(vitra_desktop PRIVATE native/capture)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
 add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp native/host/dock_visibility.cpp
+    native/host/material_editor.cpp
     native/dock/bar.cpp native/dock/menu.cpp native/dock/catalog.cpp
     native/dock/drop.cpp native/dock/tray.cpp native/dock/window_events.cpp
     native/dock/tray_organizer.cpp native/dock/tray_explorer.cpp)
@@ -178,8 +179,15 @@ if(BUILD_TESTING)
     add_executable(vitra_wgc_window tests/wgc_window.cpp native/capture/monitor.cpp)
     target_compile_definitions(vitra_wgc_window PRIVATE VITRA_WGC_TEST_WINDOW)
     target_include_directories(vitra_wgc_window PRIVATE native/capture abi)
-    target_link_libraries(vitra_wgc_window PRIVATE vitra_glass windowsapp d3d11 user32 gdi32)
+    target_link_libraries(vitra_wgc_window PRIVATE vitra_glass windowsapp d3d11 user32 gdi32 ole32)
     add_test(NAME desktop.wgc_window COMMAND vitra_wgc_window)
+    add_executable(vitra_material_window tests/material_window.cpp)
+    target_link_libraries(vitra_material_window PRIVATE vitra_scene comctl32)
+    add_test(NAME material.window COMMAND vitra_material_window
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe"
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraGlassSynthetic.exe"
+        "${CMAKE_BINARY_DIR}/material-preview.bmp")
+    set_tests_properties(material.window PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
     set_tests_properties(desktop.wgc_window PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
     set_tests_properties(demo.window demo.composition desktop.window desktop.wgc_window host.protocol
         PROPERTIES RUN_SERIAL TRUE)

@@ -62,6 +62,10 @@ void VgHost::publish(uint64_t epoch, uint32_t state, uint32_t blockers, uint32_t
     if (epoch != snapshot.epoch) {
         preview.reset();
         action.reset();
+        editing.reset();
+        delivered.reset();
+        editResult.reset();
+        finalEdit = 0;
     }
     snapshot = {sizeof(VgEvent), VG_STATE, 0, epoch, hr, state, blockers, reason};
     dirty = true;
@@ -76,6 +80,60 @@ void VgHost::intent(uint32_t reason)
     action->kind = VG_INTENT;
     action->reason = reason;
     changed.notify_one();
+}
+
+int VgHost::defaults(const VgCmd& clear, const VgCmd& frost)
+{
+    std::lock_guard guard(mutex);
+    presets = {clear, frost};
+    return VG_OK;
+}
+
+std::optional<VgCmd> VgHost::defaults(uint32_t preset)
+{
+    std::lock_guard guard(mutex);
+    if (preset > VG_FROST || !presets[preset].size || stopping || control || action || finalEdit) return {};
+    return presets[preset];
+}
+
+bool VgHost::editMaterial(uint32_t reason, const VgCmd& values)
+{
+    std::lock_guard guard(mutex);
+    if (stopping || snapshot.state != VG_LIVE || snapshot.blockers || finalEdit ||
+        reason < VG_EDIT_PREVIEW || reason > VG_EDIT_UNDO || !valid(values)) return false;
+    // There is one replaceable preview. A terminal action supersedes it
+    // and bars further updates until the matching result is consumed.
+    editing = Edit{++nextEdit, reason, values};
+    if (reason != VG_EDIT_PREVIEW) finalEdit = nextEdit;
+    changed.notify_one();
+    return true;
+}
+
+int VgHost::readMaterial(uint64_t ticket, VgCmd& values)
+{
+    std::lock_guard guard(mutex);
+    if (!delivered || ticket != delivered->ticket) return VG_EXPIRED;
+    values = delivered->values;
+    delivered.reset();
+    return VG_OK;
+}
+
+int VgHost::finishMaterial(uint64_t ticket, bool success)
+{
+    {
+        std::lock_guard guard(mutex);
+        if (!ticket || ticket != finalEdit || editResult) return VG_EXPIRED;
+        editResult = success;
+    }
+    wake();
+    return VG_OK;
+}
+
+std::optional<bool> VgHost::takeMaterialResult()
+{
+    std::lock_guard guard(mutex);
+    if (editResult) finalEdit = 0;
+    return std::exchange(editResult, std::nullopt);
 }
 
 // Called with the mutex held. Unlike status notifications, terminal replies
@@ -187,7 +245,7 @@ int VgHost::poll(uint32_t timeout, VgEvent& out)
 {
     std::unique_lock lock(mutex);
     if (!changed.wait_for(lock, std::chrono::milliseconds(timeout),
-        [&] { return count || dirty || action || stopping ||
+        [&] { return count || dirty || action || editing || stopping ||
                      (dock && (dock->changed || dock->pending || dock->activityPending)); }))
         return VG_TIMEOUT;
     if (count) {
@@ -200,6 +258,12 @@ int VgHost::poll(uint32_t timeout, VgEvent& out)
     } else if (action) {
         out = *action;
         action.reset();
+    } else if (!stopping && editing) {
+        delivered = std::exchange(editing, std::nullopt);
+        out = snapshot;
+        out.kind = VG_MATERIAL;
+        out.seq = delivered->ticket;
+        out.reason = delivered->reason;
     } else if (!stopping && dock && dock->pending) {
         out = snapshot;
         out.kind = VG_DOCK_EDIT;
@@ -494,6 +558,26 @@ extern "C" int32_t __cdecl vg_dock_set(VgHost* host, const VgDockScene* scene)
     if (scene->version != VG_DOCK_VERSION) return VG_VERSION;
     if (!validDock(*scene, false)) return VG_INVALID;
     return boundary([&] { return host->setDock(*scene); });
+}
+
+extern "C" int32_t __cdecl vg_material_defaults(VgHost* host, const VgCmd* clear, const VgCmd* frost)
+{
+    if (!host || !clear || !frost || clear->size != sizeof(VgCmd) || frost->size != sizeof(VgCmd) ||
+        clear->preset != VG_CLEAR || frost->preset != VG_FROST || !valid(*clear) || !valid(*frost))
+        return VG_INVALID;
+    return boundary([&] { return host->defaults(*clear, *frost); });
+}
+
+extern "C" int32_t __cdecl vg_material_read(VgHost* host, uint64_t ticket, VgCmd* out)
+{
+    if (!host || !out || out->size != sizeof(VgCmd)) return VG_INVALID;
+    return boundary([&] { return host->readMaterial(ticket, *out); });
+}
+
+extern "C" int32_t __cdecl vg_material_finish(VgHost* host, uint64_t ticket, uint32_t success)
+{
+    if (!host || success > 1) return VG_INVALID;
+    return boundary([&] { return host->finishMaterial(ticket, success != 0); });
 }
 
 extern "C" int32_t __cdecl vg_submit(VgHost* host, const VgCmd* cmd)

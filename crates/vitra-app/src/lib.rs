@@ -1,13 +1,16 @@
 #![forbid(unsafe_code)]
 
 mod dock;
+mod editing;
+mod materials;
 
+use materials::Profiles;
 use std::process::ExitCode;
 use vitra_core::{Action, Command, Controller, Mode, Preset};
 use vitra_sys as sys;
 
-fn encode(request: Command) -> Result<sys::VgCmd, i32> {
-    let material = request.preset.material();
+fn encode(request: Command, profiles: &Profiles) -> Result<sys::VgCmd, i32> {
+    let material = profiles.get(request.preset);
     if !material.valid() {
         return Err(sys::VG_INVALID);
     }
@@ -49,7 +52,8 @@ fn mode(event: sys::VgEvent) -> Mode {
 }
 
 fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Result<(), i32> {
-    let mut controller = Controller::new(solid);
+    let mut editor = editing::Editor::open(host, dock.is_some())?;
+    let mut controller = Controller::with_preset(solid || editor.safe_start(), editor.saved.selected);
     let mut visibility = dock.as_ref().map(|d| dock::autohide::AutoHide::start(d, host)).transpose()?;
     let mut retry = false;
     loop {
@@ -78,7 +82,11 @@ fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Res
                         Err(code) => return Err(code),
                     }
                 }
-                sys::VG_STATE => controller.state(event.epoch, mode(event)),
+                sys::VG_STATE => {
+                    controller.state(event.epoch, mode(event));
+                    editor.state(event.epoch, mode(event));
+                }
+                sys::VG_MATERIAL => editor.handle(host, &mut controller, event)?,
                 sys::VG_INTENT => match event.reason {
                     sys::VG_WANT_CLEAR => controller.choose(event.epoch, Preset::Clear),
                     sys::VG_WANT_FROST => controller.choose(event.epoch, Preset::Frost),
@@ -86,6 +94,7 @@ fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Res
                 },
                 sys::VG_APPLIED | sys::VG_REJECTED | sys::VG_QUIESCED | sys::VG_FAULT => {
                     controller.receipt(event.seq);
+                    editor.receipt(host, &mut controller, event)?;
                     if event.kind == sys::VG_FAULT {
                         controller.fault(event.epoch);
                     }
@@ -103,8 +112,11 @@ fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Res
         if let (Some(policy), Some(d)) = (&mut visibility, &dock) {
             policy.tick(d, host)?;
         }
+        if editor.busy() {
+            continue;
+        }
         if let Some(request) = controller.command() {
-            match host.submit(encode(request)?) {
+            match host.submit(encode(request, &editor.saved)?) {
                 Ok(()) => controller.accepted(),
                 Err(sys::VG_BUSY) => retry = true,
                 Err(sys::VG_EXPIRED) => controller.expired(),
@@ -159,7 +171,7 @@ mod tests {
                 seq: 4,
                 epoch: 9,
                 preset: Preset::Frost,
-            })
+            }, &Profiles::defaults(false))
             .unwrap();
             assert_eq!((cmd.op, cmd.flags, cmd.seq, cmd.epoch), (op, flags, 4, 9));
             assert_eq!((cmd.preset, cmd.refraction, cmd.dispersion), (sys::VG_FROST, 0.0, 0.0));

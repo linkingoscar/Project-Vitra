@@ -1,0 +1,186 @@
+//! Optical edits have no capture privileges. The UI posts value snapshots,
+//! the controller owns the file transaction, and presentation is the commit fence.
+use crate::materials::{Draft, Profiles, Store};
+use crate::{encode, sys, Action, Command, Controller, Mode, Preset};
+
+struct Pending {
+    ticket: u64,
+    request: Command,
+    original: Preset,
+    reason: u32,
+    write: Option<(Profiles, Draft)>,
+}
+
+pub(crate) struct Editor {
+    store: Store,
+    pub saved: Profiles,
+    undo: Option<Profiles>,
+    pending: Option<Pending>,
+}
+
+fn edited(mut profiles: Profiles, preset: Preset, values: sys::VgCmd) -> Option<Profiles> {
+    let mut material = profiles.get(preset);
+    material.transparency = values.transparency;
+    material.blur = values.blur;
+    material.refraction = values.refraction;
+    material.highlight = values.highlight;
+    material.dispersion = values.dispersion;
+    material.radius = values.radius;
+    profiles.set(preset, material);
+    profiles.valid().then_some(profiles)
+}
+
+impl Editor {
+    pub fn open(host: &mut sys::Host, dock: bool) -> Result<Self, i32> {
+        let defaults = Profiles::defaults(dock);
+        let cmd = |preset| encode(Command { seq: 1, epoch: 0, action: Action::Apply, preset }, &defaults);
+        host.material_defaults(cmd(Preset::Clear)?, cmd(Preset::Frost)?)?;
+        let (store, saved) = Store::open(dock);
+        Ok(Self { store, saved, undo: None, pending: None })
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn safe_start(&self) -> bool {
+        self.store.safe_start
+    }
+
+    pub fn state(&mut self, epoch: u64, mode: Mode) {
+        if self.pending.as_ref().is_some_and(|p| p.request.epoch != epoch || mode != Mode::Live) {
+            self.pending = None; // Drop the draft and writer lock on session revocation.
+        }
+    }
+
+    pub fn handle(
+        &mut self, host: &mut sys::Host, controller: &mut Controller, event: sys::VgEvent,
+    ) -> Result<(), i32> {
+        let values = match host.material_read(event.seq) {
+            Ok(values) => values,
+            Err(sys::VG_EXPIRED) => return Ok(()),
+            Err(code) => return Err(code),
+        };
+        let original = match values.preset {
+            sys::VG_CLEAR => Preset::Clear,
+            sys::VG_FROST => Preset::Frost,
+            _ => return Err(sys::VG_INVALID),
+        };
+        let Some(mut request) = controller.material_command(event.epoch, original) else {
+            return host.material_finish(event.seq, false);
+        };
+        let next = match event.reason {
+            sys::VG_EDIT_PREVIEW => {
+                let Some(next) = edited(self.saved, original, values) else { return Ok(()) };
+                let mut cmd = encode(request, &next)?;
+                cmd.op = sys::VG_PREVIEW;
+                return match host.submit(cmd) {
+                    Err(sys::VG_EXPIRED | sys::VG_BUSY) => Ok(()),
+                    result => result,
+                };
+            }
+            sys::VG_EDIT_CANCEL => None,
+            sys::VG_EDIT_APPLY => edited(self.saved, original, values),
+            sys::VG_EDIT_UNDO => match self.undo {
+                Some(previous) => Some(previous),
+                None => return host.material_finish(event.seq, false),
+            },
+            _ => return Err(sys::VG_VERSION),
+        };
+        // A failed stage takes the same render path as cancel. The UI waits
+        // for restoration of the actual frame before displaying the error.
+        let write = next.and_then(|n| self.store.stage(&self.saved, &n).ok().map(|d| (n, d)));
+        if let Some((target, _)) = &write {
+            request.preset = target.selected;
+        }
+        self.submit(host, Pending { ticket: event.seq, request, original, reason: event.reason, write })
+    }
+
+    fn submit(&mut self, host: &mut sys::Host, pending: Pending) -> Result<(), i32> {
+        let target = pending.write.as_ref().map_or(&self.saved, |(n, _)| n);
+        match host.submit(encode(pending.request, target)?) {
+            Ok(()) => {
+                self.pending = Some(pending);
+                Ok(())
+            }
+            Err(sys::VG_EXPIRED | sys::VG_BUSY) => host.material_finish(pending.ticket, false),
+            Err(code) => Err(code),
+        }
+    }
+
+    pub fn receipt(
+        &mut self, host: &mut sys::Host, controller: &mut Controller, event: sys::VgEvent,
+    ) -> Result<(), i32> {
+        if !self.pending.as_ref().is_some_and(|p| p.request.seq == event.seq) {
+            return Ok(());
+        }
+        let mut pending = self.pending.take().unwrap();
+        if event.kind != sys::VG_APPLIED || event.epoch != pending.request.epoch
+            || crate::mode(event) != Mode::Live
+        {
+            return host.material_finish(pending.ticket, false);
+        }
+        let Some((next, draft)) = pending.write.take() else {
+            return host.material_finish(pending.ticket, pending.reason == sys::VG_EDIT_CANCEL);
+        };
+        if draft.commit().is_err() {
+            // Disk replacement can still fail after a successful render.
+            // Re-submit the last committed optics with a fresh sequence.
+            let Some(request) = controller.material_command(event.epoch, pending.original) else {
+                return host.material_finish(pending.ticket, false);
+            };
+            pending.request = request;
+            return self.submit(host, pending);
+        }
+        if pending.reason == sys::VG_EDIT_UNDO {
+            self.undo = None;
+        } else if next != self.saved {
+            self.undo = Some(self.saved);
+        }
+        self.saved = next;
+        host.material_finish(pending.ticket, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_share_sequence_but_cannot_resume_or_replace_consent() {
+        let mut controller = Controller::with_preset(false, Preset::Frost);
+        controller.state(7, Mode::Solid);
+        assert!(controller.material_command(7, Preset::Clear).is_none());
+        let consent = controller.command().unwrap();
+        assert_eq!((consent.action, consent.preset), (Action::AskConsent, Preset::Frost));
+        controller.accepted();
+        controller.state(8, Mode::Live);
+        assert!(controller.material_command(8, Preset::Clear).is_none());
+        controller.receipt(consent.seq);
+        assert!(controller.material_command(7, Preset::Frost).is_none());
+        let preview = controller.material_command(8, Preset::Frost).unwrap();
+        assert_eq!((preview.seq, preview.action), (consent.seq + 1, Action::Apply));
+        controller.choose(8, Preset::Clear);
+        assert!(controller.material_command(8, Preset::Frost).is_none());
+        assert_eq!(controller.command().unwrap().seq, preview.seq + 1);
+        controller.state(9, Mode::Blocked);
+        assert!(controller.material_command(9, Preset::Frost).is_none());
+    }
+
+    #[test]
+    fn edits_only_change_visible_fields_and_preserve_the_other_preset() {
+        let saved = Profiles::defaults(true);
+        let values = sys::VgCmd {
+            radius: 16.0, transparency: 0.83, tint_rgb: 0, edge: 0.0,
+            ..sys::VgCmd::default()
+        };
+        let next = edited(saved, Preset::Frost, values).unwrap();
+        assert_eq!(next.clear, saved.clear);
+        assert_eq!(next.frost.edge, saved.frost.edge);
+        assert_eq!(next.frost.tint_rgb, saved.frost.tint_rgb);
+        assert_eq!((next.selected, next.frost.radius), (Preset::Frost, 16.0));
+        let invalid = sys::VgCmd { refraction: 2.0, ..values };
+        assert!(edited(saved, Preset::Frost, invalid).is_none());
+        assert!(edited(saved, Preset::Clear, sys::VgCmd { blur: f32::NAN, ..values }).is_none());
+    }
+}

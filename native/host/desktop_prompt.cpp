@@ -3,6 +3,7 @@
 #include <wrl/client.h>
 
 void vitra::observeDock(HWND, uint64_t, uint32_t, bool, uint64_t) {}
+void vitra::observeMaterial(HWND, float) {}
 
 bool vitra::dockPointer(HWND, POINT& point)
 {
