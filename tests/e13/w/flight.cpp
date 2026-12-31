@@ -64,6 +64,57 @@ void timing()
     require(stalled.advance(5, true) == Step::stop, "resume replayed old restore");
 }
 
+void standalone()
+{
+    const auto hwnd = reinterpret_cast<HWND>(UINT_PTR(28));
+    atrium::GenieFlightStateMachine upstream({.flightMs = 1000 * flightSeconds});
+    upstream.BeginRestore(hwnd, 0, [] {});
+    Flight motion;
+    motion.beginRestore(0);
+    require(!motion.awaitingMinimize() && motion.position() == 1, "waiting for a second minimize");
+    for (int ms = 0; ms < 400; ms += 20) {
+        require(upstream.Tick(ms).empty(), "Atrium landed early");
+        const auto frames = upstream.ActiveFrames();
+        require(motion.advance(ms / 1000., true) == Step::draw && frames.size() == 1 &&
+                std::abs(motion.position() - frames.front().meshT) < .00001f, "independent restore drift");
+        auto interrupted = motion;
+        require(interrupted.advance(ms / 1000., false) == Step::stop, "external restore not respected");
+    }
+    auto stalled = motion;
+    require(stalled.advance(2, true) == Step::stop, "restore survived timeout");
+    require(upstream.Tick(400).size() == 1 && motion.advance(.4, true) == Step::landed &&
+            motion.position() == 0, "independent restore missed Atrium landing");
+
+    MONITORINFO screen{sizeof(screen), {-1920, -1080, 0, 0}, {-1880, -1020, 0, 0}};
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    placement.showCmd = SW_SHOWMINIMIZED;
+    for (const LONG percent : {100, 125, 150, 200}) {
+        placement.rcNormalPosition = {-1700, -900, -1700 + 5 * percent, -900 + 3 * percent};
+        auto expected = placement.rcNormalPosition;
+        OffsetRect(&expected, 40, 60);
+        const auto normal = restoreBounds(placement, false, screen);
+        const auto tool = restoreBounds(placement, true, screen);
+        require(EqualRect(&expected, &normal) && EqualRect(&placement.rcNormalPosition, &tool),
+                "workspace offset or physical scale applied twice");
+    }
+    const auto rejected = [&] {
+        const auto box = restoreBounds(placement, false, screen);
+        require(IsRectEmpty(&box), "unsafe restore geometry");
+    };
+    placement.flags = WPF_RESTORETOMAXIMIZED;
+    rejected();
+    placement.flags = 0;
+    placement.showCmd = SW_SHOWNORMAL;
+    rejected();
+    placement.showCmd = SW_SHOWMINIMIZED;
+    for (RECT rect : {RECT{}, RECT{100, 100, 600, 400}, RECT{LONG_MAX - 50, -800, LONG_MAX, -200},
+                      RECT{LONG_MIN, -800, LONG_MAX, -200}}) {
+        placement.rcNormalPosition = rect;
+        rejected();
+    }
+    std::puts("W4 independent Atrium restore 0-400 ms and workspace geometry 100/125/150/200% passed");
+}
+
 // Evaluate the same normalized row on a bottom-facing canonical plane.
 // Lume's modern X wave needs a textured mesh. Its Y and classic row depth
 // can be compared directly to Vitra's axis-aligned DWM split positions.
@@ -148,6 +199,7 @@ int main()
 {
     try {
         timing();
+        standalone();
         geometry();
         std::puts("Atrium reversal/rows/bounds and Lume axial comparison passed without DWM");
         return 0;
