@@ -518,16 +518,32 @@ void streaming(Launcher& panel, const fs::path& root)
     stack::Reader reader;
     const auto dir = persisted->folders.front();
     const auto request = reader.open(dir);
+    std::vector<AppEntry> files;
+    probe.view.begin(request, dir, dir, files);
     const auto until = GetTickCount64() + 6000;
-    while (!(probe.view.snapshot = reader.take(request)) && GetTickCount64() < until) Sleep(2);
-    require(probe.view.snapshot && probe.view.snapshot->error == stack::Error::None, "private directory identity");
-    const AppEntry file{L"项目513.txt", dir + L"\\项目513.txt"};
-    require(!probe.verify(hwnd, file, true, true) && !probe.verify(hwnd, {file.label, original}, false, true) &&
-            probe.verify(hwnd, file, false, true), "reject folders and foreign paths before S5");
+    while (probe.view.request && GetTickCount64() < until) {
+        if (auto batch = reader.take(request))
+            probe.view.accept(std::move(*batch), stack::Reader::batchSize, files);
+        else Sleep(2);
+    }
+    require(probe.view.snapshot && files.size() == 1000 && !probe.view.request &&
+            !probe.verify(hwnd, files.size(), true) && probe.verify(hwnd, 0, true),
+            "select first original entry after final batch");
     const auto verified = probe.check.get();
     constexpr bool hasS5 = launcher::CanValidateFile<stack::Batch, stack::Entry>;
     require(hasS5 ? verified == stack::Error::None : verified == stack::Error::Invalid,
             "file result must require S5 validation");
+    if (hasS5) {
+        const fs::path file = files.front().source;
+        const auto moved = child / L"hold.tmp";
+        fs::rename(file, moved);
+        require(bool(std::ofstream(file) << "replacement"), "replace selected file at the same path");
+        require(probe.verify(hwnd, 0, true), "recheck original file");
+        const auto changed = probe.check.get();
+        fs::remove(file);
+        fs::rename(moved, file);
+        require(changed == stack::Error::Changed, "worker accepted replacement as original");
+    }
     probe.cancel(hwnd);
     reader.cancel();
     require(!probe.pending && persisted->replaceFolder(dir, original) && persisted->save(root),

@@ -72,22 +72,24 @@ struct StackPanel {
 
     // Retain at most one outstanding check. Closing a panel invalidates
     // the selection immediately without waiting on a slow disk.
-    bool verify(HWND window, const AppEntry& entry, bool folder, bool fileSearch)
+    bool verify(HWND window, size_t record, bool fileSearch)
     {
-        if (!view.snapshot || (check.valid() && !ready())) return false;
+        const auto selected = view.entry(record);
+        if (!selected || !view.snapshot || (check.valid() && !ready())) return false;
+        const bool folder = view.folder(record);
         if (fileSearch && (folder || view.snapshot->directory != view.snapshot->root ||
-                           entry.source != view.snapshot->root + L"\\" + entry.label)) return false;
+                           selected->path != view.snapshot->root + L"\\" + selected->name)) return false;
         if (!SetTimer(window, timer, 16, nullptr)) return false;
         try {
-            check = std::async(std::launch::async, [batch = *view.snapshot, entry, folder, fileSearch] {
+            check = std::async(std::launch::async, [batch = *view.snapshot, entry = *selected, folder, fileSearch] {
                 if (!folder && (fileSearch || CanValidateFile<stack::Batch, stack::Entry>))
-                    return fileStatus(batch, stack::Entry{stack::Kind::File, entry.label, entry.source});
+                    return fileStatus(batch, entry);
                 return stack::currentDirectory(batch) ? stack::Error::None : stack::Error::Changed;
             });
         } catch (const std::system_error&) {
             return false;
         }
-        pending = Selection{view.snapshot->request, entry, folder};
+        pending = Selection{view.snapshot->request, {selected->name, selected->path}, folder};
         return true;
     }
 

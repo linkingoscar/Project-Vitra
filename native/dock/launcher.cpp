@@ -945,7 +945,7 @@ void Launcher::choose(int index, bool customize)
             display(index);
         }
         if (stackPanel.pending) return;
-        if (!stackPanel.verify(window, item, stackPanel.view.folder(record), scope == Scope::Files))
+        if (!stackPanel.verify(window, record, scope == Scope::Files))
             message = L"暂时无法核对，请稍后重试";
         InvalidateRect(window, nullptr, FALSE);
 #endif
