@@ -1,5 +1,7 @@
 #pragma once
 #include "art.h"
+#include "atrium/taskbar_volume_gesture.h"
+#include "lume_frame_clock.h"
 #include "app_index.h"
 #include "catalog.h"
 #include "drop.h"
@@ -65,6 +67,8 @@ private:
     SIZE size{};
     ULONGLONG until{}, nextScan{};
     double frame{};
+    lume::platform::windows::FrameClock clock;
+    atrium::TaskbarVolumeWheel pageWheel;
     std::optional<double> pointerX;
     UINT scanInterval{1000};
     bool animating{}, reduced{};
@@ -87,6 +91,7 @@ private:
     void target(int hover, int focus, std::optional<double> pointer = {});
     void motionPreference();
     void scheduleMotion();
+    void stepMotion(double now);
     bool draw();
 };
 

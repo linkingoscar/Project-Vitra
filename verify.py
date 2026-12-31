@@ -13,7 +13,7 @@ MANIFESTS = {
     "atrium": "124236ccdcd639d610985616f210d06f255e08996fc441ac1b0400ac06fe599e",
     "atrium-dock": "c19b3e623f178cfdfbd0ab196c41614b55e6aeb24b119a7d85e91168ac3e1ea4",
 }
-MODULES_SHA256 = "4e815014bb7e6a614ca2cdb4df07c60ecb6c95a3bab4104e5134eba49cfc3626"
+MODULES_SHA256 = "6f209657dbe5d4145a60ebf4c6fe42e8f704ba1c06edae369d7dbba4bd8d5de7"
 
 
 def check_modules(root, expected, errors):

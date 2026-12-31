@@ -27,6 +27,25 @@ void placement()
     const auto tiny = menu_layout::place({3, 7, 74, 27}, 80, 52, 2, 20);
     require(tiny.bounds.left >= 3 && tiny.bounds.top >= 7 && tiny.bounds.right <= 74 &&
             tiny.bounds.bottom <= 27 && tiny.shown == 1 && tiny.line > 0, "tiny work area");
+    const RECT pixel{-2, -4, -1, -3};
+    const auto one = menu_layout::place(pixel, -2, -4, 1, 10);
+    require(one.shown == 1 && one.line == 1 && !one.pad && EqualRect(&one.bounds, &pixel),
+            "one-pixel work area");
+    // A menu fitting exactly above its anchor stays there. One less pixel
+    // flips it below, without covering the anchor or dropping the final row.
+    const int x = -1109, boundary = work.top + 2 * 8 + 5 * 36;
+    const auto fit = menu_layout::place(work, x, boundary, 1, 5);
+    const auto flip = menu_layout::place(work, x, boundary - 1, 1, 5);
+    require(fit.bounds.top == work.top && fit.bounds.bottom == boundary && fit.shown == 5 &&
+            flip.bounds.top == boundary - 1 && flip.shown == 5 && flip.bounds.left == x - 152 &&
+            flip.bounds.right == x + 152, "anchor flip threshold");
+    const auto odd = menu_layout::place(work, x, -620, 1.0625f, 10);
+    require(odd.bounds.left == x - 161 && odd.bounds.right == x + 162 && odd.bounds.bottom == -620,
+            "odd-width menu drifted on a negative-origin monitor");
+    const auto tied = menu_layout::place({-300, -135, 282, 65}, 0, -35, 1, 40);
+    require(tied.bounds.bottom == -35 && tied.shown == 2 &&
+            tied.bounds.bottom - tied.bounds.top == 2 * tied.pad + tied.shown * tied.line,
+            "equal short viewports must prefer complete rows above");
     require(!menu_layout::place({}, 0, 0, 1, 2).shown, "empty work area");
 }
 
@@ -54,6 +73,15 @@ void scrolling()
     require(!list.scroll.Scrolls() && list.hit(0) == 0 && list.current == 0, "old scroll survived replacement");
     list.wheel(-120, 3, 1500, false);
     require(list.current == 1, "short menu moved more than one row");
+    list.wheel(-90, 3, 1510, false);
+    list.select(0);
+    list.wheel(-30, 3, 1520, false);
+    require(list.current == 0, "keyboard selection inherited partial wheel motion");
+    list.wheel(30, 3, 1530, false);
+    list.wheel(-90, 3, 1540, false);
+    require(list.current == 0, "opposite precision deltas failed to cancel");
+    list.wheel(-30, 3, 1550, false);
+    require(list.current == 1, "a complete wheel notch was lost");
 }
 
 unsigned selected{}, dismissed{};

@@ -120,12 +120,15 @@ inline bool stepSpring(lume::platform::windows::DockSpring& spring, float goal, 
     return spring.value != goal || spring.velocity != 0;
 }
 
-// The MacDock curve drives applications. V stays on its side of the divider.
-inline bool advance(Art& art, float dpi, std::optional<double> pointerX, double elapsedMs, bool reduced)
+// Snap places a fresh page immediately. Reduced motion also suppresses
+// magnification, but keeps hover text, keyboard focus and a static press inset.
+inline bool advance(Art& art, float dpi, std::optional<double> pointerX, double elapsedMs,
+                    bool reduced, bool snap = false)
 {
     const auto count = int(art.tiles.size());
-    const int hot = art.hovered >= 0 ? art.hovered : art.focused;
+    const int hot = reduced ? -1 : (art.hovered >= 0 ? art.hovered : art.focused);
     const bool dragging = art.pressed >= 0 && art.pressed != art.hovered;
+    const bool immediate = snap || reduced;
     constexpr motion::Grid grid{padding + pitch / 2, iconBottom, iconSize, pitch,
                                 double(maxIconSize) / iconSize, motion::Curve::MacDock, true};
     std::optional<double> focus;
@@ -135,14 +138,14 @@ inline bool advance(Art& art, float dpi, std::optional<double> pointerX, double 
             focus = std::clamp(*pointerX / dpi, grid.firstCenter, grid.firstCenter + grid.pitch * (count - 1));
     }
     const double ms = std::isfinite(elapsedMs) ? std::clamp(elapsedMs, 0., 100.) : 0;
-    const bool moving = art.row.advance(grid, art.tiles.size(), focus, ms / 1000., reduced, dragging);
+    const bool moving = art.row.advance(grid, art.tiles.size(), focus, ms / 1000., immediate, dragging);
     using namespace lume::platform::windows;
     const float dt = float(ms / 1000.);
     const bool menu = stepSpring(art.menuZoom, !dragging && hot == count ? 1.f : 0.f, dt,
-                                 MagnifyOmega, MagnifyZeta, reduced || dragging);
+                                 MagnifyOmega, MagnifyZeta, immediate || dragging);
     const bool down = art.pressed >= 0;
     const bool pressing = stepSpring(art.pressDepth, down ? 1.f : 0.f, dt,
-                                    SlideOmega * (down ? 2.5f : 1.5f), SlideZeta, reduced || dragging);
+                                    SlideOmega * (down ? 2.5f : 1.5f), SlideZeta, immediate || dragging);
     if (!down && !pressing) art.released = -1;
     art.trackPixels(dpi);
     return moving || menu || pressing;

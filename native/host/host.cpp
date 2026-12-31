@@ -166,11 +166,29 @@ void VgHost::complete(uint64_t seq, uint32_t kind, uint32_t reason, HRESULT hr)
     if (pending) wake();
 }
 
+void VgHost::visibilityChanged()
+{
+    std::lock_guard guard(mutex);
+    if (stopping || !dock || dock->activityPending) return;
+    dock->activityPending = true;
+    changed.notify_one();
+}
+
+bool VgHost::activity(uint32_t flags)
+{
+    auto& state = dock->visibility;
+    const auto before = state.sample.load();
+    const bool retract = state.activity(flags);
+    if (before != state.sample.load()) visibilityChanged();
+    return retract;
+}
+
 int VgHost::poll(uint32_t timeout, VgEvent& out)
 {
     std::unique_lock lock(mutex);
     if (!changed.wait_for(lock, std::chrono::milliseconds(timeout),
-        [&] { return count || dirty || action || stopping || (dock && (dock->changed || dock->pending)); }))
+        [&] { return count || dirty || action || stopping ||
+                     (dock && (dock->changed || dock->pending || dock->activityPending)); }))
         return VG_TIMEOUT;
     if (count) {
         out = replies[head];
@@ -192,6 +210,11 @@ int VgHost::poll(uint32_t timeout, VgEvent& out)
         dock->changed = false;
         out = snapshot;
         out.kind = VG_DOCK_CHANGED;
+        out.reason = 0;
+    } else if (!stopping && dock && dock->activityPending) {
+        dock->activityPending = false;
+        out = snapshot;
+        out.kind = VG_DOCK_ACTIVITY;
         out.reason = 0;
     } else return VG_CLOSING;
     return VG_OK;

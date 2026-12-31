@@ -15,6 +15,11 @@
         "copy": "native/modules/atrium/panel_capture_bounds.h"
       },
       {
+        "source": "native/core/taskbar_volume_gesture.h",
+        "blob": "dc68219d414b44d0f1f7b5ec9751a4f6ae1f3b1a",
+        "copy": "native/modules/atrium/taskbar_volume_gesture.h"
+      },
+      {
         "source": "native/core/ui/touch_gestures.h",
         "blob": "89dd6fc257306f224f38108947eaee161a26de7a",
         "copy": "native/modules/atrium/touch_gestures.h"
@@ -164,6 +169,18 @@
         "source": "native-rebuild/core/widget/snap_geometry.h",
         "blob": "d6677c5951e2792e78dfb69426f869590227ad6e",
         "copy": "native/modules/lume_snap_geometry.h"
+      },
+      {
+        "source": "native-rebuild/platform/windows/dock/frame_clock.h",
+        "blob": "bab56856785d2a2a279e48c977c823d486843613",
+        "copy": "native/modules/lume_frame_clock.h"
+      },
+      {
+        "source": "native-rebuild/platform/windows/dock/dock_window.cpp",
+        "blob": "e0349d4fe91d2abb42d0ac73fffcfe65c4c60b18",
+        "adapted": [
+          "native/dock/bar.cpp"
+        ]
       },
       {
         "source": "native-rebuild/platform/windows/dock/dock_spring.h",

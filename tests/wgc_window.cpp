@@ -10,6 +10,13 @@
 namespace {
 constexpr int width = 320, height = 180;
 
+int failure(const char* operation)
+{
+    const auto code = GetLastError();
+    std::printf("WGC %s failed Win32=0x%08lX\n", operation, code);
+    return 1;
+}
+
 void checkLateCallbacks()
 {
     using vitra::SessionSignal;
@@ -66,21 +73,25 @@ LRESULT CALLBACK paint(HWND hwnd, UINT message, WPARAM w, LPARAM l)
 
 void capture(HWND owned, HANDLE cancel)
 {
+    std::puts("WGC creating GPU and readback texture");
     auto gpu = atrium::Gpu::ForMonitor(MonitorFromWindow(owned, MONITOR_DEFAULTTONEAREST));
     const D3D11_TEXTURE2D_DESC desc{1, 1, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
                                     D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
     winrt::com_ptr<ID3D11Texture2D> pixel;
     winrt::check_hresult(gpu.device->CreateTexture2D(&desc, nullptr, pixel.put()));
 
+    std::puts("WGC creating session for test window");
     vitra::MonitorCapture source(gpu, owned, width, height, cancel);
     vitra::LastFrame cache;
     const HANDLE signals[]{cancel, source.event()};
     const ULONGLONG until = GetTickCount64() + 12000;
     bool blue = false;
     unsigned reports{}, frames{};
+    std::puts("WGC session started, waiting for red");
     while (GetTickCount64() < until) {
         DWORD signaled = WaitForMultipleObjects(2, signals, FALSE, 250);
         if (signaled == WAIT_TIMEOUT) continue;
+        if (signaled == WAIT_FAILED) winrt::throw_last_error();
         if (signaled != WAIT_OBJECT_0 + 1) throw winrt::hresult_error(E_ABORT);
         bool coversCenter = false;
         if (!source.take([&](ID3D11Texture2D* frame, const VgDamage& damage) {
@@ -109,28 +120,36 @@ void capture(HWND owned, HANDLE cancel)
         if (blue) {
             std::printf("WGC damage reports=%u frames=%u center covered=%d\n", reports, frames, int(coversCenter));
             winrt::check_bool(coversCenter);
+            std::puts("WGC blue verified, revoking events and releasing session and GPU");
             return;
         }
+        std::puts("WGC red verified, requesting blue");
         blue = true;
         winrt::check_bool(PostMessageW(owned, WM_APP, 0, 0));
     }
+    std::printf("WGC timeout waiting for %s, frames=%u reports=%u\n", blue ? "blue" : "red", frames, reports);
     throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
 }
 } // namespace
 
-int main()
+int main() try
 {
+    // CTest redirects stdout. Keep the final completed stage even if a
+    // driver or provider terminates the process before normal CRT cleanup.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::puts("WGC initializing test window");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     winrt::handle cancel{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    if (!cancel) return failure("CreateEventW");
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpfnWndProc = paint;
     wc.lpszClassName = L"VitraWgcTest";
-    if (!cancel || !RegisterClassW(&wc)) return 1;
+    if (!RegisterClassW(&wc)) return failure("RegisterClassW");
     HWND owned = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"Vitra WGC test", WS_POPUP,
         20, 20, width, height, nullptr, nullptr, wc.hInstance, nullptr);
-    if (!owned) return 1;
+    if (!owned) return failure("CreateWindowExW");
     ShowWindow(owned, SW_SHOWNORMAL);
     UpdateWindow(owned);
     int result = 1;
@@ -140,7 +159,7 @@ int main()
             winrt::check_hresult(hr);
             checkLateCallbacks();
             capture(owned, cancel.get());
-            std::puts("WGC window passed");
+            std::puts("WGC capture resources released");
             result = 0;
         } catch (const winrt::hresult_error& error) {
             std::printf("WGC window HRESULT 0x%08X: %ls\n", static_cast<unsigned>(error.code()), error.message().c_str());
@@ -148,13 +167,21 @@ int main()
             std::printf("WGC window failed HRESULT 0x%08X\n", static_cast<unsigned>(winrt::to_hresult()));
         }
         if (SUCCEEDED(hr)) RoUninitialize();
-        PostMessageW(owned, WM_CLOSE, 0, 0);
+        std::printf("WGC worker exit=%d\n", result);
+        if (!PostMessageW(owned, WM_CLOSE, 0, 0)) failure("PostMessageW(WM_CLOSE)");
     });
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+    int message{};
+    while ((message = GetMessageW(&msg, nullptr, 0, 0)) > 0) DispatchMessageW(&msg);
+    if (message < 0) failure("GetMessageW");
     SetEvent(cancel.get());
     worker.join();
     DestroyWindow(owned);
     winrt::uninit_apartment();
+    if (message < 0) return 1;
+    if (!result) std::puts("WGC window passed");
     return result;
+} catch (...) {
+    std::printf("WGC main failed HRESULT 0x%08X\n", static_cast<unsigned>(winrt::to_hresult()));
+    return 1;
 }

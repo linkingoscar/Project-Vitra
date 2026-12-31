@@ -74,3 +74,11 @@ The E4 adaptations above were made by Project Vitra contributors on 2026-12-31.
 See third-party/modules.json for source paths, revisions, Git blob IDs and
 the destination of every copy or adaptation. Several modules are compiled
 only in regression tests pending integration into the application.
+
+## E7 changes
+
+On 2026-12-31 Project Vitra contributors integrated the unmodified Lume
+FrameClock and adapted frame handling from dock_window.cpp to Vitra's UI
+thread and timeout fallback. Atrium's unmodified TaskbarVolumeWheel handles
+high-resolution wheel input for paging and list navigation. Vitra does not
+change audio volume. The sources use the Lume and Atrium revisions above.

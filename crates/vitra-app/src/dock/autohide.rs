@@ -1,4 +1,4 @@
-//! Evaluate visibility on the controller's existing wakeups. No frame callbacks.
+//! Wake on coalesced activity changes and the MacDock policy's hide deadline.
 use super::{regular_path, Dock, Staged};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -45,6 +45,7 @@ pub(crate) struct AutoHide {
     policy: Visibility,
     mode: u32,
     reply: Option<(u32, bool)>,
+    deadline: Option<Duration>,
 }
 
 impl AutoHide {
@@ -52,7 +53,12 @@ impl AutoHide {
         let mode = dock.directory.as_deref().and_then(|dir| read_mode(dir).ok())
             .unwrap_or(sys::DOCK_FLOAT);
         host.init_visibility(mode)?;
-        Ok(Self { since: Instant::now(), policy: Visibility::default(), mode, reply: None })
+        Ok(Self { since: Instant::now(), policy: Visibility::default(), mode, reply: None, deadline: None })
+    }
+
+    pub(crate) fn wait_ms(&self) -> Option<u32> {
+        let left = self.deadline?.saturating_sub(self.since.elapsed());
+        Some(left.as_millis() as u32 + 1)
     }
 
     pub(crate) fn tick(&mut self, dock: &Dock, host: &mut sys::Host) -> Result<(), i32> {
@@ -73,7 +79,7 @@ impl AutoHide {
         // generation twice between ticks. Give a fresh away sample the full
         // grace period even if we missed its preceding near sample.
         let changed = self.reply.is_none_or(|(previous, _)| previous != sample);
-        let activity = Activity {
+        let mut activity = Activity {
             blocked: sample & sys::DOCK_BLOCKED != 0,
             maximized_here: sample & sys::DOCK_MAXIMIZED != 0,
             near_or_interacting: changed || sample & sys::DOCK_NEAR != 0,
@@ -81,6 +87,11 @@ impl AutoHide {
         };
         let now = self.since.elapsed();
         let retract = self.policy.decide(requested, &activity, now, DELAY) == Decision::Retract;
+        // A new generation restarts the grace period even when already away.
+        // Use the actual pointer state to schedule its end, not the synthetic
+        // near sample above. Unrelated messages cannot extend this deadline.
+        activity.near_or_interacting = sample & sys::DOCK_NEAR != 0;
+        self.deadline = if retract { None } else { self.policy.deadline(requested, &activity, DELAY) };
         if self.reply != Some((sample, retract)) || failed {
             host.reply_visibility(sample, retract, failed)?;
             self.reply = Some((sample, retract));

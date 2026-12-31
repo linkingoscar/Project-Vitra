@@ -1,6 +1,8 @@
 #pragma once
 
 #include <windows.h>
+#include "lume_dock.h"
+#include "atrium/taskbar_volume_gesture.h"
 #include "ui/list_scroll.h"
 
 #include <algorithm>
@@ -24,26 +26,34 @@ inline Box place(RECT work, int x, int bottom, float dpi, int count)
     const int above = bottom - work.top, below = work.bottom - bottom;
     // A taskbar at the top or side may leave more space below its icon.
     const bool flip = above < below && above < std::lround((16 + std::min(10, count) * 36) * dpi);
-    const int room = flip ? below : above;
+    // Dock and tray callers supply the desired boundary point. A centred
+    // two-pixel anchor on the opposite side keeps that boundary gap-free.
+    const auto edge = flip ? lume_dock::Edge::Top : lume_dock::Edge::Bottom;
+    const LONG y = flip ? bottom - 1 : bottom;
+    const RECT anchor{x - 1, y, x + 1, y + 1};
+    const auto space = lume_dock::SpaceInsideDock(work, anchor, edge, 0);
+    const int room = space.bottom - space.top;
+    if (room < 1) return {};
     const int pad = std::min<int>(std::lround(8 * dpi), (std::min(width, room) - 1) / 2);
     const int line = std::clamp<int>(std::lround(36 * dpi), 1, room - 2 * pad);
     const int shown = std::min({10, count, (room - 2 * pad) / line});
-    const int left = std::clamp<int>(x - width / 2, work.left, work.right - width);
     const int height = shown * line + 2 * pad;
-    const int top = flip ? bottom : bottom - height;
-    return {{left, top, left + width, top + height}, pad, line, shown};
+    const auto at = lume_dock::DockPopupOrigin(space, anchor, edge, width, height);
+    return {{at.x, at.y, at.x + width, at.y + height}, pad, line, shown};
 }
 
 struct List {
     atrium::ListScroll scroll;
-    int current{}, count{}, line{}, shown{}, remainder{};
+    atrium::TaskbarVolumeWheel motion;
+    int current{}, count{}, line{}, shown{};
 
     void reset(int rows, const Box& box)
     {
         count = rows;
         line = box.line;
         shown = box.shown;
-        current = remainder = 0;
+        current = 0;
+        motion.Reset();
         scroll.Reset();
         scroll.Fit(float(rows * line), float(shown * line));
     }
@@ -55,7 +65,7 @@ struct List {
 
     void select(int index)
     {
-        remainder = 0;
+        motion.Reset();
         current = (index + count) % count;
         reveal();
     }
@@ -65,9 +75,7 @@ struct List {
     // reduced motion always land on complete rows immediately.
     bool wheel(int delta, UINT lines, double now, bool reduced)
     {
-        remainder += delta;
-        const int turns = remainder / WHEEL_DELTA;
-        remainder %= WHEEL_DELTA;
+        const int turns = motion.Add(L"menu", delta);
         if (!turns || !lines) return scroll.Step(now);
         const int step = lines == WHEEL_PAGESCROLL ? shown : int(std::min(lines, UINT(shown)));
         const int change = -turns * (shown == count ? 1 : step);
