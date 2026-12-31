@@ -108,6 +108,16 @@ void images()
 
 void selection()
 {
+    for (size_t count : {1, 5, 11, 12, 32}) {
+        Cursor cursor{count, 4, count - 1, true};
+        for (WPARAM key : {VK_NEXT, VK_END, VK_RIGHT, VK_DOWN})
+            require(cursor.move(key) && cursor.reselect, "last item unguarded without moving");
+        require(cursor.move(VK_HOME) && cursor.reselect == (count == 1), "Home moved or did nothing");
+        cursor.reselect = true;
+        for (WPARAM key : {VK_PRIOR, VK_HOME, VK_LEFT, VK_UP})
+            require(cursor.move(key) && cursor.reselect, "first item unguarded without moving");
+        if (count > 1) require(cursor.move(VK_NEXT) && !cursor.reselect, "page change did not reselect");
+    }
     Selection click{777, 19, 1.25};
     require(!click.consume(777, 18, 1.) && !click.consume(776, 19, 1.) && !click.consume(777, 0, 1.),
             "old session, wrong token or legacy bypass");
