@@ -10,6 +10,7 @@
 
 #include <shlwapi.h>
 #include <wrl/client.h>
+#include <atomic>
 #include <cmath>
 #include <cwctype>
 
@@ -31,41 +32,78 @@ bool pngName(const std::wstring& name)
            identity::same(std::wstring_view(name).substr(name.size() - 4), L".png");
 }
 
-bool drawPng(Graphics& g, const std::wstring& path, int pixels)
+bool iconKey(const std::wstring& key)
 {
+    if (key.empty() || key.size() > 1023 || key.find(L'\0') != std::wstring::npos) return false;
+    if (key.starts_with(L"builtin:"))
+        return key.size() == 9 && key.back() >= L'1' && key.back() <= L'8';
+    constexpr std::wstring_view prefix = L"shell:AppsFolder\\";
+    if (key.starts_with(prefix)) {
+        const auto bang = key.find(L'!', prefix.size());
+        return bang != std::wstring::npos && key.find(L'_', prefix.size()) < bang && bang + 1 < key.size() &&
+               key.find_first_of(L":/\\", prefix.size()) == std::wstring::npos;
+    }
+    if (key.size() < 8 || key[1] != L':' || key[2] != L'\\' ||
+        !((key[0] >= L'A' && key[0] <= L'Z') || (key[0] >= L'a' && key[0] <= L'z')) ||
+        key.find_first_of(L":/*?\"<>|\r\n", 2) != std::wstring::npos || identity::imagePath(key) != key) return false;
+    const auto extension = std::filesystem::path(key).extension().native();
+    return identity::same(extension, L".exe") || identity::same(extension, L".lnk");
+}
+
+std::vector<BYTE> readPng(const std::wstring& path)
+{
+    if (path.size() > 1023 || path.find(L'\0') != std::wstring::npos) return {};
     const std::filesystem::path file(path);
     auto folder = file.parent_path().native();
     if (!pngName(file.filename().native()) || !localProgramFolder(folder) || file.parent_path() != folder)
-        return false;
+        return {};
     // Validate the actual opened leaf and read once. The decoder never
     // follows a linked path, interprets another image type, or sees a URL.
     const auto handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                     FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return false;
+    if (handle == INVALID_HANDLE_VALUE) return {};
+    struct Close {
+        HANDLE value;
+        ~Close() { CloseHandle(value); }
+    } close{handle};
     BY_HANDLE_FILE_INFORMATION info{};
     const bool valid = GetFileInformationByHandle(handle, &info) && !info.nFileSizeHigh &&
         info.nFileSizeLow >= 33 && info.nFileSizeLow <= 2 * 1024 * 1024 &&
         !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
-                                   FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_SYSTEM));
+                                   FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_SYSTEM |
+                                   FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS));
     std::vector<BYTE> data(valid ? info.nFileSizeLow : 0);
     DWORD bytes{};
     const bool read = valid && ReadFile(handle, data.data(), DWORD(data.size()), &bytes, nullptr) && bytes == data.size();
-    CloseHandle(handle);
     constexpr BYTE signature[]{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
-    if (!read || !std::equal(std::begin(signature), std::end(signature), data.begin())) return false;
+    if (!read || !std::equal(std::begin(signature), std::end(signature), data.begin())) return {};
     for (int n : {16, 20}) {
         const int dimension = data[n + 2] * 256 + data[n + 3];
-        if (data[n] || data[n + 1] || !dimension || dimension > 1024) return false;
+        if (data[n] || data[n + 1] || !dimension || dimension > 1024) return {};
     }
+    return data;
+}
+
+atrium::IconImage decodePng(const std::vector<BYTE>& data, int pixels)
+{
+    if (data.empty() || pixels <= 0 || pixels > 256) return {};
     Microsoft::WRL::ComPtr<IStream> stream;
-    stream.Attach(SHCreateMemStream(data.data(), bytes));
-    if (!stream) return false;
+    stream.Attach(SHCreateMemStream(data.data(), UINT(data.size())));
+    if (!stream) return {};
     Bitmap image(stream.Get());
-    if (image.GetLastStatus() != Ok || !image.GetWidth() || !image.GetHeight()) return false;
+    if (image.GetLastStatus() != Ok || !image.GetWidth() || !image.GetHeight() ||
+        image.GetWidth() > 1024 || image.GetHeight() > 1024) return {};
     const float scale = float(pixels) / std::max(image.GetWidth(), image.GetHeight());
     const float width = image.GetWidth() * scale, height = image.GetHeight() * scale;
-    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-    return g.DrawImage(&image, RectF((pixels - width) / 2, (pixels - height) / 2, width, height)) == Ok;
+    std::vector<BYTE> bgra(size_t(pixels) * pixels * 4);
+    {
+        Bitmap canvas(pixels, pixels, pixels * 4, PixelFormat32bppPARGB, bgra.data());
+        Graphics g(&canvas);
+        g.SetPageUnit(UnitPixel);
+        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        if (g.DrawImage(&image, RectF((pixels - width) / 2, (pixels - height) / 2, width, height)) != Ok) return {};
+    }
+    return atrium::IconImage::FromBgra(pixels, pixels, std::move(bgra));
 }
 
 void drawTime(Graphics& g, Style style, int pixels)
@@ -102,6 +140,65 @@ void drawTime(Graphics& g, Style style, int pixels)
 }
 }
 
+std::optional<IconPack::Preview> IconPack::preview(const std::wstring& source, const std::wstring& png,
+                                                  int pixels) const
+{
+    if (!iconKey(source) || pixels <= 0 || pixels > 256) return {};
+    Preview draft;
+    draft.bytes = readPng(png);
+    draft.rendered = decodePng(draft.bytes, pixels);
+    if (draft.rendered.Empty()) return {};
+    draft.key = source;
+    draft.file = png;
+    draft.version = revision;
+    return draft;
+}
+
+bool IconPack::apply(const std::wstring& source, const Preview& draft)
+{
+    if (draft.version != revision || draft.key != source || draft.bytes.empty() ||
+        readPng(draft.file) != draft.bytes) return false;
+    const auto old = bySource.find(source);
+    last = Edit{source, old == bySource.end() ? std::wstring{} : old->second};
+    bySource.insert_or_assign(source, draft.file);
+    invalidate();
+    return true;
+}
+
+bool IconPack::restore(const std::wstring& source)
+{
+    const auto old = bySource.find(source);
+    if (old == bySource.end()) return false;
+    last = Edit{source, old->second};
+    bySource.erase(old);
+    invalidate();
+    return true;
+}
+
+bool IconPack::undo()
+{
+    if (!last) return false;
+    if (last->previous.empty()) bySource.erase(last->source);
+    else bySource.insert_or_assign(last->source, last->previous);
+    last.reset();
+    invalidate();
+    return true;
+}
+
+void IconPack::forget(const std::wstring& source)
+{
+    if (last && last->source == source) last.reset();
+    bySource.erase(source);
+    invalidate(); // Reject a pending preview even if there was no prior override.
+}
+
+void IconPack::invalidate()
+{
+    // Two drafts copied from one pack must not reuse a cache key.
+    static std::atomic<uint64_t> next{};
+    revision = ++next;
+}
+
 bool IconPack::load(std::wstring folder)
 {
     std::map<std::wstring, std::wstring> next;
@@ -116,7 +213,7 @@ bool IconPack::load(std::wstring folder)
         }
         if (next.empty()) return false;
     }
-    ++revision;
+    invalidate();
     root = std::move(folder);
     byToken = std::move(next);
     return true;
@@ -127,6 +224,18 @@ void IconPack::decorate(IconSource& source, const std::wstring& label, const Lau
     static constexpr const wchar_t* names[]{L"", L"explorer", L"msedge", L"notepad", L"calc", L"mspaint",
                                            L"settings", L"wt", L"taskmgr"};
     const auto& path = pin ? pin->source : source.file;
+    source.style = Style::Application;
+    source.picture.clear();
+    source.revision = 0;
+    if (!bySource.empty()) {
+        const auto item = source.app >= 1 && source.app <= 8 && !pin ?
+            bySource.find(L"builtin:" + std::to_wstring(source.app)) : bySource.find(path);
+        if (item != bySource.end()) {
+            source.picture = item->second;
+            source.style = Style::Pack;
+            source.revision = revision;
+        }
+    }
     if (byToken.empty() && path.empty()) return;
     const std::wstring_view prefix = L"shell:AppsFolder\\";
     const auto model = path.starts_with(prefix) ? path.substr(prefix.size()) : pin ? pin->model : L"";
@@ -135,7 +244,10 @@ void IconPack::decorate(IconSource& source, const std::wstring& label, const Lau
             if (text.empty()) return false;
             const auto it = byToken.find(fold(text));
             if (it == byToken.end()) return false;
-            source.picture = it->second;
+            // Carry both fallbacks by value to the existing cache worker.
+            // '|' cannot appear in either validated Windows file path.
+            if (source.picture.empty()) source.picture = it->second;
+            else if (source.picture != it->second) source.picture += L"|" + it->second;
             source.style = Style::Pack;
             source.revision = revision;
             return true;
@@ -148,6 +260,7 @@ void IconPack::decorate(IconSource& source, const std::wstring& label, const Lau
             (source.app < ARRAYSIZE(names) && match(names[source.app])) ||
             byFile(path) || match(label) || (pin && byFile(pin->target))) return;
     }
+    if (!source.picture.empty()) return;
     const auto name = std::filesystem::path(pin && !pin->target.empty() ? pin->target : path).filename().native();
     if (identity::same(name, L"Clock.exe") ||
         identity::same(model, L"Microsoft.WindowsAlarms_8wekyb3d8bbwe!App")) source.style = Style::Clock;
@@ -165,16 +278,21 @@ atrium::IconImage loadDecoratedIcon(const IconSource& source, int pixels)
     using namespace visuals;
     if (source.style == Style::Application) return loadIconPixels(source, pixels);
     if (pixels <= 0 || pixels > 256) return {};
+    if (source.style == Style::Pack) {
+        const auto split = source.picture.find(L'|');
+        auto image = decodePng(readPng(source.picture.substr(0, split)), pixels);
+        if (image.Empty() && split != std::wstring::npos)
+            image = decodePng(readPng(source.picture.substr(split + 1)), pixels);
+        return image.Empty() ? loadIconPixels(source, pixels) : image;
+    }
     std::vector<BYTE> data(size_t(pixels) * pixels * 4);
-    bool valid = false;
     {
         Bitmap canvas(pixels, pixels, pixels * 4, PixelFormat32bppPARGB, data.data());
         Graphics g(&canvas);
         g.SetPageUnit(UnitPixel);
-        if (source.style == Style::Pack) valid = drawPng(g, source.picture, pixels);
-        else { drawTime(g, source.style, pixels); valid = true; }
+        drawTime(g, source.style, pixels);
     }
-    return valid ? atrium::IconImage::FromBgra(pixels, pixels, std::move(data)) : loadIconPixels(source, pixels);
+    return atrium::IconImage::FromBgra(pixels, pixels, std::move(data));
 }
 
 } // namespace vitra::dock
