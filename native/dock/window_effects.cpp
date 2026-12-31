@@ -76,6 +76,19 @@ bool excluded(HWND hwnd)
     return hwnd && GetWindowDisplayAffinity(hwnd, &mode) && mode == WDA_EXCLUDEFROMCAPTURE;
 }
 
+RECT restorePlacement(HWND hwnd, HMONITOR display)
+{
+    MONITORINFO screen{sizeof(screen)};
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    if (!display || !IsIconic(hwnd) || !IsWindowEnabled(hwnd) ||
+        !GetMonitorInfoW(display, &screen) || !GetWindowPlacement(hwnd, &placement)) return {};
+    SetLastError(ERROR_SUCCESS);
+    const auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (!style && GetLastError() != ERROR_SUCCESS) return {};
+    const auto box = genie::restoreBounds(placement, (style & WS_EX_TOOLWINDOW) != 0, screen);
+    return !IsRectEmpty(&box) && MonitorFromRect(&box, MONITOR_DEFAULTTONULL) == display ? box : RECT{};
+}
+
 // Atrium's SetWindows crops the invisible resize border before computing
 // aspect ratios. DWM may report source and frame sizes at different DPIs.
 RECT visibleCrop(HWND window, SIZE pixels)
@@ -100,11 +113,13 @@ bool update(HTHUMBNAIL thumb, RECT rect, const RECT* crop = nullptr)
     if (p.fVisible) {
         p.dwFlags |= DWM_TNP_RECTDESTINATION;
         p.rcDestination = rect;
-        if (crop) {
-            p.dwFlags |= DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
-            p.rcSource = *crop;
-            p.opacity = 255;
-        }
+    }
+    // Even initially hidden restore strips need their own immutable source
+    // rectangle before the first non-empty frame.
+    if (crop) {
+        p.dwFlags |= DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+        p.rcSource = *crop;
+        p.opacity = 255;
     }
     return SUCCEEDED(DwmUpdateThumbnailProperties(thumb, &p));
 }
@@ -200,7 +215,7 @@ struct WindowEffects::State {
         HWND recipient{};
     };
     HWND input{}, popup{};
-    RECT tile{}, area{}, from{}, anchor{};
+    RECT tile{}, area{}, from{}, anchor{}, destination{};
     HMONITOR display{};
     genie::Flight motion;
     bool landed{}, shown{};
@@ -400,14 +415,17 @@ struct WindowEffects::State {
         return (!entering || fade(80)) && show();
     }
 
-    bool prepare(const IconSource& source)
+    bool prepare(const IconSource& source, bool restoring = false)
     {
         cards[0].source = source;
         count = 1;
         anchor = tile;
         display = MonitorFromRect(&anchor, MONITOR_DEFAULTTONULL);
-        if (!GetWindowRect(source.hwnd, &from) || IsRectEmpty(&from) ||
-            !display || MonitorFromWindow(source.hwnd, MONITOR_DEFAULTTONULL) != display ||
+        if (restoring) {
+            destination = restorePlacement(source.hwnd, display);
+            from = destination;
+        } else if (!GetWindowRect(source.hwnd, &from)) return false;
+        if (IsRectEmpty(&from) || !sameDisplay() ||
             !UnionRect(&area, &from, &tile) || !genie::bounded(area))
             return false;
         if (FAILED(DwmRegisterThumbnail(popup, source.hwnd, &thumbs.front()))) return false;
@@ -422,12 +440,12 @@ struct WindowEffects::State {
         crops = genie::strips(sourceBox, sourceBox, edge, 0, slices);
         OffsetRect(&from, -area.left, -area.top);
         OffsetRect(&tile, -area.left, -area.top);
-        return render(0) && show();
+        return render(restoring ? 1.f : 0.f) && show();
     }
 
     bool render(float progress)
     {
-        if (progress >= 1) return false;
+        if (progress > 1) return false;
         const auto strips = genie::strips(from, tile, edge, progress, slices);
         bool changed = false;
         for (int i = 0; i < slices; ++i) {
@@ -437,13 +455,14 @@ struct WindowEffects::State {
             if (!update(thumbs[i], r, rendered ? nullptr : &crops[i])) return false;
             changed = true;
         }
+        // The first frame of an independent restore has no pixels. Keep the
+        // whole layered popup invisible until a real silhouette is available.
+        if (std::all_of(strips.begin(), strips.end(), [](const RECT& r) { return IsRectEmpty(&r); })) {
+            previous = strips;
+            rendered = true;
+            return fade(0);
+        }
         if (changed) {
-            // A rounded tail can have no pixels before the clock reaches 1.
-            // Keep the hidden strips reversible through that interval.
-            if (std::all_of(strips.begin(), strips.end(), [](const RECT& r) { return IsRectEmpty(&r); })) {
-                previous = strips;
-                return fade(0);
-            }
             auto mask = genie::silhouette(strips, edge);
             if (!mask) return false;
             if (!SetWindowRgn(popup, mask, FALSE)) { DeleteObject(mask); return false; }
@@ -497,6 +516,13 @@ struct WindowEffects::State {
                display == MonitorFromWindow(cards[0].source.hwnd, MONITOR_DEFAULTTONULL);
     }
 
+    bool samePlacement() const
+    {
+        if (IsRectEmpty(&destination)) return true;
+        const auto now = restorePlacement(cards[0].source.hwnd, display);
+        return EqualRect(&now, &destination);
+    }
+
     bool advance(double now)
     {
         if (!visible()) return false;
@@ -508,7 +534,8 @@ struct WindowEffects::State {
             lastCheck = now;
             if (!excluded(popup)) return false;
             if (flight) {
-                if (!usable(input, cards[0].source) || !sameDisplay() || theme::colors().contrast) return false;
+                if (!usable(input, cards[0].source) || !sameDisplay() || !samePlacement() ||
+                    theme::colors().contrast) return false;
             } else {
                 for (int i = 0; i < count; ++i) {
                     auto& card = cards[i];
@@ -649,7 +676,8 @@ struct WindowEffects::State {
         if (msg == WM_NCDESTROY) s->popup = nullptr;
         // The initial move from (0,0) to a scaled secondary monitor can
         // change DPI before the popup has even been shown.
-        if (msg == WM_CLOSE || msg == WM_DISPLAYCHANGE || (msg == WM_DPICHANGED && s->shown)) {
+        if (msg == WM_CLOSE || msg == WM_DISPLAYCHANGE || (msg == WM_DPICHANGED && s->shown) ||
+            (s->flight && msg == WM_SETTINGCHANGE && w == SPI_SETCLIENTAREAANIMATION)) {
             s->selection = {};
             s->dismissed = true;
             ShowWindow(hwnd, SW_HIDE);
@@ -819,6 +847,32 @@ bool WindowEffects::preview(HWND input, const PreviewSnapshot& snapshot, RECT ti
     return true;
 }
 
+bool WindowEffects::canAnimate(HWND input, RECT tile, unsigned edge, float dpi) const
+{
+    return dpi > 0 && dpi <= 8 && edge <= 3 && genie::bounded(tile) && !theme::colors().contrast &&
+           (motionEnabled() || scriptedDockMotion(input));
+}
+
+bool WindowEffects::beginRestore(HWND input, IconSource source, RECT tile, unsigned edge, float dpi)
+{
+    close();
+    const auto eligible = [&] {
+        return source.app && IsWindowVisible(input) && !IsIconic(input) && usable(input, source) &&
+               IsIconic(source.hwnd) && IsWindowEnabled(source.hwnd);
+    };
+    if (!eligible() || !canAnimate(input, tile, edge, dpi)) return false;
+    auto next = std::make_unique<State>();
+    if (!next->create(input, tile, edge, true) || !next->prepare(source, true) ||
+        !eligible() || !next->visible() || !excluded(next->popup) ||
+        !next->sameDisplay() || !next->samePlacement()) return false;
+    const double now = motionTime();
+    if (!std::isfinite(now)) return false;
+    next->motion.beginRestore(now);
+    ++flightSerial;
+    state = std::move(next);
+    return true;
+}
+
 bool WindowEffects::minimize(HWND input, IconSource source, RECT tile, unsigned edge, float dpi)
 {
     // A repeated click while SC_MINIMIZE is still queued must not post it twice.
@@ -831,8 +885,7 @@ bool WindowEffects::minimize(HWND input, IconSource source, RECT tile, unsigned 
                IsWindowEnabled(source.hwnd) && (GetWindowLongPtrW(source.hwnd, GWL_STYLE) & WS_MINIMIZEBOX);
     };
     if (!valid()) return false;
-    if (dpi > 0 && dpi <= 8 && edge <= 3 && genie::bounded(tile) && !theme::colors().contrast &&
-        (motionEnabled() || scriptedDockMotion(input))) {
+    if (canAnimate(input, tile, edge, dpi)) {
         auto next = std::make_unique<State>();
         if (next->create(input, tile, edge, true) && next->prepare(source)) {
             next->motion.begin(motionTime());

@@ -344,11 +344,15 @@ void interruptions(HWND input, const WNDCLASSW& wc, RECT tile)
     // to this fixture, leaving desktop settings and exclusion checks intact.
     WindowEffects effects([] { return motionNow; }, [] { return true; });
     uint64_t previous{};
-    enum class Interrupt { restore, revoke, protectedSource, destroy, display, external, moved };
-    const auto run = [&](double at, bool reverse) {
+    enum class Path { minimize, turn, independent };
+    enum class Interrupt { restore, revoke, protectedSource, destroy, display, external, moved,
+                           dpi, disabled, reduced, timeout };
+    const auto run = [&](double at, Path path) {
         for (auto action : {Interrupt::restore, Interrupt::revoke, Interrupt::destroy, Interrupt::display,
-                            Interrupt::external, Interrupt::moved, Interrupt::protectedSource}) {
-            if (!reverse && action == Interrupt::restore) continue;
+                            Interrupt::external, Interrupt::moved, Interrupt::protectedSource,
+                            Interrupt::dpi, Interrupt::disabled, Interrupt::reduced, Interrupt::timeout}) {
+            if (path == Path::minimize && action == Interrupt::restore) continue;
+            if (path != Path::independent && action >= Interrupt::dpi) continue;
             const bool protect = action == Interrupt::protectedSource;
             Fixture app{CreateWindowExW(WS_EX_TOOLWINDOW | (protect ? WS_EX_LAYERED : 0),
                                         wc.lpszClassName, L"Motion", WS_OVERLAPPEDWINDOW,
@@ -362,7 +366,7 @@ void interruptions(HWND input, const WNDCLASSW& wc, RECT tile)
             const auto calls = minimized;
             motionNow = 10.;
             require(effects.minimize(input, source, tile, 0, 1) && effects.animating(), "missing minimize flight");
-            const auto session = effects.flightSession();
+            auto session = effects.flightSession();
             require(session > previous && !effects.turnBack(previous, source, tile, 0), "reused flight session");
             previous = session;
             require(effects.minimize(input, source, tile, 0, 1) && effects.flightSession() == session,
@@ -373,6 +377,17 @@ void interruptions(HWND input, const WNDCLASSW& wc, RECT tile)
             require(minimized == calls + 1 && IsIconic(hwnd) &&
                     !PeekMessageW(&msg, hwnd, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE), "duplicate minimize");
             effects.tick();
+            if (path == Path::independent) {
+                const auto old = effectPopup(input);
+                motionNow += .405;
+                require(old && !effects.tickMotion() && !effects.active() && !IsWindow(old) && IsIconic(hwnd),
+                        "minimize never finished");
+                require(effects.beginRestore(input, source, tile, 0, 1), "no independent restore");
+                session = effects.flightSession();
+                require(session > previous && !effects.turnBack(previous, source, tile, 0),
+                        "completed minimize affected later restore");
+                previous = session;
+            }
             motionNow += at;
             require(!effects.tickMotion() && effects.animating(), "flight terminated before interruption");
             const auto popup = effectPopup(input);
@@ -383,7 +398,7 @@ void interruptions(HWND input, const WNDCLASSW& wc, RECT tile)
             stale = source;
             ++stale.token;
             require(!effects.turnBack(session, stale, tile, 0), "wrong token reversed flight");
-            if (reverse) {
+            if (path == Path::turn) {
                 require(effects.turnBack(session, source, tile, 0) && effects.turnBack(session, source, tile, 0),
                         "turn in flight");
                 motionNow += at / 2;
@@ -406,7 +421,12 @@ void interruptions(HWND input, const WNDCLASSW& wc, RECT tile)
                 require(!IsWindowVisible(popup), "display change left a cover");
             }
             if (action == Interrupt::external) ShowWindow(hwnd, SW_RESTORE);
-            motionNow += action == Interrupt::restore ? at / 2 + .005 : .001;
+            if (action == Interrupt::dpi) SendMessageW(popup, WM_DPICHANGED, MAKELONG(144, 144), 0);
+            if (action == Interrupt::reduced) SendMessageW(popup, WM_SETTINGCHANGE, SPI_SETCLIENTAREAANIMATION, 0);
+            if (action == Interrupt::disabled) EnableWindow(hwnd, FALSE);
+            if (action == Interrupt::timeout) motionNow += 2.;
+            if (action == Interrupt::restore) motionNow += path == Path::turn ? at / 2 + .005 : .405 - at;
+            else motionNow += .001;
             const auto ready = effects.tickMotion();
             require(!effects.active() && !IsWindow(popup) && !effects.tickMotion() &&
                     !effects.turnBack(session, source, tile, 0), "residual flight or request");
@@ -416,14 +436,77 @@ void interruptions(HWND input, const WNDCLASSW& wc, RECT tile)
                 ShowWindow(hwnd, SW_RESTORE);
                 require(!IsIconic(hwnd) && IsWindowVisible(hwnd), "owner could not restore");
             } else require(!ready, "cancellation emitted a stale restore");
-            require(minimized == calls + 1, "second minimize after reversal");
+            require(minimized == calls + 1 && (!app.window ||
+                    !PeekMessageW(&msg, hwnd, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE)), "unexpected system command");
         }
     };
     for (double at : {.020, .220, .380}) {
-        run(at, false);
-        run(at, true);
+        run(at, Path::minimize);
+        run(at, Path::turn);
+        run(at, Path::independent);
     }
     std::puts("DWM 39 cases at 20/220/380 ms: both directions, restore, revoke, protection, close, display and moved tile passed");
+    std::puts("W4 DWM 33 independent cases after completed minimize at 20/220/380 ms including DPI, reduced motion, disabled and timeout passed");
+}
+
+void independentRestore(HWND input, const WNDCLASSW& wc)
+{
+    Fixture app{CreateWindowExW(0, wc.lpszClassName, L"Restore", WS_OVERLAPPEDWINDOW,
+                                160, 140, 360, 260, nullptr, nullptr, wc.hInstance, nullptr)};
+    const auto hwnd = app.window;
+    require(hwnd != nullptr, "create restore fixture");
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    UpdateWindow(hwnd);
+    const IconSource source{16, 78, hwnd, GetCurrentProcessId()};
+    const RECT bottom{300, 460, 340, 500};
+    WindowEffects effects([] { return motionNow; }, [] { return true; });
+    require(!effects.beginRestore(input, source, bottom, 0, 1), "accepted a restored window");
+    ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    WindowEffects reduced([] { return motionNow; }, [] { return false; });
+    auto stale = source;
+    ++stale.pid;
+    require(!reduced.beginRestore(input, source, bottom, 0, 1) && !reduced.flightSession() &&
+            !effects.beginRestore(input, stale, bottom, 0, 1) &&
+            !effects.beginRestore(input, source, {}, 0, 1) &&
+            !effects.beginRestore(input, source, bottom, 4, 1) &&
+            !effects.beginRestore(input, source, bottom, 0, 0) &&
+            !effects.beginRestore(input, source, {-60000, 0, -59960, 40}, 0, 1) &&
+            !effects.active() && !effectPopup(input) && IsIconic(hwnd), "unsafe restore fallback");
+
+    const POINT centers[]{{320, 480}, {320, 60}, {70, 260}, {610, 260}};
+    const auto handles = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    uint64_t previous{};
+    for (unsigned edge = 0; edge < 4; ++edge) {
+        for (float dpi : {1.f, 1.25f, 1.5f, 2.f}) {
+            const auto [x, y] = centers[edge];
+            const LONG r = std::lround(20 * dpi);
+            const RECT tile{x - r, y - r, x + r, y + r};
+            motionNow = 20;
+            require(effects.beginRestore(input, source, tile, edge, dpi), "restore after idle");
+            const auto session = effects.flightSession();
+            const auto popup = effectPopup(input);
+            DWORD affinity{};
+            BYTE alpha{};
+            require(session > previous && popup && !effects.tickMotion() && IsIconic(hwnd) &&
+                    GetWindowDisplayAffinity(popup, &affinity) && affinity == WDA_EXCLUDEFROMCAPTURE &&
+                    GetLayeredWindowAttributes(popup, nullptr, &alpha, nullptr) && !alpha,
+                    "unprotected or visible first frame");
+            previous = session;
+            motionNow += .20;
+            RECT mask{};
+            require(!effects.tickMotion() && IsIconic(hwnd) && GetWindowRgnBox(popup, &mask) > NULLREGION &&
+                    GetLayeredWindowAttributes(popup, nullptr, &alpha, nullptr) && alpha,
+                    "missing restore silhouette");
+            motionNow += .205;
+            const auto ready = effects.tickMotion();
+            require(ready && ready->session == session && ready->token == source.token &&
+                    ready->app == source.app && ready->hwnd == hwnd && ready->pid == source.pid &&
+                    IsIconic(hwnd) && !effects.flightSession() && !IsWindow(popup) && !effects.tickMotion(),
+                    "restore activated the source or left stale work");
+        }
+    }
+    require(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= handles + 3, "restore leaked GDI objects");
+    std::puts("W4 DWM 4 edges x 100/125/150/200% physical tiles, reduced motion, one-shot intent and GDI cleanup passed");
 }
 
 void windows()
@@ -534,6 +617,7 @@ void windows()
     effect.tick();
     require(!effect.active() && minimized == 1, "restore did not cancel the flight");
     interruptions(input, wc, tile);
+    independentRestore(input, wc);
     std::puts("DWM thumbnail, stale identities, activation, minimize and restore passed");
 }
 }
