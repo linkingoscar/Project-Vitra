@@ -124,6 +124,34 @@ void visibilityProtocol()
     std::puts("Dock activity: coalesced transitions, unchanged samples=50 idle events=0");
 }
 
+void pinUndoProtocol()
+{
+    VgHost host;
+    host.dock = std::make_unique<VgHost::Dock>();
+    VgDockPin pin{}, copy{};
+    pin.app = 16;
+    pin.label[0] = pin.source[0] = pin.target[0] = 'A';
+    pin.args[0] = '1';
+    require(host.edit(VG_DOCK_UNDO), "empty Ctrl+Z rejected at queue");
+    VgEvent event{sizeof(VgEvent)};
+    require(host.poll(0, event) == VG_OK && event.kind == VG_DOCK_EDIT && event.reason == VG_DOCK_UNDO &&
+            vg_dock_restore_pin(&host, 16, &copy) == VG_INVALID, "empty undo exposed a binding");
+    require(host.propose(pin) && vg_dock_archive_pin(&host, 16) == VG_OK &&
+            vg_dock_pin(&host, 16, &copy) == VG_INVALID &&
+            vg_dock_restore_pin(&host, 17, &copy) == VG_INVALID, "unpin retained a live action");
+    pin.args[0] = '2';
+    require(host.propose(pin) && vg_dock_restore_pin(&host, 16, &copy) == VG_BUSY &&
+            vg_dock_pin(&host, 16, &copy) == VG_OK && copy.args[0] == '2', "undo stole a reused slot");
+    // A failed proposal and a failed disk write both leave the old undo valid.
+    for (int i = 0; i < 2; ++i)
+        require(vg_dock_forget_pin(&host, 16) == VG_OK &&
+                vg_dock_restore_pin(&host, 16, &copy) == VG_OK && copy.args[0] == '1',
+                "failed change consumed the previous binding");
+    require(vg_dock_archive_pin(&host, 0) == VG_OK && vg_dock_forget_pin(&host, 16) == VG_OK &&
+            vg_dock_restore_pin(&host, 16, &copy) == VG_INVALID, "replayed consumed pin undo");
+    std::puts("Dock pin undo ABI: empty history, approved bindings, collisions and retry passed");
+}
+
 void settingsProtocol()
 {
     VgHost host;
@@ -135,6 +163,8 @@ void settingsProtocol()
     require(vg_dock_style(&host, &style) == VG_OK && host.takeStyle()->icon_dip == 44 && !host.takeStyle(),
             "invalid startup style delivery");
     style.theme = 2;
+    style.edge = 3;
+    style.window_behavior = 2;
     style.visibility = VG_DOCK_AUTO;
     host.publish(1, VG_SOLID, VG_MANUAL);
     VgEvent event{sizeof(VgEvent)};
@@ -143,6 +173,7 @@ void settingsProtocol()
     VgCmd out{sizeof(VgCmd)};
     VgDockStyle input{};
     require(vg_settings_read(&host, event.seq, &out, &input) == VG_OK && input.visibility == VG_DOCK_AUTO && input.theme == 2 &&
+            input.edge == 3 && input.window_behavior == 2 &&
             host.dock->visibility.mode() == VG_DOCK_FLOAT, "preview changed the saved visibility");
     cmd.op = VG_SYNC;
     cmd.flags = VG_ALLOW | VG_RESUME;
@@ -152,7 +183,8 @@ void settingsProtocol()
     for (auto bad : {VgDockStyle{3, 44, 18, 12, 100, 0}, VgDockStyle{0, 65, 18, 12, 100, 0},
                      VgDockStyle{0, 44, 7, 12, 100, 0}, VgDockStyle{0, 44, 18, 49, 100, 0},
                      VgDockStyle{0, 44, 18, 12, 101, 0}, VgDockStyle{0, 44, 18, 12, 100, 3},
-                     VgDockStyle{0, 44, 18, 12, 100, 0, 3}}) {
+                     VgDockStyle{0, 44, 18, 12, 100, 0, 3}, VgDockStyle{0, 44, 18, 12, 100, 0, 0, 4},
+                     VgDockStyle{0, 44, 18, 12, 100, 0, 0, 0, 3}}) {
         require(vg_settings_submit(&host, &cmd, &bad) == VG_INVALID &&
                 vg_dock_style(&host, &bad) == VG_INVALID, "invalid style crossed ABI");
     }
@@ -420,6 +452,7 @@ int main()
     try {
         cycleProtocol();
         visibilityProtocol();
+        pinUndoProtocol();
         settingsProtocol();
         materialProtocol();
         require(vg_create(VG_ABI_VERSION + 1, &host) == VG_VERSION && !host, "ABI version mismatch");

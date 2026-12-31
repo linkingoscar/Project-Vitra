@@ -1,0 +1,192 @@
+// Private fixtures only. The owner consumes the choice without ever
+// touching the user's profile, indexing installed apps or executing a target.
+#include "launcher.h"
+#include "visuals.h"
+
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <cstdio>
+
+namespace {
+namespace fs = std::filesystem;
+using namespace vitra::dock;
+
+void require(bool ok, const char* reason)
+{
+    if (!ok) throw std::runtime_error(reason);
+}
+
+struct Fixture {
+    fs::path root;
+    Fixture()
+    {
+        root = fs::temp_directory_path() / (L"vitra-launcher-" + std::to_wstring(GetCurrentProcessId()) +
+                                            L"-" + std::to_wstring(GetTickCount64()));
+        require(fs::create_directory(root), "private fixture");
+    }
+    ~Fixture()
+    {
+        std::error_code ec;
+        for (const auto file : {L"visible.txt", L"secret.txt", L"notepad.png", L"data.cmd", L"child", L"launcher.v1"})
+            fs::remove(root / file, ec);
+        fs::remove(root, ec);
+    }
+};
+
+void models(const fs::path& root)
+{
+    constexpr launcher::Grid grid{6, 4};
+    require(grid.pages(0) == 0 && grid.pages(24) == 1 && grid.pages(25) == 2, "grid pages");
+    require(grid.move(5, 31, 1, 0) == 24 && grid.move(24, 31, -1, 0) == 5 &&
+            grid.move(30, 31, 0, 1) == 30 && grid.move(0, 0, 1, 0) == -1, "bounded page navigation");
+    const std::vector<AppEntry> apps{{L"My Editor", L"a"}, {L"Editor", L"b"}, {L"记事本", L"c"}};
+    require(launcher::matches(apps, L"  eDIT ") == std::vector<size_t>{1, 0}, "prefix before substring");
+    require(launcher::matches(apps, L"记事") == std::vector<size_t>{2} &&
+            launcher::matches(apps, L"a.exe --test").empty(), "local labels only");
+
+    fs::create_directory(root / L"child");
+    std::ofstream(root / L"visible.txt") << "fixture";
+    std::ofstream(root / L"secret.txt") << "hidden";
+    require(SetFileAttributesW((root / L"secret.txt").c_str(), FILE_ATTRIBUTE_HIDDEN) != FALSE, "hidden fixture");
+    const auto items = folderEntries(root.native());
+    require(items && items->folders.size() == 1 && items->files.size() == 1 &&
+            items->files.front().label == L"visible.txt", "one level, no hidden files");
+    require(!folderEntries(L"\\\\example.invalid\\share") && !folderEntries(L"C:\\"), "reject shares and roots");
+
+    launcher::Library profile;
+    require(!profile.remember(L"ignored") && profile.recent.empty(), "tracking is opt in");
+    require(profile.addFolder(root.native()) && !profile.addFolder(root.native()) &&
+            !profile.addFolder(L"\\\\example.invalid\\share"), "local folder deduplication");
+    profile.pictures = root.native();
+    require(profile.save(root), "save profile without history");
+    auto decoded = launcher::Library::load(root);
+    require(decoded && !decoded->tracking && decoded->folders == profile.folders &&
+            decoded->pictures == profile.pictures && decoded->recent.empty(), "private stacks round trip");
+    profile.tracking = true;
+    for (int i = 0; i < 30; ++i) profile.remember(L"Test-" + std::to_wstring(i));
+    require(profile.remember(L"TEST-26") && profile.recent.size() == launcher::Library::maxRecent &&
+            profile.recent.front() == L"TEST-26" && profile.recent.back() == L"Test-14", "bounded MRU");
+    require(profile.save(root), "save history");
+    decoded = launcher::Library::load(root);
+    require(decoded && decoded->tracking && decoded->recent == profile.recent, "history persisted");
+    std::ofstream(root / L"launcher.v1", std::ios::binary | std::ios::trunc) << "invalid";
+    require(!launcher::Library::load(root), "reject corrupted profile");
+    profile.tracking = false;
+    require(!profile.save(root), "tracking disabled cannot retain history");
+    profile.recent.clear();
+    require(profile.save(root), "clear history");
+}
+
+void pictures(const fs::path& root)
+{
+    IconPack pack;
+    std::ofstream(root / L"data.cmd") << "should never run";
+    require(!pack.load(root.native()), "only PNG files qualify");
+    // A real PNG generated entirely in the CI sandbox.
+    constexpr CLSID png{0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
+    const auto file = root / L"notepad.png";
+    {
+        Gdiplus::Bitmap bitmap(32, 32, PixelFormat32bppARGB);
+        {
+            Gdiplus::Graphics canvas(&bitmap);
+            canvas.Clear(Gdiplus::Color(255, 234, 76, 21));
+        }
+        require(bitmap.Save(file.c_str(), &png) == Gdiplus::Ok, "write test PNG");
+    }
+    require(pack.load(root.native()) && pack.size() == 1 && !pack.load(L"\\\\example.invalid\\share"), "pack index");
+    IconSource source{3, 1, nullptr, 0};
+    pack.decorate(source, L"记事本");
+    const auto picture = loadDecoratedIcon(source, 32);
+    require(source.style == IconSource::Style::Pack && picture.ByteSize() == 4096 &&
+            picture.Data()[2048 + 16 * 4 + 2] == 234, "built-in icon override");
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << "not a PNG";
+    require(loadDecoratedIcon(source, 32).Empty(), "reject wrong image type");
+    require(pack.load({}) && !pack.size(), "reset icon pack");
+    for (auto app : {L"Clock.exe", L"Calendar.exe"}) {
+        IconSource dynamic{16, 7, nullptr, 0, app};
+        pack.decorate(dynamic, L"");
+        const auto icon = loadDecoratedIcon(dynamic, 48);
+        require(dynamic.style != IconSource::Style::Application && icon.ByteSize() == 48 * 48 * 4 &&
+            icon.Data()[(24 * 48 + 24) * 4 + 3], "dynamic glyph");
+    }
+}
+
+struct Owner {
+    Launcher panel;
+    std::optional<AppEntry> result;
+    static LRESULT CALLBACK proc(HWND window, UINT msg, WPARAM w, LPARAM l)
+    {
+        if (msg == Launcher::selected) {
+            auto owner = reinterpret_cast<Owner*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+            owner->result = owner->panel.take();
+            return 0;
+        }
+        return DefWindowProcW(window, msg, w, l);
+    }
+};
+
+void controls(const fs::path& root)
+{
+    Owner owner;
+    WNDCLASSW cls{};
+    cls.lpfnWndProc = Owner::proc;
+    cls.hInstance = GetModuleHandleW(nullptr);
+    cls.lpszClassName = L"VitraLauncherTest";
+    require(RegisterClassW(&cls) != 0, "test owner registration");
+    const auto hwnd = CreateWindowExW(0, cls.lpszClassName, L"", WS_POPUP | WS_VISIBLE,
+        20, 20, 32, 32, nullptr, nullptr, cls.hInstance, nullptr);
+    require(hwnd != nullptr, "test owner");
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&owner));
+    auto& panel = owner.panel;
+    require(panel.create(hwnd, root), "launcher creation");
+    const std::vector<AppEntry> apps{{L"Explorer", launcher::builtin(1)}, {L"Calculator", launcher::builtin(4)}};
+    require(panel.show(Launcher::Page::Search, 1.f, {}, true), "show search");
+    const auto search = GetDlgItem(panel.handle(), 101);
+    require(search && panel.visible(), "native search field");
+    SetWindowTextW(search, L"calc");
+    panel.update(apps);
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
+    require(!panel.visible() && owner.result && owner.result->source == apps.back().source, "pending search preserved");
+    owner.result.reset();
+    require(panel.show(Launcher::Page::Grid, 1.f, apps, false), "show grid");
+    UpdateWindow(panel.handle());
+    SendMessageW(search, WM_KEYDOWN, VK_RIGHT, 0);
+    SendMessageW(search, WM_KEYDOWN, VK_RETURN, 0);
+    require(owner.result && owner.result->source == apps.back().source, "grid keyboard activation");
+    owner.result.reset();
+    require(panel.show(Launcher::Page::Folders, 1.f, {}, false), "show folder stacks");
+    SendDlgItemMessageW(panel.handle(), 110, BM_CLICK, 0, 0);
+    require(panel.visible() && !owner.result, "stack click browses without launching");
+    SendMessageW(search, WM_KEYDOWN, VK_ESCAPE, 0);
+    require(!panel.visible(), "escape dismisses panel");
+    require(panel.show(Launcher::Page::Recent, 1.f, apps, false), "show history");
+    SendDlgItemMessageW(panel.handle(), 103, BM_CLICK, 0, 0);
+    require(panel.remember(apps[0].source), "record after explicit opt-in");
+    panel.close();
+    auto saved = launcher::Library::load(root);
+    require(saved && saved->tracking && saved->recent.size() == 1, "opt-in persists");
+    DestroyWindow(hwnd);
+}
+}
+
+int main()
+{
+    const auto apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    Gdiplus::GdiplusStartupInput options;
+    ULONG_PTR token{};
+    if (FAILED(apartment) || Gdiplus::GdiplusStartup(&token, &options, nullptr) != Gdiplus::Ok) return 1;
+    int exitCode = 0;
+    try {
+        Fixture fixture;
+        models(fixture.root);
+        pictures(fixture.root);
+        controls(fixture.root);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "launcher: %s\n", e.what());
+        exitCode = 1;
+    }
+    Gdiplus::GdiplusShutdown(token);
+    CoUninitialize();
+    return exitCode;
+}

@@ -37,9 +37,10 @@ bool Menu::create(HWND parent)
     return window && SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
 }
 
-void Menu::show(std::vector<Row> items, int x, int bottom, RECT work, float dpi)
+void Menu::show(std::vector<Row> items, int x, int y, RECT work, float dpi,
+                std::optional<lume_dock::Edge> dockEdge)
 {
-    const auto box = menu_layout::place(work, x, bottom, dpi, int(items.size()));
+    const auto box = menu_layout::place(work, x, y, dpi, int(items.size()), dockEdge);
     if (!box.shown) { close(); return; }
     KillTimer(window, glide);
     rows = std::move(items);

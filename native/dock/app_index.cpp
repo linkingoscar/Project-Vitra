@@ -42,31 +42,44 @@ std::wstring labelOf(Text name)
     return std::wstring(name.substr(0, n));
 }
 
+// Share one bounded, non-hydrating walk between the program index and stacks.
+template<class Visit>
+bool listDirectory(const std::wstring& dir, size_t& inspected, Visit visit)
+{
+    WIN32_FIND_DATAW data{};
+    struct Search {
+        HANDLE handle;
+        ~Search() { if (handle != INVALID_HANDLE_VALUE) FindClose(handle); }
+    } search{FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0)};
+    if (search.handle == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    do {
+        if (++inspected > 8192) break;
+        if (data.dwFileAttributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_HIDDEN |
+                                     FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SYSTEM))
+            continue;
+        const Text name = data.cFileName;
+        if (name.empty() || name.back() == L'.' || name.back() == L' ' || dir.size() + name.size() + 1 > 1023) continue;
+        if (!visit(name, dir + L"\\" + data.cFileName, (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)) break;
+    } while (FindNextFileW(search.handle, &data));
+    return true;
+}
+
 // Do not load arbitrary shell links or their external icon paths when listing
 // Programs. Only the chosen entry is passed to resolveLaunch.
 void collectLinks(const std::wstring& dir, std::vector<AppEntry>& out, const std::atomic<bool>& stopping,
                   size_t& inspected, unsigned depth = 0)
 {
     if (depth > 8 || stopping || out.size() >= maxEntries || inspected >= 8192) return;
-    WIN32_FIND_DATAW data{};
-    struct Search {
-        HANDLE handle;
-        ~Search() { if (handle != INVALID_HANDLE_VALUE) FindClose(handle); }
-    } search{FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0)};
-    if (search.handle == INVALID_HANDLE_VALUE) return;
-    do {
-        if (stopping || out.size() >= maxEntries || ++inspected > 8192) break;
-        if (data.dwFileAttributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_REPARSE_POINT))
-            continue;
-        const Text name = data.cFileName;
-        if (name.empty() || name.back() == L'.' || name.back() == L' ' || dir.size() + name.size() + 1 > 1023) continue;
-        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!same(name, L"Startup")) collectLinks(dir + L"\\" + data.cFileName, out, stopping, inspected, depth + 1);
+    listDirectory(dir, inspected, [&](Text name, const std::wstring& path, bool folder) {
+        if (stopping || out.size() >= maxEntries) return false;
+        if (folder) {
+            if (!same(name, L"Startup")) collectLinks(path, out, stopping, inspected, depth + 1);
         } else if (name.size() > 4 && same(name.substr(name.size() - 4), L".lnk")) {
             auto label = labelOf(name.substr(0, name.size() - 4));
-            if (!label.empty()) out.push_back({std::move(label), dir + L"\\" + data.cFileName});
+            if (!label.empty()) out.push_back({std::move(label), path});
         }
-    } while (FindNextFileW(search.handle, &data));
+        return true;
+    });
 }
 
 void arrange(std::vector<AppEntry>& apps)
@@ -209,6 +222,25 @@ std::vector<AppEntry> detail::indexPrograms(const std::vector<std::wstring>& roo
     if (stopping) return {};
     arrange(apps);
     return apps;
+}
+
+std::optional<FolderItems> folderEntries(std::wstring directory)
+{
+    if (!localProgramFolder(directory)) return {};
+    FolderItems result;
+    size_t inspected{};
+    if (!listDirectory(directory, inspected, [&](Text name, const std::wstring& path, bool folder) {
+            if (result.folders.size() + result.files.size() >= 512) {
+                result.truncated = true;
+                return false;
+            }
+            (folder ? result.folders : result.files).push_back({std::wstring(name), path});
+            return true;
+        })) return {};
+    result.truncated |= inspected > 8192;
+    arrange(result.folders);
+    arrange(result.files);
+    return result;
 }
 
 std::vector<AppEntry> indexApps(const std::atomic<bool>& stopping)

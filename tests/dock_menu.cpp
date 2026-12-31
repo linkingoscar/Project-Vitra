@@ -25,6 +25,18 @@ void placement()
         const auto top = menu_layout::place(work, -400, -1190, dpi, 2050);
         require(top.bounds.top == work.top && top.bounds.right == work.right &&
                 top.bounds.bottom <= work.bottom && top.shown == 10, "top taskbar placement");
+        using vitra::lume_dock::Edge;
+        const auto below = menu_layout::place(work, -1000, -960, dpi, 1, Edge::Top);
+        const auto left = menu_layout::place(work, -1600, -690, dpi, 3, Edge::Left);
+        const auto right = menu_layout::place(work, -650, -270, dpi, 10, Edge::Right);
+        require(below.bounds.top == -960 && below.shown == 1 &&
+                left.bounds.left == -1600 && left.shown == 3 &&
+                std::abs(left.bounds.top + left.bounds.bottom + 1380) <= 1 &&
+                right.bounds.right == -650 && right.shown == 10 && right.bounds.bottom == work.bottom,
+                "explicit Dock edges must open inward, including a one-row menu");
+        const auto narrow = menu_layout::place(work, -500, -800, dpi, 20, Edge::Left);
+        require(narrow.bounds.left == -500 && narrow.bounds.right == work.right && narrow.shown > 0,
+                "side menu escaped narrow workspace");
     }
     const auto tiny = menu_layout::place({3, 7, 74, 27}, 80, 52, 2, 20);
     require(tiny.bounds.left >= 3 && tiny.bounds.top >= 7 && tiny.bounds.right <= 74 &&

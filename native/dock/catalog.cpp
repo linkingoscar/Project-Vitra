@@ -528,6 +528,21 @@ std::vector<Window> Catalog::scan(HWND priorForeground)
     return windows;
 }
 
+std::optional<IconSource> Catalog::resolve(Id token) const
+{
+    for (const auto& t : state->targets)
+        if (t.token == token && state->current(t))
+            return IconSource{t.app, t.token, t.hwnd, t.identity.owner};
+    return {};
+}
+
+std::optional<IconSource> Catalog::resolve(HWND window) const
+{
+    for (const auto& t : state->targets)
+        if (t.hwnd == window) return resolve(t.token);
+    return {};
+}
+
 bool Catalog::activate(Id token)
 {
     const auto found = std::find_if(state->targets.begin(), state->targets.end(),

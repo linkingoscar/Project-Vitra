@@ -104,8 +104,12 @@ bool dockPointer(HWND input, POINT& point)
     MONITORINFO monitor{sizeof(MONITORINFO)};
     if (!GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor)) return false;
     const auto& work = monitor.rcWork;
-    const bool edge = reinterpret_cast<UINT_PTR>(GetPropW(input, L"TestDockEdge")) == 1;
-    point = {(work.left + work.right) / 2, edge ? work.bottom - 1 : (work.top + work.bottom) / 2};
+    const auto edge = reinterpret_cast<UINT_PTR>(GetPropW(input, L"TestDockEdge"));
+    point = {(work.left + work.right) / 2, (work.top + work.bottom) / 2};
+    if (edge == 1) point.y = work.bottom - 1;
+    if (edge == 2) point.y = work.top;
+    if (edge == 3) point.x = work.left;
+    if (edge == 4) point.x = work.right - 1;
     return true;
 }
 
@@ -124,7 +128,7 @@ void observeDock(HWND input, uint64_t firstApp, uint32_t windows, bool active, u
 }
 
 // Script two grants and then a denial. No OS consent prompts are automated.
-bool confirmCapture(HWND input)
+CaptureGrant confirmCapture(HWND input)
 {
     static UINT_PTR count{};
     ++count;
@@ -132,9 +136,13 @@ bool confirmCapture(HWND input)
     wchar_t mode[2]{};
     if (GetEnvironmentVariableW(L"VITRA_SYNTHETIC_RECOVERY", mode, 2) == 1 && mode[0] == '1') {
         scriptedPanel = input;
-        return true;
+        if (GetEnvironmentVariableW(L"VITRA_TEST_ALLOW_REVEAL", mode, 2) == 1) {
+            if (mode[0] == '1') return CaptureGrant::Reveal;
+            if (mode[0] == '2') return CaptureGrant::Session;
+        }
+        return CaptureGrant::Once;
     }
-    return count <= 2;
+    return count <= 2 ? CaptureGrant::Once : CaptureGrant::Denied;
 }
 
 // The test picker can nominate only this instance of the synthetic Dock.

@@ -11,9 +11,9 @@ import sys
 # new commit and its Git tree, including the source IDs of partial adaptations.
 MANIFESTS = {
     "atrium": "124236ccdcd639d610985616f210d06f255e08996fc441ac1b0400ac06fe599e",
-    "atrium-dock": "c19b3e623f178cfdfbd0ab196c41614b55e6aeb24b119a7d85e91168ac3e1ea4",
+    "atrium-dock": "2dcc7de252583bba12798809dcff8d5e02f0389f606429189321e2947e6250ae",
 }
-MODULES_SHA256 = "5638c775154cc796e6494505a07f9373d1ed4fba90732d60e5453fe96ed862dc"
+MODULES_SHA256 = "eec260e560af7254a5392bdcfa7ad96934c9c9545d4e88851bd4dfa1031b21e5"
 
 
 def check_modules(root, expected, errors):

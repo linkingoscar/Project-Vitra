@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace vitra::dock::menu_layout {
 
@@ -17,23 +18,27 @@ struct Box {
 
 // Use physical pixels for both the viewport and pointer hit tests. A short
 // work area may fit fewer than ten rows, even at the same nominal DPI.
-inline Box place(RECT work, int x, int bottom, float dpi, int count)
+inline Box place(RECT work, int x, int y, float dpi, int count,
+                 std::optional<lume_dock::Edge> dockEdge = {})
 {
     if (IsRectEmpty(&work) || count <= 0) return {};
     if (!std::isfinite(dpi) || dpi <= 0) dpi = 1;
-    const int width = std::clamp<int>(std::lround(304 * dpi), 1, work.right - work.left);
-    bottom = std::clamp<int>(bottom, work.top, work.bottom);
-    const int above = bottom - work.top, below = work.bottom - bottom;
-    // A taskbar at the top or side may leave more space below its icon.
+    using lume_dock::Edge;
+    y = std::clamp<int>(y, work.top, work.bottom);
+    const int above = y - work.top, below = work.bottom - y;
+    // A tray icon has no Dock edge. Choose its roomier side when necessary.
     const bool flip = above < below && above < std::lround((16 + std::min(10, count) * 36) * dpi);
     // Dock and tray callers supply the desired boundary point. A centred
     // two-pixel anchor on the opposite side keeps that boundary gap-free.
-    const auto edge = flip ? lume_dock::Edge::Top : lume_dock::Edge::Bottom;
-    const LONG y = flip ? bottom - 1 : bottom;
-    const RECT anchor{x - 1, y, x + 1, y + 1};
+    const auto edge = dockEdge.value_or(flip ? Edge::Top : Edge::Bottom);
+    const RECT anchor = edge == Edge::Left ? RECT{x - 1, y - 1, x, y + 1} :
+                        edge == Edge::Right ? RECT{x, y - 1, x + 1, y + 1} :
+                        edge == Edge::Top ? RECT{x - 1, y - 1, x + 1, y} :
+                        RECT{x - 1, y, x + 1, y + 1};
     const auto space = lume_dock::SpaceInsideDock(work, anchor, edge, 0);
+    if (IsRectEmpty(&space)) return {};
+    const int width = std::clamp<int>(std::lround(304 * dpi), 1, space.right - space.left);
     const int room = space.bottom - space.top;
-    if (room < 1) return {};
     const int pad = std::min<int>(std::lround(8 * dpi), (std::min(width, room) - 1) / 2);
     const int line = std::clamp<int>(std::lround(36 * dpi), 1, room - 2 * pad);
     const int shown = std::min({10, count, (room - 2 * pad) / line});

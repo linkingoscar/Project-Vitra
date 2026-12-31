@@ -69,10 +69,11 @@ target_include_directories(vitra_desktop PRIVATE native/capture)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
 add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp native/host/dock_visibility.cpp
     native/host/material_editor.cpp
-    native/dock/bar.cpp native/dock/menu.cpp native/dock/catalog.cpp
+    native/dock/bar.cpp native/dock/launcher.cpp native/dock/menu.cpp native/dock/catalog.cpp
+    native/dock/icon_pack.cpp native/dock/window_effects.cpp native/dock/displays.cpp
     native/dock/drop.cpp native/dock/tray.cpp native/dock/window_events.cpp
     native/dock/tray_organizer.cpp native/dock/tray_explorer.cpp)
-target_link_libraries(vitra_host PUBLIC vitra_desktop gdiplus shell32 uuid shlwapi shcore comctl32 dwmapi advapi32 ole32 oleaut32 propsys)
+target_link_libraries(vitra_host PUBLIC vitra_desktop crypt32 gdiplus shell32 uuid shlwapi shcore comctl32 dwmapi advapi32 ole32 oleaut32 propsys)
 
 # Cargo links a separate version resource per GUI app, sharing the icon and license.
 get_filename_component(sdk_bin "${VG_FXC}" DIRECTORY)
@@ -198,6 +199,19 @@ if(BUILD_TESTING)
     add_test(NAME dock.performance COMMAND vitra_perf
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe" --smoke)
     set_tests_properties(dock.performance PROPERTIES RUN_SERIAL TRUE TIMEOUT 65)
+    add_executable(vitra_launcher tests/launcher.cpp)
+    target_link_libraries(vitra_launcher PRIVATE vitra_host vitra_synthetic)
+    add_test(NAME dock.launcher COMMAND vitra_launcher)
+    add_executable(vitra_effects tests/window_effects.cpp)
+    target_link_libraries(vitra_effects PRIVATE vitra_host vitra_synthetic)
+    add_test(NAME dock.effects COMMAND vitra_effects)
+    set_tests_properties(dock.launcher dock.effects PROPERTIES RUN_SERIAL TRUE TIMEOUT 45)
+    add_executable(vitra_displays tests/displays.cpp)
+    target_link_libraries(vitra_displays PRIVATE vitra_host vitra_synthetic)
+    add_test(NAME dock.displays COMMAND vitra_displays)
+    add_test(NAME dock.session COMMAND vitra_material_window
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe" --session)
+    set_tests_properties(dock.session PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
     set_tests_properties(desktop.wgc_window PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
     set_tests_properties(demo.window demo.composition desktop.window desktop.wgc_window host.protocol
         PROPERTIES RUN_SERIAL TRUE)

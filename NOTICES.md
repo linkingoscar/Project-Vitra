@@ -13,6 +13,16 @@ SOURCE.txt identifies the revision. The executable embeds this notice,
 the source information and the licenses as RCDATA resources 102 through 108.
 The source archive includes the build workflow and third-party manifests.
 
+## E11 Dock integrations
+
+The Dock adapts Atrium's display enumeration, Launchpad grid, Spotlight
+ranking, folder stacks, loose icon packs, DWM previews and Genie row geometry
+from the pinned Dock revision below. Seelen UI's resource model informs
+local icon overrides. Tray preferences use the existing Seelen ordering policy.
+The library stores no upstream app icons, packaged themes or other visual
+assets. See third-party/atrium-dock.json and third-party/modules.json for
+the exact source files, blob IDs and local destinations.
+
 ## Atrium Desktop
 
 Copyright (c) 2026 wynter-yaxley and Atrium Desktop contributors. MIT.

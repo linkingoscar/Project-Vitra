@@ -134,7 +134,7 @@ fn run(with_dock: bool) -> Result<(), i32> {
         return Ok(());
     };
     let dock = with_dock.then(dock::Dock::load);
-    let solid = startup.solid || flag("--solid")
+    let solid = startup.solid || flag("--solid") || sys::display_key() != 0
         || dock.as_ref().is_some_and(|d| d.safe_start);
     let mut host = match &dock {
         Some(model) => model.start()?,

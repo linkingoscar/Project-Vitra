@@ -144,16 +144,32 @@ void editSyntheticPin(const PROCESS_INFORMATION& child, HWND panel, const std::f
         }, "adding a custom pin did not persist the protected profile");
     } else {
         // The last entry in the pin list is the custom app restored by Rust.
-        HWND menu{};
+        const auto removeLast = [&] {
+            HWND menu{};
+            waitFor(child.hProcess, [&] {
+                menu = visible(child.dwProcessId, L"VitraDockMenu");
+                return readyMenu(menu, panel);
+            }, "restored pin list did not appear");
+            send(menu, WM_KEYDOWN, VK_END, 0);
+            send(menu, WM_KEYDOWN, VK_RETURN, 0);
+            waitFor(child.hProcess, [&] { return prefix(order) == original; },
+                    "removing restored pin did not preserve the original order");
+        };
+        removeLast();
+        // Use the same UndoPins action as Ctrl+Z without injecting global keys.
+        // Live glass omits the optional retry row between Presentation and F2.
+        constexpr int undoPins = 13;
+        chooseSetting(child, panel, undoPins);
         waitFor(child.hProcess, [&] {
-            menu = visible(child.dwProcessId, L"VitraDockMenu");
-            return readyMenu(menu, panel);
-        }, "restored pin list did not appear");
-        send(menu, WM_KEYDOWN, VK_END, 0);
-        send(menu, WM_KEYDOWN, VK_RETURN, 0);
-        waitFor(child.hProcess, [&] { return prefix(order) == original; },
-                "removing restored pin did not preserve the original order");
+            const auto bytes = prefix(order);
+            return bytes.size() > magic.size() && bytes.starts_with(magic);
+        }, "undo did not restore the protected custom pin");
+        chooseSetting(child, panel, 6);
+        removeLast(); // Restored entry must also be present in the native menu.
         require(!GetPropW(panel, L"TestPinConfirmed"), "removal reopened the picker");
+        require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 1u,
+                "pin undo requested capture");
+        std::puts("Synthetic Dock pin undo restored encrypted binding and native menu order");
     }
 }
 

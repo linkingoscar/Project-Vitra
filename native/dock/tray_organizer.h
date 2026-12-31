@@ -18,6 +18,7 @@ struct TrayIdentity {
 struct TrayButton {
     TrayIdentity key;
     std::wstring label;
+    uint64_t preference{};
     bool operator==(const TrayButton&) const = default;
 };
 
@@ -46,6 +47,7 @@ private:
     std::shared_ptr<Job> request;
     uint32_t generation{};
     bool system{};
+    bool sessionOnly{};
     std::vector<uint32_t> shortcuts, order;
     std::vector<TrayIdentity> previous;
     std::vector<TrayButton> buttons;
@@ -53,6 +55,7 @@ private:
     Row shortcut(uint32_t id) const;
     std::vector<Row> list(bool expand = false);
     std::vector<Row> details(uint32_t id);
+    bool preferences(bool save);
     bool start(HWND owner, const TrayButton* target);
 };
 

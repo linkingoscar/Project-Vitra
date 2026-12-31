@@ -28,6 +28,7 @@ public:
 private:
     bool render(const Geometry& geometry, Material material, ID3D11Texture2D* source,
                 bool desktop, const VgCmd& params, POINT origin = {});
+    bool dockPipeline{};
     HWND target;
     atrium::Gpu device;
     winrt::com_ptr<ID3D11Texture2D> background;

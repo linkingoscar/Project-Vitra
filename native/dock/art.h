@@ -20,20 +20,23 @@ struct Tile {
     unsigned count{};
     bool active{};
     atrium::IconImage icon{}; // Shared immutable pixels, already premultiplied.
+    bool attention{};
 };
 
 // One resting grid for placement, the hover wave, input and drawing. The
 // running markers keep their gutter when either the icon or gap changes.
 struct DockMetrics {
     float icon, gap, bottomGap, strength;
-    unsigned alignment;
+    unsigned alignment, edge;
     constexpr DockMetrics(VgDockStyle style = VG_DOCK_STYLE_DEFAULT)
         : icon(float(style.icon_dip)), gap(float(style.spacing)), bottomGap(float(style.margin)),
-          strength(style.intensity / 100.f), alignment(style.alignment) {}
+          strength(style.intensity / 100.f), alignment(style.alignment), edge(style.edge) {}
     constexpr float pitch() const { return icon + gap; }
     constexpr float body() const { return icon + 36; }
     constexpr float baseline() const { return body() / 2 + 1; }
-    constexpr float overlay() const { return body() + 74; }
+    // Side labels are still horizontal. Reserve room for text on the
+    // workspace side without making the input window intercept that area.
+    constexpr float overlay() const { return body() + (edge == 2 || edge == 3 ? 216 : 74); }
     constexpr float peak() const { return icon + std::min(16.f, gap - 2) * strength; }
     bool operator==(const DockMetrics&) const = default;
 };
@@ -67,9 +70,10 @@ struct Art {
     }
 };
 
-// Overlay-local physical pixels, including the clear space above the glass.
+// Physical pixels relative to the supplied panel or its larger art overlay.
 // The Vitra menu immediately follows the last app.
 RECT tileRect(int index, int width, int height, float scale, const Art& state);
 void paintArt(void* pixels, int width, int height, float scale, const Art& state);
+void paintGlyph(HDC dc, RECT rect, const Tile& tile);
 
 } // namespace vitra::dock

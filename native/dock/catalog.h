@@ -25,6 +25,10 @@ struct IconSource {
     HWND hwnd;
     DWORD pid;
     std::wstring file{};
+    // Optional cosmetic override. Never used to identify or launch an app.
+    enum class Style { Application, Pack, Calendar, Clock } style{Style::Application};
+    std::wstring picture{};
+    uint64_t revision{};
 };
 
 // UI-thread only. Launch targets come from the approved pin list, never
@@ -35,6 +39,8 @@ public:
     ~Catalog();
     std::vector<Window> scan(HWND priorForeground = nullptr);
     bool activate(std::uint64_t token);
+    std::optional<IconSource> resolve(std::uint64_t token) const;
+    std::optional<IconSource> resolve(HWND window) const;
     bool launch(std::uint64_t app);
     bool bind(std::map<std::uint64_t, Launch> pins);
     std::uint64_t builtin(const Launch& pin) const;

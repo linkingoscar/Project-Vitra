@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <fstream>
 #include <objidl.h>
@@ -70,7 +71,28 @@ void glass(Lens& lens, ID3D11Texture2D* grid, const layout::Placement& p, Image&
     D3D11_MAPPED_SUBRESOURCE map{};
     winrt::check_hresult(gpu.context->Map(stage.get(), 0, D3D11_MAP_READ, 0, &map));
     over(out, r.left, r.top, desc.Width, desc.Height, map.pData, map.RowPitch);
+    Image direct(size_t(desc.Width) * desc.Height);
+    for (UINT y = 0; y < desc.Height; ++y)
+        std::memcpy(direct.data() + size_t(y) * desc.Width, static_cast<BYTE*>(map.pData) + y * map.RowPitch,
+                    desc.Width * 4);
     gpu.context->Unmap(stage.get(), 0);
+    // A/B against the old cached path with exactly the same GPU and input.
+    using Renderer = atrium::GlassRenderer;
+    Renderer old(Renderer::Offscreen{}, gpu, desc.Width, desc.Height, true, true);
+    old.UpdateBackdrop(grid, r.left, r.top);
+    int overlays{};
+    require(old.Present(mapMaterial(g, Material::Clear, clear), [&](auto*) { ++overlays; }) &&
+            overlays == 1, "legacy overlay comparison");
+    gpu.context->CopyResource(stage.get(), old.OffscreenTarget());
+    winrt::check_hresult(gpu.context->Map(stage.get(), 0, D3D11_MAP_READ, 0, &map));
+    bool equal = true;
+    for (UINT y = 0; y < desc.Height; ++y)
+        equal &= !std::memcmp(direct.data() + size_t(y) * desc.Width,
+                              static_cast<BYTE*>(map.pData) + y * map.RowPitch, desc.Width * 4);
+    gpu.context->Unmap(stage.get(), 0);
+    require(equal, "direct Dock surface differs from cached overlay");
+    std::printf("Dock WARP A/B: identical BGRA, bypassed overlay copy of %llu bytes per presentation\n",
+                static_cast<unsigned long long>(direct.size() * 4));
 }
 
 void icons(const Art& art, const layout::Placement& p, Image& out)

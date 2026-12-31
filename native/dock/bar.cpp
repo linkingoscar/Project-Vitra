@@ -1,6 +1,7 @@
 #include "bar.h"
 #include "identity.h"
 #include "layout.h"
+#include "profile_directory.h"
 #include "lume_dock_spring.h"
 
 #include <shellscalingapi.h>
@@ -19,6 +20,7 @@ constexpr UINT afterActivation = WM_APP + 43;
 constexpr UINT raiseIcons = WM_APP + 35;
 constexpr UINT indexReady = WM_APP + 37;
 constexpr UINT frameReady = WM_APP + 48;
+constexpr UINT_PTR previewDelay = 7351, effectClock = 7352;
 constexpr double minFrameSeconds = 1. / 90.;
 constexpr const wchar_t* apps[] = {
     L"文件资源管理器", L"Microsoft Edge", L"记事本", L"计算器", L"画图", L"设置", L"终端", L"任务管理器"
@@ -41,6 +43,8 @@ Bar::~Bar()
 {
     stopping = true;
     if (indexer.joinable()) indexer.join();
+    icons.stop();
+    launcherPanel.stop();
     drop.stop();
     tray.stop();
     if (menu.window) DestroyWindow(menu.window);
@@ -69,9 +73,11 @@ bool Bar::create()
         WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP,
         0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
     dc = CreateCompatibleDC(nullptr);
-    if (!overlay || !dc || !menu.create(input)) return false;
+    if (!overlay || !dc || !menu.create(input) || !launcherPanel.create(input, profileDirectory())) return false;
     icons.start(input);
-    tray.start(input);
+    if (!displayKey()) tray.start(input);
+    shellHook = RegisterWindowMessageW(L"SHELLHOOK");
+    if (shellHook && !RegisterShellHookWindow(input)) shellHook = 0;
     drop.start(input, overlay);
     return true;
 }
@@ -90,26 +96,46 @@ bool Bar::protect(DWORD affinity)
         if (!show()) return false;
     }
     const bool b = SetWindowDisplayAffinity(menu.window, affinity) != FALSE;
-    return a && b;
+    const bool c = SetWindowDisplayAffinity(launcherPanel.handle(), affinity) != FALSE;
+    return a && b && c;
 }
 
 bool Bar::excluded() const
 {
     DWORD mode{};
     return GetWindowDisplayAffinity(overlay, &mode) && mode == WDA_EXCLUDEFROMCAPTURE &&
-           GetWindowDisplayAffinity(menu.window, &mode) && mode == WDA_EXCLUDEFROMCAPTURE;
+           GetWindowDisplayAffinity(menu.window, &mode) && mode == WDA_EXCLUDEFROMCAPTURE &&
+           GetWindowDisplayAffinity(launcherPanel.handle(), &mode) && mode == WDA_EXCLUDEFROMCAPTURE;
 }
 
 bool Bar::refreshIcons()
 {
     std::vector<IconSource> sources;
+    const auto& pack = launcherPanel.pack();
+    const auto foreground = GetForegroundWindow();
     for (const auto& tile : art.tiles) {
-        if (tile.app < 16) continue;
+        if (tile.app < 16) {
+            if (!pack.size()) continue;
+            IconSource source{tile.app, 1, nullptr, 0};
+            pack.decorate(source, tile.label);
+            if (source.style == IconSource::Style::Pack) sources.push_back(std::move(source));
+            continue;
+        }
         size_t added = 0;
-        for (const auto& source : catalog.iconSources(tile.app)) {
+        const auto pin = pins.find(tile.app);
+        auto candidates = catalog.iconSources(tile.app);
+        // For a running group prefer the activated window's own icon. Keep
+        // the verified pin file first for pinned apps, including web apps.
+        if (foreground && pin == pins.end() && candidates.size() > 1) {
+            const auto active = std::find_if(candidates.begin(), candidates.end(),
+                [foreground](const auto& source) { return source.hwnd == foreground; });
+            if (active != candidates.end()) candidates = {*active};
+        }
+        for (auto& source : candidates) {
             DWORD owner{};
             if (source.file.empty() &&
                 (!GetWindowThreadProcessId(source.hwnd, &owner) || owner != source.pid)) continue;
+            pack.decorate(source, tile.label, pin == pins.end() ? nullptr : &pin->second);
             sources.push_back(source);
             if (++added == IconCache::sourcesPerApp) break;
         }
@@ -117,7 +143,6 @@ bool Bar::refreshIcons()
     icons.update(sources, int(std::ceil(decodeSize * dpi)), GetTickCount64());
     bool changed = false;
     for (auto& tile : art.tiles) {
-        if (tile.app < 16) continue;
         auto image = icons.find(tile.app);
         if (tile.icon.Data() != image.Data()) {
             tile.icon = std::move(image);
@@ -125,6 +150,16 @@ bool Bar::refreshIcons()
         }
     }
     return changed;
+}
+
+void Bar::openIconPack()
+{
+    dialog = true;
+    const auto changed = launcherPanel.choosePack();
+    dialog = false;
+    if (!changed || stopping || !IsWindowVisible(input)) return;
+    refreshIcons();
+    notice(launcherPanel.pack().size() ? L"已切换图标包，缺失项使用默认图标" : L"已恢复默认图标");
 }
 
 std::vector<Window> Bar::scan()
@@ -169,7 +204,7 @@ void Bar::bindPins()
 
 bool Bar::sync(bool poll)
 {
-    const auto defer = [&] { return dialog || art.pressed >= 0 || IsWindowVisible(menu.window); };
+    const auto defer = [&] { return dialog || art.pressed >= 0 || IsWindowVisible(menu.window) || launcherPanel.visible(); };
     if (defer()) return false;
     if (poll) {
         organizer.menuClosed();
@@ -237,6 +272,11 @@ bool Bar::sync(bool poll)
 // Only the committed zoom target invalidates the async icon cache.
 bool Bar::setStyle(const VgDockStyle& style, bool preview)
 {
+    if (behavior != style.window_behavior) {
+        behavior = style.window_behavior;
+        pending.reset();
+        cancelEffects();
+    }
     const DockMetrics next{style};
     const bool recut = !preview && decodeSize != next.peak();
     if (recut) decodeSize = next.peak();
@@ -250,6 +290,7 @@ bool Bar::setStyle(const VgDockStyle& style, bool preview)
 
 void Bar::layout(Geometry& g, RECT work, float scale)
 {
+    cancelEffects();
     deferredLayout = false;
     menu.close();
     const float oldDpi = dpi;
@@ -266,7 +307,7 @@ void Bar::layout(Geometry& g, RECT work, float scale)
         const auto& item = scene.items[start + i];
         wchar_t label[64]{};
         std::memcpy(label, item.label, sizeof(item.label));
-        tiles.push_back({item.app, label, item.count, (item.flags & 2) != 0});
+        tiles.push_back({item.app, label, item.count, (item.flags & 2) != 0, {}, attentionFor(item)});
         keep = keep && art.tiles[i].app == item.app;
     }
     art.tiles = std::move(tiles);
@@ -280,6 +321,7 @@ void Bar::layout(Geometry& g, RECT work, float scale)
     }
     g.area = work;
     g.dock = true;
+    g.dockEdge = art.metrics.edge;
     g.scale = dpi;
     g.radiusDip = 27;
     g.panel = placement.panel;
@@ -296,7 +338,9 @@ bool Bar::draw()
 {
     RECT rect{};
     if (!GetWindowRect(input, &rect) || !IsWindowVisible(input) || IsIconic(input)) return false;
-    const SIZE next{rect.right - rect.left, layout::overlayHeight(dpi, art.metrics)};
+    const auto layer = layout::overlayRect(rect, dpi, art.metrics);
+    const SIZE next{layer.right - layer.left, layer.bottom - layer.top};
+    if (next.cx <= 0 || next.cy <= 0) return false;
     if (!bitmap || next.cx != size.cx || next.cy != size.cy) {
         BITMAPINFO info{};
         auto& h = info.bmiHeader;
@@ -338,7 +382,7 @@ bool Bar::draw()
         preview.move(to);
         paintArt(pixels, size.cx, size.cy, dpi, art);
     } else paintArt(pixels, size.cx, size.cy, dpi, art);
-    POINT at{rect.left, rect.bottom - size.cy}, zero{};
+    POINT at{layer.left, layer.top}, zero{};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     return UpdateLayeredWindow(overlay, nullptr, &at, &size, dc, &zero, 0, &blend, ULW_ALPHA) != FALSE;
 }
@@ -352,6 +396,8 @@ bool Bar::show()
 
 void Bar::hide(bool keepIcons)
 {
+    cancelEffects();
+    launcherPanel.close();
     organizer.cancel();
     drop.cancel();
     windowsChanged();
@@ -373,7 +419,7 @@ void Bar::hide(bool keepIcons)
 
 bool Bar::interacting() const
 {
-    return dialog || adding || pending || art.pressed >= 0 || GetCapture() == input ||
+    return dialog || adding || pending || effects.active() || launcherPanel.visible() || art.pressed >= 0 || GetCapture() == input ||
            IsWindowVisible(menu.window) || (art.focused >= 0 && GetFocus() == input);
 }
 
@@ -496,6 +542,8 @@ void Bar::page(int direction)
 
 void Bar::popup(std::vector<Row> rows, int index, std::optional<POINT> at)
 {
+    cancelEffects();
+    launcherPanel.close();
     organizer.beforePopup(rows);
     pending.reset();
     listing = false;
@@ -510,7 +558,8 @@ void Bar::popup(std::vector<Row> rows, int index, std::optional<POINT> at)
         ? dx / 96.f : dpi;
     menu.anchor = index;
     target(-1, -1);
-    menu.show(std::move(rows), anchor.x, anchor.y, info.rcWork, scale);
+    menu.show(std::move(rows), anchor.x, anchor.y, info.rcWork, scale,
+              at ? std::nullopt : std::optional{layout::popupEdge(art.metrics.edge)});
 }
 
 void Bar::settings(std::optional<POINT> at)
@@ -531,6 +580,13 @@ void Bar::settings(std::optional<POINT> at)
     std::vector<Row> rows;
     if (start > 0) rows.push_back({L"上一页", Action::Previous});
     if (start + count() < int(scene.count)) rows.push_back({L"下一页", Action::More});
+    rows.push_back({L"启动台     F6", Action::Launchpad});
+    rows.push_back({L"搜索应用     Ctrl+F", Action::Spotlight});
+    rows.push_back({L"文件夹堆栈…", Action::Folders});
+    rows.push_back({L"最近使用…", Action::Recents});
+    if (!displayKey()) rows.push_back({L"多屏独立 Dock…", Action::Displays});
+    rows.push_back({L"自定义图标包…", Action::IconPack});
+    rows.push_back({L"撤销固定应用和排序     Ctrl+Z", Action::UndoPins});
     rows.push_back(presentationRow);
     if (!presenting && !art.live) rows.push_back(retryRow);
     rows.push_back({L"琉境设置…     F2", Action::MaterialEditor});
@@ -551,9 +607,8 @@ void Bar::settings(std::optional<POINT> at)
     popup(std::move(rows), count(), at);
 }
 
-void Bar::appList()
+void Bar::startIndex()
 {
-    std::vector<Row> rows;
     if (!indexer.joinable()) {
         indexed = false;
         indexer = std::thread([this] {
@@ -567,6 +622,75 @@ void Bar::appList()
             if (!stopping) PostMessageW(input, indexReady, 0, 0);
         });
     }
+}
+
+std::vector<AppEntry> Bar::launcherItems() const
+{
+    std::vector<AppEntry> items;
+    for (uint64_t i = 1; i <= ARRAYSIZE(apps); ++i) items.push_back({apps[i - 1], launcher::builtin(i)});
+    for (const auto& [_, pin] : pins) items.push_back({pin.label, pin.source});
+    if (indexed) {
+        const size_t prefix = items.size();
+        for (const auto& item : entries) {
+            if (std::none_of(items.begin(), items.begin() + prefix, [&](const AppEntry& app) {
+                    return identity::same(app.source, item.source);
+                })) items.push_back(item);
+        }
+    }
+    return items;
+}
+
+void Bar::openLauncher(Launcher::Page page)
+{
+    if (dialog || stopping || !IsWindowVisible(input)) return;
+    pending.reset();
+    listing = false;
+    menu.close();
+    target(-1, -1);
+    if (page != Launcher::Page::Folders) startIndex();
+    const bool loading = !indexed;
+    if ((art.live && !excluded()) || !launcherPanel.show(page, dpi, launcherItems(), loading))
+        notice(L"暂时无法打开启动台");
+}
+
+void Bar::recordLaunch(const std::wstring& source)
+{
+    if (!presenting && !launcherPanel.remember(source)) notice(L"最近使用记录未保存");
+}
+
+void Bar::launchSelection(AppEntry selected)
+{
+    // The query is never interpreted as a path or command. Built-ins and
+    // pinned apps go through Catalog, including shortcut revalidation.
+    for (uint64_t i = 1; i <= ARRAYSIZE(apps); ++i)
+        if (selected.source == launcher::builtin(i)) return perform({L"", Action::New, i});
+    for (const auto& [id, app] : pins)
+        if (identity::same(selected.source, app.source)) return perform({L"", Action::New, id});
+    if (!indexed || std::none_of(entries.begin(), entries.end(), [&](const auto& item) {
+            return item.source == selected.source;
+        })) return;
+    const bool package = selected.source.starts_with(L"shell:AppsFolder\\");
+    const auto app = package ? packagedLaunch(selected.source) : resolveLaunch(selected.source);
+    if (!app) { notice(L"应用已失效或快捷方式不安全"); return; }
+    if (!package) {
+        auto review = L"启动「" + app->label + L"」？\n\n程序　" + app->target + L"\n来源　" + app->source;
+        if (!app->args.empty()) review += L"\n参数　" + app->args;
+        if (!app->workdir.empty()) review += L"\n工作目录　" + app->workdir;
+        dialog = true;
+        const auto action = MessageBoxW(input, review.c_str(), L"琉境 · 确认启动",
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST);
+        dialog = false;
+        if (action != IDYES || stopping || !IsWindowVisible(input)) return;
+    }
+    if (package ? startPackaged(*app) : startLaunch(*app)) recordLaunch(selected.source);
+    else notice(L"无法启动，目标可能已更改");
+    nextScan = 0;
+}
+
+void Bar::appList()
+{
+    startIndex();
+    std::vector<Row> rows;
     if (!indexed) {
         rows.push_back({L"正在读取应用列表…", Action::Index});
         rows.push_back({L"选择程序或快捷方式…", Action::Browse});
@@ -646,8 +770,18 @@ void Bar::perform(Row row)
         break;
     case Action::New:
         if (!catalog.launch(row.value)) notice(L"目标失效或已更改，请重新固定");
+        else if (row.value <= ARRAYSIZE(apps)) recordLaunch(launcher::builtin(row.value));
+        else if (pins.contains(row.value)) recordLaunch(pins.at(row.value).source);
         nextScan = 0;
         break;
+    case Action::Launchpad: openLauncher(Launcher::Page::Grid); break;
+    case Action::Spotlight: openLauncher(Launcher::Page::Search); break;
+    case Action::Folders: openLauncher(Launcher::Page::Folders); break;
+    case Action::Recents: openLauncher(Launcher::Page::Recent); break;
+    case Action::Displays: toggleDisplays(); break;
+    case Action::IconPack: openIconPack(); break;
+    case Action::UndoPins: undoPins(); break;
+    case Action::Minimize: minimize(row.value, menu.anchor); break;
     case Action::Pin: edit(0x100 + uint32_t(row.value)); break;
     case Action::Settings: settings(); break;
     case Action::MaterialEditor: PostMessageW(input, WM_KEYDOWN, VK_F2, 0); break;
@@ -716,7 +850,12 @@ void Bar::choose(int index, bool context, bool retry)
         if (window.app == app && window.token == item.cycle_token && !window.active) eligible = true;
         if (window.app == app) rows.push_back({std::move(window.title), Action::Window, window.token});
     }
-    if (!context && rows.size() > 1) {
+    if (context) {
+        const size_t windows = rows.size();
+        for (size_t i = 0; i < windows; ++i)
+            rows.push_back({L"最小化 · " + rows[i].text, Action::Minimize, rows[i].value});
+    }
+    if (!context && rows.size() > 1 && behavior != 1) {
         // Reordered Z-order and fast repeat clicks can precede the controller's
         // reply. Wait once for a matching snapshot, without blocking the STA.
         if (last.revision != scene.revision && !retry) {
@@ -744,8 +883,93 @@ void Bar::choose(int index, bool context, bool retry)
     else popup(std::move(rows), index);
 }
 
+bool Bar::attentionFor(const VgDockItem& item) const
+{
+    auto found = alerts.find(item.app);
+    if (!item.count || (item.flags & 2) || found == alerts.end()) return false;
+    for (uint32_t i = 0; i < last.count; ++i)
+        if (last.windows[i].app == item.app && last.windows[i].token == found->second) return true;
+    return false;
+}
+
+RECT Bar::screenTile(int index) const
+{
+    auto rect = tileRect(index, size.cx, size.cy, dpi, art);
+    MapWindowPoints(overlay, nullptr, reinterpret_cast<POINT*>(&rect), 2);
+    return rect;
+}
+
+void Bar::cancelEffects()
+{
+    KillTimer(input, previewDelay);
+    KillTimer(input, effectClock);
+    effects.close();
+}
+
+void Bar::previewWindows()
+{
+    const int index = art.hovered;
+    if (behavior != 2 || presenting || dialog || !tracking || index < 0 || index >= count() ||
+        IsWindowVisible(menu.window) || launcherPanel.visible() || settingsCenter.visible() || art.pressed >= 0) return;
+    std::vector<IconSource> sources;
+    for (const auto& s : catalog.iconSources(art.tiles[index].app)) {
+        if (s.hwnd && catalog.resolve(s.token)) sources.push_back(s);
+        if (sources.size() == 6) break;
+    }
+    if (!sources.empty() && effects.preview(input, sources, screenTile(index), art.metrics.edge, dpi) &&
+        !SetTimer(input, effectClock, 80, nullptr)) cancelEffects();
+}
+
+void Bar::minimize(uint64_t token, int index)
+{
+    const auto source = catalog.resolve(token);
+    if (!source || index < 0 || index >= count() || art.tiles[index].app != source->app) {
+        notice(L"窗口已变化，请重新选择");
+        return;
+    }
+    cancelEffects();
+    if (!presenting && !reduced && !settingsCenter.visible() &&
+        SetTimer(input, effectClock, 16, nullptr) &&
+        effects.minimize(input, *source, screenTile(index), art.metrics.edge, dpi)) return;
+    cancelEffects();
+    const auto current = catalog.resolve(token);
+    if (!current || current->hwnd != source->hwnd || current->pid != source->pid ||
+        IsIconic(source->hwnd) || !IsWindowEnabled(source->hwnd) ||
+        !(GetWindowLongPtrW(source->hwnd, GWL_STYLE) & WS_MINIMIZEBOX) ||
+        !ShowWindowAsync(source->hwnd, SW_MINIMIZE)) notice(L"窗口无法最小化");
+}
+
 std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactive)
 {
+    if (shellHook && msg == shellHook) {
+        if (interactive && !stopping && (w == HSHELL_FLASH || w == HSHELL_WINDOWACTIVATED ||
+                                        w == HSHELL_RUDEAPPACTIVATED || w == HSHELL_WINDOWDESTROYED)) {
+            if (auto source = catalog.resolve(reinterpret_cast<HWND>(l))) {
+                if (w == HSHELL_FLASH) {
+                    if (alerts.size() >= 128) alerts.erase(alerts.begin());
+                    alerts[source->app] = source->token;
+                } else alerts.erase(source->app);
+                for (auto& tile : art.tiles) if (tile.app == source->app) {
+                    tile.attention = w == HSHELL_FLASH && !tile.active;
+                    if (IsWindowVisible(input)) draw();
+                    break;
+                }
+            }
+        }
+        return 0;
+    }
+    if (msg == WM_TIMER && (w == previewDelay || w == effectClock)) {
+        if (!interactive || presenting || stopping || !IsWindowVisible(input) || launcherPanel.visible() ||
+            settingsCenter.visible() || IsWindowVisible(menu.window)) cancelEffects();
+        else if (w == previewDelay) {
+            KillTimer(input, previewDelay);
+            previewWindows();
+        } else {
+            effects.tick();
+            if (!effects.active()) KillTimer(input, effectClock);
+        }
+        return 0;
+    }
     // Frame consumption and software-paint limit adapted from Lume Desktop
     // 1883ecf, dock_window.cpp. A delayed message cannot restart motion.
     if (msg == frameReady) {
@@ -793,6 +1017,9 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     if (msg == WM_SETTINGCHANGE) motionPreference();
     if ((!interactive || !IsWindowVisible(input)) && msg != WM_DESTROY) return {};
     switch (msg) {
+    case WindowEffects::selected:
+        if (!presenting && !stopping && behavior == 2) perform({L"", Action::Window, w});
+        return 0;
     case afterActivation:
         // Refresh after returning to the pump. A cross-thread activation
         // may only have been queued when SetForegroundWindow returned.
@@ -833,6 +1060,8 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             SetWindowPos(overlay, aboveIcons(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return 0;
     case WM_DESTROY:
+        cancelEffects();
+        if (shellHook) DeregisterShellHookWindow(input);
         clock.Pause();
         organizer.cancel();
         stopping = true;
@@ -853,10 +1082,17 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, input, 0};
             tracking = TrackMouseEvent(&track) != FALSE;
         }
-        target(hit(l), -1, GET_X_LPARAM(l));
+        const auto index = hit(l);
+        if (behavior == 2 && !presenting && index != art.hovered && art.pressed < 0) {
+            cancelEffects();
+            if (index >= 0 && index < count() && art.tiles[index].count)
+                SetTimer(input, previewDelay, 420, nullptr);
+        }
+        target(index, -1, layout::vertical(art.metrics.edge) ? GET_Y_LPARAM(l) : GET_X_LPARAM(l));
         return 0;
     }
     case WM_MOUSELEAVE:
+        KillTimer(input, previewDelay);
         tracking = false;
         pageWheel.Reset();
         target(-1, art.focused);
@@ -867,6 +1103,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         [[fallthrough]];
     }
     case WM_LBUTTONDOWN:
+        cancelEffects();
         pending.reset();
         if (GetForegroundWindow() != input) priorForeground = GetForegroundWindow();
         layout::setPressed(art, hit(l), reduced);
@@ -875,7 +1112,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
                 SetFocus(input);
             SetCapture(input);
         }
-        target(art.pressed, -1, GET_X_LPARAM(l));
+        target(art.pressed, -1, layout::vertical(art.metrics.edge) ? GET_Y_LPARAM(l) : GET_X_LPARAM(l));
         scheduleMotion();
         draw();
         return 0;
@@ -883,7 +1120,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         const int from = art.pressed, to = hit(l);
         layout::setPressed(art, -1, reduced);
         if (GetCapture() == input) ReleaseCapture();
-        target(to, -1, GET_X_LPARAM(l));
+        target(to, -1, layout::vertical(art.metrics.edge) ? GET_Y_LPARAM(l) : GET_X_LPARAM(l));
         scheduleMotion();
         draw();
         if (from < 0 || to < 0) return 0;
@@ -913,14 +1150,21 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         if (w >= '1' && w <= '3') break;
         const int i = art.focused >= 0 ? art.focused : art.hovered;
         const bool repeat = (l & (1LL << 30)) != 0;
-        if (w == VK_LEFT || w == VK_RIGHT || w == VK_TAB) {
-            const bool back = w == VK_LEFT || (w == VK_TAB && GetKeyState(VK_SHIFT) < 0);
+        if (!repeat && w == VK_F6) { openLauncher(Launcher::Page::Grid); return 0; }
+        if (!repeat && w == 'Z' && GetKeyState(VK_CONTROL) < 0) { undoPins(); return 0; }
+        if (!repeat && w == 'F' && GetKeyState(VK_CONTROL) < 0) { openLauncher(Launcher::Page::Search); return 0; }
+        const bool side = layout::vertical(art.metrics.edge);
+        const WPARAM previous = side ? VK_UP : VK_LEFT, next = side ? VK_DOWN : VK_RIGHT;
+        const WPARAM inward = side ? (art.metrics.edge == 2 ? VK_RIGHT : VK_LEFT) :
+                                      (art.metrics.edge == 1 ? VK_DOWN : VK_UP);
+        if (w == previous || w == next || w == VK_TAB) {
+            const bool back = w == previous || (w == VK_TAB && GetKeyState(VK_SHIFT) < 0);
             target(-1, i < 0 ? (back ? count() : 0) : (i + count() + (back ? 0 : 2)) % (count() + 1));
         } else if (w == VK_HOME || w == VK_END) target(-1, w == VK_HOME ? 0 : count());
         else if (w == VK_NEXT || w == VK_PRIOR) page(w == VK_NEXT ? 1 : -1);
         else if (w == VK_ESCAPE) { target(-1, -1); SetFocus(nullptr); }
-        else if (!repeat && (w == VK_RETURN || w == VK_SPACE || w == VK_APPS || w == VK_UP))
-            choose(i, w == VK_APPS || w == VK_UP);
+        else if (!repeat && (w == VK_RETURN || w == VK_SPACE || w == VK_APPS || w == inward))
+            choose(i, w == VK_APPS || w == inward);
         return 0;
     }
     case Menu::dismissed:
@@ -928,7 +1172,12 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         target(-1, std::min(menu.anchor, count()));
         return 0;
     case indexReady:
+        if (indexed && launcherPanel.visible()) launcherPanel.update(launcherItems());
         if (indexed && listing && IsWindowVisible(menu.window)) appList();
+        return 0;
+    case Launcher::selected:
+        if (auto selected = launcherPanel.take(); selected && !dialog && !stopping)
+            launchSelection(std::move(*selected));
         return 0;
     case Menu::selected:
         listing = false;

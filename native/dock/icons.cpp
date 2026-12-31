@@ -164,11 +164,14 @@ void IconCache::update(std::span<const IconSource> sources, int pixels, ULONGLON
     std::map<uint64_t, size_t> groups;
     visible.clear();
     for (const auto& source : sources) {
-        if (!source.token || (source.app < 256 && (source.app < 16 || source.app > 55))) continue;
+        const bool builtin = source.app >= 1 && source.app <= 8 && source.style == IconSource::Style::Pack;
+        if (!source.token || (!builtin && source.app < 256 && (source.app < 16 || source.app > 55))) continue;
         if (groups.size() == maxSlots && !groups.contains(source.app)) continue;
         auto& count = groups[source.app];
         if (count == sourcesPerApp) continue;
         atrium::IconKey key{std::to_wstring(source.app) + L"/" + std::to_wstring(source.token), size};
+        if (source.style != IconSource::Style::Application)
+            key.first += L"/" + std::to_wstring(int(source.style)) + L"/" + std::to_wstring(source.revision);
         if (visible.emplace(key, source).second) {
             ++count;
             keys.push_back(std::move(key));

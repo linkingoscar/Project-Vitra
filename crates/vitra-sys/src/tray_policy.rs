@@ -1,12 +1,42 @@
 //! The native menu owns session IDs. Seelen's adapted policy decides which
 //! entries are promoted and how the two lists are ordered. No shell calls.
 use vitra_core::tray::{Icon, Tray, TrayKey};
+use std::sync::OnceLock;
 
 const PROMOTED: u32 = 1 << 31;
 const LIMIT: usize = 64;
+type Preferences = fn(&mut [u32], &[u64], bool, bool) -> bool;
+static PREFERENCES: OnceLock<Preferences> = OnceLock::new();
 
 unsafe extern "C" {
     fn vg_register_tray_policy(policy: unsafe extern "C" fn(*mut u32, u32, u32, u32) -> i32);
+    fn vg_register_tray_preferences(
+        callback: unsafe extern "C" fn(*mut u32, *const u64, u32, u32, u32) -> i32,
+    );
+}
+
+/// Install before host creation. Rows and opaque keys live for one menu call.
+pub fn install_tray_preferences(callback: Preferences) {
+    let _ = PREFERENCES.set(callback);
+    // SAFETY: the function pointer and store are process-lifetime values.
+    unsafe { vg_register_tray_preferences(preferences) }
+}
+
+unsafe extern "C" fn preferences(
+    rows: *mut u32, keys: *const u64, count: u32, system: u32, save: u32,
+) -> i32 {
+    let Some(callback) = PREFERENCES.get() else { return 0; };
+    if count == 0 || count as usize > LIMIT || system > 1 || save > 1 ||
+        rows.is_null() || keys.is_null() || !rows.is_aligned() || !keys.is_aligned()
+    {
+        return 0;
+    }
+    // SAFETY: the organizer owns distinct arrays of count rows and keys.
+    let rows = unsafe { std::slice::from_raw_parts_mut(rows, count as usize) };
+    let keys = unsafe { std::slice::from_raw_parts(keys, count as usize) };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        i32::from(callback(rows, keys, system == 1, save == 1))
+    })).unwrap_or(0)
 }
 
 pub(super) fn register() {

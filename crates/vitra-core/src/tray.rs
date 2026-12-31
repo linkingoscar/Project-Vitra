@@ -73,6 +73,12 @@ impl Tray {
         }
     }
 
+    /// Persist user preferences in slot order, including absent applications.
+    /// The caller never needs access to the session handles or icon metadata.
+    pub fn preferences(&self) -> impl Iterator<Item = (&TrayKey, bool)> {
+        self.configs.iter().map(|config| (&config.key, config.promoted))
+    }
+
     /// Refill only the slots belonging to these keys. Hidden or absent apps
     /// keep their own slots, repeated keys count once and new ones start folded.
     pub fn reorder(&mut self, keys: &[TrayKey]) {

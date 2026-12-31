@@ -170,12 +170,25 @@ int32_t __cdecl policy(uint32_t* entries, uint32_t count, uint32_t id, uint32_t 
 std::atomic_uint scans{}, launches{};
 std::atomic_bool unavailable{}, waitForCancel{}, cancelled{};
 std::atomic<DWORD> worker{};
+std::vector<uint32_t> shortcuts, systemItems;
+
+int32_t __cdecl preferences(uint32_t* rows, const uint64_t* keys, uint32_t count,
+                            uint32_t system, uint32_t save)
+{
+    require(system ? count == 2 && keys[0] == 71 && keys[1] == 92
+                   : count == 6 && keys[0] == 1 && keys[5] == 6,
+            "preference keys were indexed by the current sort order");
+    auto& store = system ? systemItems : shortcuts;
+    if (save) store.assign(rows, rows + count);
+    else if (store.size() == count) std::copy(store.begin(), store.end(), rows);
+    return 1;
+}
 
 std::vector<TrayButton> probe(HWND owner, const std::atomic_bool& stop, const TrayButton* selected)
 {
     worker = GetCurrentThreadId();
-    const TrayButton first{{owner, 1, 2, {7, 8}}, L"Example One"};
-    const TrayButton second{{owner, 1, 2, {7, 9}}, L"Example Two"};
+    const TrayButton first{{owner, 1, 2, {7, 8}}, L"Example One", 71};
+    const TrayButton second{{owner, 1, 2, {7, 9}}, L"Example Two", 92};
     if (selected) {
         if (!stop && *selected == second) ++launches;
         return {};
@@ -202,6 +215,7 @@ template<class Predicate> void waitFor(Predicate ready, const char* message)
 void organize(HWND owner)
 {
     vg_register_tray_policy(policy);
+    vg_register_tray_preferences(preferences);
     TrayOrganizer tray(probe);
     auto rows = tray.quick();
     const auto choose = [&](const wchar_t* text) {
@@ -233,12 +247,16 @@ void organize(HWND owner)
     rows = tray.quick();
     require(rows.size() >= 4 && rows[3].action == Action::Focus && !scans && !launches,
             "promotion failed or shortcuts accessed Explorer");
+    auto restored = TrayOrganizer(probe).quick();
+    require(restored.size() >= 4 && restored[3].action == Action::Focus && !scans,
+            "new tray instance did not restore shortcut promotion");
     rows = tray.select(owner, 0);
     read();
     require(scans == 1 && !launches && worker != GetCurrentThreadId(), "tray read ran on UI thread");
     choose(L"Example Two");
     choose(L"上移");
-    require(!rows.empty() && rows.front().text.ends_with(L"Example Two") && !launches,
+    require(!rows.empty() && rows.front().text.ends_with(L"Example Two") && !launches &&
+            systemItems.size() == 2 && systemItems.front() == (2u | VG_TRAY_PROMOTED),
             "sorting targeted Explorer or lost order");
     choose(L"返回 Vitra");
     read();
@@ -267,6 +285,7 @@ void organize(HWND owner)
     waitFor([] { return scans == 5; }, "cancellable read did not start");
     tray.beforePopup({Row{L"Other menu", Action::Apps}});
     waitFor([] { return cancelled.load(); }, "replacing tray menu did not cancel the query");
+    vg_register_tray_preferences(nullptr);
     vg_register_tray_policy(nullptr);
 }
 } // namespace
