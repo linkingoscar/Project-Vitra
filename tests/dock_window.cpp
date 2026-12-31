@@ -491,11 +491,17 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
 }
 
 template<class Exercise>
-void withInstance(const wchar_t* path, bool solid, Exercise test)
+void withInstance(const wchar_t* path, bool solid, Exercise test, bool normalShow = false)
 {
     std::wstring command = L"\"" + std::wstring(path) + L"\"";
     if (solid) command += L" --solid";
     STARTUPINFOW startup{sizeof(STARTUPINFOW)};
+    if (normalShow) {
+        // The runner may hide a GUI process's first ShowWindow. The Dock
+        // layers use SetWindowPos, so the first show can be the modal.
+        startup.dwFlags = STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_SHOWNORMAL;
+    }
     PROCESS_INFORMATION child{};
     require(CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
                            &startup, &child) != FALSE, "Dock startup failed");
@@ -532,7 +538,14 @@ HWND reviewDialog(const PROCESS_INFORMATION& child, HWND panel, bool second,
         require(PostMessageW(menu, WM_KEYDOWN, key, 0) != FALSE, "queue repair choice");
     HWND dialog{};
     unsigned stage{};
+    const auto requested = GetTickCount64();
     const auto shown = [&] {
+        // This fixture owns the COM apartment that created the shortcut.
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
         // Other owned windows (notably the icon layer) may precede the
         // modal in Z order. Check every candidate on the panel's UI thread.
         struct Search { HWND owner, found; unsigned& seen; } search{panel, nullptr, stage};
@@ -542,28 +555,34 @@ HWND reviewDialog(const PROCESS_INFORMATION& child, HWND panel, bool second,
             GetClassNameW(window, type, ARRAYSIZE(type));
             if (std::wstring_view(type) != L"#32770" && GetClassLongPtrW(window, GCW_ATOM) != 32770) return TRUE;
             s.seen |= 1;
-            if (!IsWindowVisible(window)) return TRUE;
-            s.seen |= 2;
             if (GetWindow(window, GW_OWNER) != s.owner) return TRUE;
-            s.seen |= 4;
+            s.seen |= 2;
             wchar_t title[128]{};
             GetWindowTextW(window, title, ARRAYSIZE(title));
             if (std::wstring_view(title) != L"琉境 · 修复启动绑定") return TRUE;
-            s.seen |= 8;
+            s.seen |= 4;
             if (!GetDlgItem(window, IDYES) || !GetDlgItem(window, IDNO)) return TRUE;
+            s.seen |= 8;
             s.found = window;
             return FALSE;
         }, reinterpret_cast<LPARAM>(&search));
         dialog = search.found;
         DWORD pid{};
-        return dialog && GetWindowThreadProcessId(dialog, &pid) && pid == child.dwProcessId;
+        if (!dialog || !GetWindowThreadProcessId(dialog, &pid) || pid != child.dwProcessId) return false;
+        if (IsWindowVisible(dialog)) return true;
+        if (!(stage & 16) && !IsWindowEnabled(panel) && GetTickCount64() - requested > 1000) {
+            stage |= 16;
+            std::puts("Dock repair: showing hidden owned fixture modal");
+            ShowWindowAsync(dialog, SW_SHOWNORMAL);
+        }
+        return false;
     };
     try { waitFor(child.hProcess, shown, "missing repair review"); }
     catch (...) {
         std::fprintf(stderr, "Dock repair: step=%zu popup=%u second=%d\n",
                      size_t(GetPropW(panel, L"TestBindingStep")), stage, int(second));
         EnumThreadWindows(GetWindowThreadProcessId(panel, nullptr), [](HWND window, LPARAM data) -> BOOL {
-            if (IsWindowVisible(window))
+            if (IsWindowVisible(window) || GetClassLongPtrW(window, GCW_ATOM) == 32770)
                 std::fprintf(stderr, "Fixture window: atom=%u owner=%d enabled=%d yes=%d no=%d\n",
                     unsigned(GetClassLongPtrW(window, GCW_ATOM)),
                     int(GetWindow(window, GW_OWNER) == reinterpret_cast<HWND>(data)),
@@ -719,7 +738,7 @@ void repairScenario(const wchar_t* executable)
             DWORD status{};
             require(WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0 &&
                     GetExitCodeProcess(child.hProcess, &status) && !status, "repair child failed to exit");
-        });
+        }, true);
     }
     require(WaitForSingleObject(guard.value, 0) == WAIT_TIMEOUT, "repair launched a test target");
     std::puts("Dock repair: restart readback, pin order, no launch and no capture passed");
