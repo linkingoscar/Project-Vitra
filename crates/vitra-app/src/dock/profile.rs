@@ -49,6 +49,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_profile_bounds_reject_changes_without_replacing_the_last_snapshot() {
+        let root = std::env::temp_dir().join(format!("vitra-profile-bounds-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let key = 123u64.to_le_bytes();
+        assert!(!transact(&root, u32::MAX, b"", &key).unwrap());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+        // The bound applies to opaque ciphertext, including embedded zeroes.
+        let mut bytes = vec![0u8; 96 * 1024 + 1];
+        bytes[0] = 7;
+        let at_limit = &bytes[..bytes.len() - 1];
+        assert!(transact(&root, VG_LAUNCHER, b"", at_limit).unwrap());
+        assert!(!transact(&root, VG_LAUNCHER, at_limit, &bytes).unwrap());
+        assert_eq!(fs::read(root.join("launcher.v1")).unwrap(), at_limit);
+        assert!(transact(&root, VG_LAUNCHER, at_limit, b"cleared").unwrap());
+
+        assert!(transact(&root, VG_DISPLAYS, b"", &key).unwrap());
+        assert!(!transact(&root, VG_DISPLAYS, &key, &key[..7]).unwrap());
+        assert!(!transact(&root, VG_DISPLAYS, &key, &[1; 9]).unwrap());
+        assert_eq!(fs::read(root.join("displays.v1")).unwrap(), key);
+        assert_eq!(fs::read(root.join("launcher.v1")).unwrap(), b"cleared");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_history_blocks_only_its_own_store_and_retry_uses_the_latest_bytes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("vitra-profile-busy-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("launcher.v1");
+        let old = 123u64.to_le_bytes();
+        let cleared = 124u64.to_le_bytes();
+        let put = |before: &[u8], after: &[u8]| transact(&root, VG_LAUNCHER, before, after);
+        assert!(put(b"", &old).unwrap());
+
+        // Deny opening the actual snapshot, independently of the writer lock.
+        let busy = File::options().read(true).share_mode(0).open(&path).unwrap();
+        assert!(put(&old, &cleared).is_err());
+        assert!(transact(&root, VG_DISPLAYS, b"", &old).unwrap());
+        drop(busy);
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert!(put(&old, &cleared).unwrap());
+
+        // Same length and a matching revision in a different store do not
+        // entitle a stale writer to replace the cleared history.
+        assert!(!put(&old, b"revived").unwrap());
+        assert_eq!(fs::read(&path).unwrap(), cleared);
+        assert_eq!(fs::read(root.join("displays.v1")).unwrap(), old);
+        // Only the two profiles and their writer locks. No history backup.
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn native_preferences_require_an_exclusive_writer_and_matching_snapshot() {
         let root = std::env::temp_dir().join(format!("vitra-native-profiles-{}", std::process::id()));
         fs::create_dir(&root).unwrap();

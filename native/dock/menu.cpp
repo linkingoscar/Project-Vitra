@@ -40,6 +40,8 @@ bool Menu::create(HWND parent)
 void Menu::show(std::vector<Row> items, int x, int y, RECT work, float dpi,
                 std::optional<lume_dock::Edge> dockEdge)
 {
+    choice.reset();
+    if (!++opening) ++opening;
     const auto box = menu_layout::place(work, x, y, dpi, int(items.size()), dockEdge);
     if (!box.shown) { close(); return; }
     KillTimer(window, glide);
@@ -68,6 +70,7 @@ void Menu::show(std::vector<Row> items, int x, int y, RECT work, float dpi,
 
 void Menu::close(bool returnFocus)
 {
+    choice.reset();
     if (!window || rows.empty()) return;
     // Hide and release can synchronously deliver focus and capture changes.
     KillTimer(window, glide);
@@ -228,9 +231,13 @@ LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     if (msg == WM_CLOSE) { m.close(true); return 0; }
     if (m.rows.empty()) return DefWindowProcW(hwnd, msg, w, l);
     auto choose = [&] {
-        m.chosen = m.rows[m.list.current];
+        const auto ticket = m.opening;
+        auto command = std::move(m.rows[m.list.current]);
         m.close(true);
-        SendMessageW(m.owner, selected, 0, 0);
+        if (m.opening != ticket) return; // Focus restoration reopened the menu.
+        m.choice = std::move(command);
+        SendMessageW(m.owner, selected, ticket, 0);
+        m.choice.reset();
     };
     if (msg == WM_KILLFOCUS || msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED) {
         m.close();

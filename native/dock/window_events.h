@@ -4,6 +4,7 @@
 #include <shobjidl.h>
 #include <wrl/client.h>
 #include <array>
+#include <functional>
 
 namespace vitra::dock {
 
@@ -17,7 +18,10 @@ public:
     WindowEvents& operator=(const WindowEvents&) = delete;
     ~WindowEvents() { stop(); }
 
-    bool start(HWND owner, DWORD sourceProcess = 0);
+    // Runs before refresh coalescing. Only invalidate existing values here,
+    // never call into the destroyed window or pump messages.
+    using Retire = std::function<void(HWND)>;
+    bool start(HWND owner, DWORD sourceProcess = 0, Retire onDestroy = {});
     bool active() const { return owner != nullptr; }
     void stop();
     bool waiting(WPARAM ticket) const { return ticket && ticket == pending; }
@@ -27,6 +31,7 @@ private:
     friend bool primaryFullscreen(HWND own, HMONITOR monitor, bool refresh);
     static void CALLBACK received(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
     HWND owner{};
+    Retire retire;
     std::array<HWINEVENTHOOK, 6> hooks{};
     WPARAM pending{};
     Microsoft::WRL::ComPtr<IVirtualDesktopManager> desktops;

@@ -14,7 +14,7 @@ namespace {
 using namespace vitra::dock;
 constexpr auto windowClass = L"VitraDockEventsFixture";
 constexpr UINT command = WM_APP + 1;
-enum Operation : WPARAM { burst, minimize, maximize, cover, shrink, hide };
+enum Operation : WPARAM { burst, minimize, maximize, cover, shrink, hide, retire };
 
 void require(bool pass, const char* reason)
 {
@@ -31,6 +31,9 @@ LRESULT CALLBACK fixtureProc(HWND window, UINT msg, WPARAM w, LPARAM l)
     if (w == burst) {
         for (int i = 0; i < 256; ++i)
             NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, window, OBJID_WINDOW, CHILDID_SELF);
+    } else if (w == retire) {
+        // Keep the raw HWND valid to simulate immediate handle reuse.
+        NotifyWinEvent(EVENT_OBJECT_DESTROY, window, OBJID_WINDOW, CHILDID_SELF);
     } else if (w == minimize) {
         ShowWindow(window, SW_MINIMIZE);
     } else if (w == maximize) {
@@ -165,8 +168,11 @@ void run()
                                     2000, &result) && result, "fixture command failed");
     };
     WindowEvents events;
+    bool retired{};
     require(!events.start(nullptr) && !events.active() && !events.start(child.window) &&
-            events.start(owner, pi.dwProcessId) && events.active(), "hook registration failed");
+            events.start(owner, pi.dwProcessId, [&](HWND window) {
+                if (window == child.window) retired = true;
+            }) && events.active(), "hook registration failed");
     WPARAM ticket{};
     unsigned count{};
     const auto pump = [&] {
@@ -192,11 +198,16 @@ void run()
     send(burst);
     pump();
     require(!count && !events.consume(0), "unacknowledged event was posted twice");
+    send(retire);
+    waitFor([&] { pump(); return retired; }, "destroy lost behind pending refresh");
+    require(!count && events.waiting(old), "destroy bypassed refresh coalescing");
+    retired = false;
     events.stop();
     require(!events.active() && !events.consume(old) && events.start(owner, pi.dwProcessId),
             "stale notification survived restart");
-    send(burst);
+    send(retire);
     const auto fresh = next();
+    require(!retired, "retired listener survived restart");
     require(!events.consume(old) && events.consume(fresh) && !events.consume(fresh),
             "notification generation was not single-use");
     std::printf("Dock WinEvents: 512 name changes, one pending refresh, first burst %llu ms\n", latency);

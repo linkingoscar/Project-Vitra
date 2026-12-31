@@ -20,6 +20,11 @@
         "copy": "native/modules/atrium/taskbar_volume_gesture.h"
       },
       {
+        "source": "native/core/shell/tray_target.h",
+        "copy": "native/modules/atrium/tray_target.h",
+        "blob": "7974a66480cdb83319f590ce53e4c400c4f6d1ba"
+      },
+      {
         "source": "native/core/ui/launchpad_model.h",
         "copy": "native/modules/atrium/launchpad_model.h",
         "blob": "dd07ac40006f33722bd9c6e3b82b53c7bea120a9"

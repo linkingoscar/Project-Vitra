@@ -183,6 +183,7 @@ struct Target {
     Id app{}, token{};
     Id hint{}, policyRevision{}, bindingGeneration{};
     std::wstring type;
+    bool retired{};
 };
 
 // Lazy and confined to one inventory pass. Record only children of tracked
@@ -404,6 +405,7 @@ struct Catalog::State {
 
     bool current(const Target& target) const
     {
+        if (target.retired) return false;
         if (target.hint && target.policyRevision != policyRevision) return false;
         if (target.bindingGeneration) {
             const auto binding = pins.find(target.app);
@@ -411,7 +413,7 @@ struct Catalog::State {
         }
         Target now;
         return inspect(target.hwnd, desktops.Get(), now) && now.type == target.type &&
-               now.identity.matches(target.identity);
+               now.identity.matches(target.identity) && !target.retired;
     }
 };
 
@@ -461,6 +463,14 @@ std::wstring Catalog::pinSource(Id app, std::wstring* model) const
     return {};
 }
 
+void Catalog::retire(HWND window) noexcept
+{
+    // COM inspection can dispatch WinEvents on this STA. Do not invalidate
+    // a scan's iterators, or query the HWND while handling destruction.
+    for (auto& t : state->targets)
+        if (t.hwnd == window) t.retired = true;
+}
+
 std::vector<Window> Catalog::scan(HWND priorForeground)
 {
     Parents parents;
@@ -481,7 +491,7 @@ std::vector<Window> Catalog::scan(HWND priorForeground)
         if (GetWindowTextW(hwnd, title, ARRAYSIZE(title)) <= 0) continue;
         const auto& info = item.identity;
         const auto old = std::find_if(state->targets.begin(), state->targets.end(), [&](const Target& t) {
-            return t.hwnd == hwnd && t.type == item.type && t.identity.matches(info);
+            return !t.retired && t.hwnd == hwnd && t.type == item.type && t.identity.matches(info);
         });
         const bool anonymousFrame = info.model.empty() && same(item.type, L"ApplicationFrameWindow") &&
                                     info.owner == info.process;
@@ -521,6 +531,14 @@ std::vector<Window> Catalog::scan(HWND priorForeground)
                            active == hwnd || GetAncestor(active, GA_ROOTOWNER) == hwnd});
         next.push_back(std::move(item));
     }
+    // A later COM call may have retired a token we copied earlier in this pass.
+    std::set<Id> retired;
+    for (const auto& old : state->targets)
+        if (old.retired) retired.insert(old.token);
+    if (!retired.empty()) {
+        std::erase_if(next, [&](const Target& t) { return retired.contains(t.token); });
+        std::erase_if(windows, [&](const Window& w) { return retired.contains(w.token); });
+    }
     // Drop historical paths and mutable window IDs. Never recycle an app ID
     // that could still be referenced by an open menu or an icon job.
     std::erase_if(state->ids, [&](const auto& pair) { return !live.contains(pair.second); });
@@ -551,7 +569,8 @@ bool Catalog::activate(Id token)
     const auto hwnd = found->hwnd;
     if (IsIconic(hwnd) && !ShowWindowAsync(hwnd, SW_RESTORE)) return false;
     const auto target = activationTarget(hwnd, found->identity.owner);
-    if (pid(target) != found->identity.owner || !IsWindowEnabled(target) || !IsWindowVisible(target))
+    if (pid(target) != found->identity.owner || !IsWindowEnabled(target) || !IsWindowVisible(target) ||
+        found->retired)
         return false;
     return SetForegroundWindow(target) != FALSE || GetForegroundWindow() == target;
 }
@@ -596,7 +615,7 @@ std::vector<IconSource> Catalog::iconSources(Id app) const
     // Foreground changes reorder EnumWindows. Keep the candidates stable.
     std::vector<IconSource> sources;
     for (const auto& t : state->targets) {
-        if (t.app == app) sources.push_back({app, t.token, t.hwnd, t.identity.owner});
+        if (!t.retired && t.app == app) sources.push_back({app, t.token, t.hwnd, t.identity.owner});
     }
     std::sort(sources.begin(), sources.end(), [](const auto& a, const auto& b) { return a.token < b.token; });
     if (const auto it = state->pins.find(app); it != state->pins.end()) {
