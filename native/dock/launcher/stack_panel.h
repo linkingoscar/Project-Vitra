@@ -4,10 +4,25 @@
 #include "shell_tools/directory.h"
 #include "shell_tools/stack_layout.h"
 
+#include <concepts>
 #include <future>
 #include <memory>
 
 namespace vitra::dock::launcher {
+
+// Discover S5 by ADL only when its header is present. I3 can display file
+// matches, but a directory identity check alone cannot authorize a new reveal.
+template<class B, class E>
+concept CanValidateFile = requires(const B& batch, const E& entry) {
+    { validateFile(batch, entry) } -> std::same_as<stack::Error>;
+};
+
+template<class B, class E>
+stack::Error fileStatus(const B& batch, const E& entry)
+{
+    if constexpr (CanValidateFile<B, E>) return validateFile(batch, entry);
+    else return stack::Error::Invalid;
+}
 
 struct StackPanel {
     using View = Listing<stack::Batch>;
@@ -15,14 +30,14 @@ struct StackPanel {
     View view;
     std::unique_ptr<stack::Reader> reader;
     std::optional<stack::Page> placement;
-    bool bottomUp{};
+    bool bottomUp{}, unavailable{};
     struct Selection {
         uint64_t request;
         AppEntry item;
         bool folder;
     };
     std::optional<Selection> pending;
-    std::future<bool> check;
+    std::future<stack::Error> check;
 
     void cancel(HWND window)
     {
@@ -31,7 +46,7 @@ struct StackPanel {
         pending.reset();
         placement.reset();
         view = {};
-        bottomUp = false;
+        bottomUp = unavailable = false;
     }
 
     bool begin(HWND window, const std::wstring& root, const std::wstring& path, std::vector<AppEntry>& items)
@@ -57,18 +72,24 @@ struct StackPanel {
 
     // Retain at most one outstanding check. Closing a panel invalidates
     // the selection immediately without waiting on a slow disk.
-    bool verify(HWND window, const AppEntry& entry, bool folder)
+    bool verify(HWND window, size_t record, bool fileSearch)
     {
-        if (!view.snapshot || (check.valid() && !ready())) return false;
+        const auto selected = view.entry(record);
+        if (!selected || !view.snapshot || (check.valid() && !ready())) return false;
+        const bool folder = view.folder(record);
+        if (fileSearch && (folder || view.snapshot->directory != view.snapshot->root ||
+                           selected->path != view.snapshot->root + L"\\" + selected->name)) return false;
         if (!SetTimer(window, timer, 16, nullptr)) return false;
         try {
-            check = std::async(std::launch::async, [batch = *view.snapshot] {
-                return stack::currentDirectory(batch);
+            check = std::async(std::launch::async, [batch = *view.snapshot, entry = *selected, folder, fileSearch] {
+                if (!folder && (fileSearch || CanValidateFile<stack::Batch, stack::Entry>))
+                    return fileStatus(batch, entry);
+                return stack::currentDirectory(batch) ? stack::Error::None : stack::Error::Changed;
             });
         } catch (const std::system_error&) {
             return false;
         }
-        pending = Selection{view.snapshot->request, entry, folder};
+        pending = Selection{view.snapshot->request, {selected->name, selected->path}, folder};
         return true;
     }
 

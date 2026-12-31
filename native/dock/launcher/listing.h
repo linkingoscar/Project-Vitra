@@ -23,7 +23,14 @@ public:
         items.clear();
     }
 
-    bool folder(size_t index) const { return index < kinds.size() && kinds[index]; }
+    using Entry = typename decltype(Batch::entries)::value_type;
+    const Entry* entry(size_t index) const { return index < originals.size() ? &originals[index] : nullptr; }
+
+    bool folder(size_t index) const
+    {
+        const auto item = entry(index);
+        return item && item->kind == decltype(item->kind)::Folder;
+    }
 
     Result accept(Batch batch, size_t batchSize, std::vector<AppEntry>& items)
     {
@@ -36,7 +43,9 @@ public:
         if (batch.root != selected || batch.directory != expected || batch.number != next ||
             (snapshot && snapshot->identity != batch.identity) || batch.entries.size() > batchSize ||
             (batch.more && batch.entries.size() != batchSize) || batchSize == 0 ||
-            items.size() != kinds.size()) return reject(Result::Invalid);
+            items.size() != originals.size()) return reject(Result::Invalid);
+        if constexpr (requires { batch.rootIdentity; })
+            if (snapshot && snapshot->rootIdentity != batch.rootIdentity) return reject(Result::Invalid);
         const bool limited = batch.entries.size() > limit - items.size() ||
             (batch.entries.size() == limit - items.size() && batch.more);
         for (auto& entry : batch.entries) {
@@ -47,8 +56,10 @@ public:
                 entry.name.find_first_of(L"\\/:") != std::wstring::npos ||
                 entry.name.find(L'\0') != std::wstring::npos ||
                 entry.path != expected + L"\\" + entry.name) return reject(Result::Invalid);
-            kinds.push_back(entry.kind == Kind::Folder);
-            items.push_back({std::move(entry.name), std::move(entry.path)});
+            if constexpr (requires { entry.request; })
+                if (entry.request != request) return reject(Result::Invalid);
+            items.push_back({entry.name, entry.path});
+            originals.push_back(std::move(entry));
         }
         batch.entries.clear();
         snapshot = std::move(batch);
@@ -60,7 +71,9 @@ public:
 
 private:
     std::wstring selected, expected;
-    std::vector<bool> kinds;
+    // S5 binds each file to its original request and file ID. A later
+    // selection can refer to an earlier batch, even after reranking.
+    std::vector<Entry> originals;
     size_t next{};
 };
 } // namespace vitra::dock::launcher
