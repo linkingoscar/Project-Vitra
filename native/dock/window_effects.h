@@ -7,6 +7,8 @@
 
 namespace vitra::dock {
 
+struct PreviewSnapshot;
+
 namespace genie {
 // Physical pixel strips, ordered from the trailing edge toward the Dock.
 // Empty rows have already drained into the icon and must be hidden.
@@ -23,22 +25,30 @@ HRGN silhouette(const Strips& strips, unsigned edge);
 // effect requests a desktop frame or reads window pixels into the process.
 class WindowEffects {
 public:
-    static constexpr UINT selected = WM_APP + 61; // WPARAM = Catalog token
+    static constexpr UINT selected = WM_APP + 61; // WPARAM = Catalog token, LPARAM = session (legacy 0)
     WindowEffects();
     ~WindowEffects();
     void close();
     bool preview(HWND input, const std::vector<IconSource>& sources, RECT tile, unsigned edge, float dpi,
                  bool reduced = false);
+    // Copy a new, strictly increasing opening on this UI thread. Tile uses
+    // screen pixels, dpi is a scale. The owner rechecks app and token.
+    bool preview(HWND input, const PreviewSnapshot& snapshot, RECT tile, unsigned edge, float dpi,
+                 bool reduced = false);
+    bool previewKey(WPARAM key);
     bool minimize(HWND input, IconSource source, RECT tile, unsigned edge, float dpi);
     bool consumeSelection(WPARAM token);
+    bool consumeSelection(WPARAM token, LPARAM session);
     void tick();
     bool active() const { return state != nullptr; }
     bool animating() const;
     bool previewing() const;
+    size_t livePreviews() const;
 
 private:
     struct State;
     std::unique_ptr<State> state;
+    uint64_t lastSession{};
 };
 
 } // namespace vitra::dock

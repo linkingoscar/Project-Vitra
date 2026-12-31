@@ -1,5 +1,10 @@
 // Exercise only test-owned windows. No desktop capture or third-party HWNDs.
 #include "window_effects.h"
+#include "e13/w/paging.h"
+#include <string_view>
+#if __has_include("preview_snapshot.h")
+#include "preview_snapshot.h"
+#endif
 #include "visuals.h"
 #include "lume_dock_spring.h"
 
@@ -111,6 +116,113 @@ struct Fixture {
     ~Fixture() { if (window) DestroyWindow(window); }
 };
 
+#if __has_include("preview_snapshot.h")
+void pages(HWND input, const WNDCLASSW& wc, RECT tile)
+{
+    constexpr uint64_t app = 16, first = 1ull << 40;
+    std::array<Fixture, 32> targets{};
+    PreviewSnapshot list{1, app};
+    WindowEffects effects;
+    const auto open = [&] {
+        ++list.session;
+        require(effects.preview(input, list, tile, 0, 1, true), "open paged snapshot");
+        return LPARAM(list.session);
+    };
+    MSG msg{};
+    const auto posted = [&] {
+        return PeekMessageW(&msg, input, WindowEffects::selected, WindowEffects::selected, PM_REMOVE);
+    };
+    const auto enter = [&](size_t index) {
+        require(effects.previewKey(VK_RETURN), "Enter escaped");
+        effects.tick();
+        require(posted() && msg.wParam == first + index && msg.lParam == LPARAM(list.session),
+                "wrong session or window");
+    };
+    for (size_t n : {1, 4, 5, 12, 32}) {
+        while (list.targets.size() < n) {
+            const auto i = list.targets.size();
+            auto& hwnd = targets[i].window;
+            hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | (i == 2 ? WS_EX_LAYERED : 0), wc.lpszClassName,
+                                   L"Same title", WS_OVERLAPPEDWINDOW,
+                                   90, 80, 240, 160, nullptr, nullptr, wc.hInstance, nullptr);
+            require(hwnd != nullptr, "create preview source");
+            if (i == 2) require(SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) != FALSE, "set opacity");
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+            list.targets.push_back({{app, first + i, L"App", L"同名窗口", false},
+                                    IconSource{app, first + i, hwnd, GetCurrentProcessId()}});
+        }
+        open();
+        require(effects.livePreviews() == std::min<size_t>(4, n), "unbounded or missing DWM registrations");
+        require(!effects.previewKey(VK_F4) && effects.previewKey(VK_END), "End or F4 routing");
+        require(effects.livePreviews() == (n - 1) % 4 + 1, "stale page registrations");
+        enter(n - 1);
+        require(!effects.consumeSelection(msg.wParam) && !effects.consumeSelection(msg.wParam, msg.lParam - 1) &&
+                effects.consumeSelection(msg.wParam, msg.lParam) && !effects.consumeSelection(msg.wParam, msg.lParam) &&
+                !effects.active() && !effects.livePreviews(), "session bypass or repeated activation");
+    }
+
+    const auto prior = open();
+    require(effects.previewKey(VK_NEXT), "Page Down");
+    enter(4);
+    const auto latest = open();
+    require(!effects.preview(input, list, tile, 0, 1) && effects.previewKey(VK_NEXT), "replayed snapshot");
+    enter(4);
+    require(!effects.consumeSelection(first + 4, prior) && effects.consumeSelection(first + 4, latest),
+            "same token across two openings");
+    open();
+    require(effects.previewKey(VK_NEXT), "reach fifth target");
+    list.targets[4].window.title = L"改名 & 测试";
+    list.targets.erase(list.targets.begin());
+    open();
+    enter(4);
+    require(effects.consumeSelection(msg.wParam, msg.lParam), "rename or reorder lost selection");
+
+    open();
+    require(effects.previewKey(VK_END), "reach final target");
+    DestroyWindow(targets.back().window);
+    targets.back().window = nullptr;
+    require(effects.previewKey(VK_RETURN) && !posted(), "accepted closed target");
+    list.targets.pop_back();
+    open();
+    require(effects.previewKey(VK_RETURN) && !posted(), "Enter selected a replacement");
+    require(effects.previewKey(VK_HOME) && effects.previewKey(VK_ESCAPE) && !effects.active(), "Esc failed");
+
+    list.targets[0].source.reset();
+    open();
+    require(effects.livePreviews() == 3 && effects.previewKey(VK_RETURN) && !posted(), "missing source renumbered list");
+    require(effects.previewKey(VK_RIGHT), "move past missing source");
+    enter(2);
+    require(effects.consumeSelection(msg.wParam, msg.lParam), "failed to recover from title-only target");
+    // A real, excluded target can still be selected by caption. No DWM relation.
+    const auto protectedWindow = targets[2].window;
+    require(SetWindowDisplayAffinity(protectedWindow, WDA_EXCLUDEFROMCAPTURE) != FALSE, "protect test target");
+    open();
+    require(effects.livePreviews() == 2 && effects.previewKey(VK_RIGHT), "captured protected window");
+    enter(2);
+    require(effects.consumeSelection(msg.wParam, msg.lParam), "protected caption not selectable");
+    require(SetWindowDisplayAffinity(protectedWindow, WDA_NONE) != FALSE, "clear protection");
+    open();
+    HWND popup{};
+    while ((popup = FindWindowExW(nullptr, popup, L"VitraWindowEffects", nullptr)))
+        if (GetWindow(popup, GW_OWNER) == input) break;
+    RECT client{};
+    require(popup && GetClientRect(popup, &client), "missing preview popup");
+    const auto arrow = MAKELPARAM(client.right - 18, client.bottom - 18);
+    SendMessageW(popup, WM_LBUTTONDOWN, MK_LBUTTON, arrow);
+    SendMessageW(popup, WM_LBUTTONUP, 0, arrow);
+    UpdateWindow(popup);
+    SendMessageW(popup, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(35, 35));
+    require(effects.previewKey(VK_NEXT), "flip during press");
+    SendMessageW(popup, WM_LBUTTONUP, 0, MAKELPARAM(35, 35));
+    require(!posted(), "press crossed pages");
+    enter(9);
+    require(effects.previewKey(VK_ESCAPE) && !effects.consumeSelection(msg.wParam, msg.lParam),
+            "canceled pending selection survived");
+    std::puts("DWM pages 1/4/5/12/32, fallback captions, token focus and stale-session rejection passed");
+}
+#endif
+
 void windows()
 {
     WNDCLASSW wc{};
@@ -146,6 +258,9 @@ void windows()
         return;
     }
     DwmUnregisterThumbnail(test);
+#if __has_include("preview_snapshot.h")
+    pages(input, wc, tile);
+#endif
     require(effect.preview(input, {stale, source, source}, tile, 0, 1) && effect.active(), "thumbnail failed");
     const auto findPopup = [&] {
         HWND candidate{};
@@ -224,8 +339,16 @@ void windows()
 }
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    try {
+        // Also run on E12, before the per-line CTest entry or DWM probe.
+        paging_test::run();
+        if (argc == 2 && std::string_view(argv[1]) == "--paging") return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "Window paging: %s\n", error.what());
+        return 1;
+    }
     Gdiplus::GdiplusStartupInput options;
     ULONG_PTR token{};
     if (Gdiplus::GdiplusStartup(&token, &options, nullptr) != Gdiplus::Ok) return 1;
