@@ -6,6 +6,7 @@
 
 #include "catalog.h"
 #include "identity.h"
+#include "icons.h"
 
 #include <objbase.h>
 #include <shlobj.h>
@@ -151,6 +152,12 @@ void run()
     require(icon && icon->app == left->app && icon->pid == child &&
             ((icon->hwnd == a && icon->token == left->token) ||
              (icon->hwnd == b && icon->token == right->token)), "incorrect cached icon source");
+    auto image = loadIconPixels(*icon, 48);
+    require(!image.Empty() && image.ByteSize() == 48 * 48 * 4, "failed to decode fixture icon");
+    auto wrongOwner = *icon;
+    wrongOwner.pid = parent;
+    require(loadIconPixels(wrongOwner, 48).Empty() && loadIconPixels(*icon, 257).Empty(),
+            "accepted stale owner or excessive image size");
 
     const auto frame1 = find(windows, name(parent, L'F')), frame2 = find(windows, name(parent, L'G'));
     const auto frameAgain = find(again, name(parent, L'F'));

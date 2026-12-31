@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include "icon_image.h"
 
 #include <cstdint>
 #include <string>
@@ -13,7 +14,7 @@ struct Tile {
     std::wstring label;
     unsigned count{};
     bool active{};
-    HICON icon{}; // Borrowed from the UI's icon cache for this paint.
+    atrium::IconImage icon{}; // Shared immutable pixels, already premultiplied.
 };
 
 struct Art {

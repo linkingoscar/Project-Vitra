@@ -351,21 +351,6 @@ bool Catalog::launch(Id app)
     return ShellExecuteExW(&action) != FALSE;
 }
 
-HICON Catalog::icon(Id app, int pixels)
-{
-    if (pixels < 1 || pixels > 512) return nullptr;
-    for (const auto& t : state->targets) {
-        if (t.app != app || !state->current(t)) continue;
-        DWORD_PTR result{};
-        SendMessageTimeoutW(t.hwnd, WM_GETICON, ICON_BIG, 0,
-                            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 30, &result);
-        auto image = reinterpret_cast<HICON>(result ? result : GetClassLongPtrW(t.hwnd, GCLP_HICON));
-        if (!image) image = reinterpret_cast<HICON>(GetClassLongPtrW(t.hwnd, GCLP_HICONSM));
-        if (image) return static_cast<HICON>(CopyImage(image, IMAGE_ICON, pixels, pixels, 0));
-    }
-    return nullptr;
-}
-
 std::optional<IconSource> Catalog::iconSource(Id app) const
 {
     // Foreground changes reorder EnumWindows. Keep the oldest live source

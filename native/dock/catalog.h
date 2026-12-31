@@ -32,7 +32,6 @@ public:
     std::vector<Window> scan();
     bool activate(std::uint64_t token);
     bool launch(std::uint64_t app);
-    HICON icon(std::uint64_t app, int pixels);
     std::optional<IconSource> iconSource(std::uint64_t app) const;
 
 private:
