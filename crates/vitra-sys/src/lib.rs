@@ -7,6 +7,8 @@ use std::rc::Rc;
 
 #[path = "../../../abi/vitra_glass.rs"]
 mod ffi;
+mod visibility;
+pub use visibility::*;
 
 // Only fixed-layout value types and protocol constants leave this crate.
 pub use ffi::{
@@ -184,7 +186,7 @@ fn dock_scene(revision: u64, items: &[VgDockItem], rollback: bool) -> Result<ffi
         count: items.len() as u32,
         reserved: if rollback { ffi::VG_DOCK_ROLLBACK } else { 0 },
         revision,
-        items: [VgDockItem { app: 0, flags: 0, count: 0, label: [0; 64] }; VG_DOCK_ITEMS],
+        items: [VgDockItem { app: 0, flags: 0, count: 0, label: [0; 64], cycle_token: 0 }; VG_DOCK_ITEMS],
     };
     scene.items[..items.len()].copy_from_slice(items);
     Ok(scene)

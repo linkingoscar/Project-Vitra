@@ -113,6 +113,15 @@ impl Pins {
     /// Window snapshots carry only identity, state and application labels.
     /// Window titles remain in the native chooser and never enter the pin file.
     pub fn groups(&self, windows: impl IntoIterator<Item = Window>, limit: usize) -> Vec<Group> {
+        self.groups_observed(windows, limit, |_| {})
+    }
+
+    fn groups_observed(
+        &self,
+        windows: impl IntoIterator<Item = Window>,
+        limit: usize,
+        mut observe: impl FnMut(&Window),
+    ) -> Vec<Group> {
         let mut live = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for window in windows {
@@ -120,6 +129,7 @@ impl Pins {
             if !self.accept_window(&window, &mut seen) {
                 continue;
             }
+            observe(&window);
             let group = live.entry(app).or_insert_with(|| Group {
                 app,
                 count: 0,

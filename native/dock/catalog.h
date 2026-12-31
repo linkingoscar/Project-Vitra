@@ -33,7 +33,7 @@ class Catalog {
 public:
     Catalog();
     ~Catalog();
-    std::vector<Window> scan();
+    std::vector<Window> scan(HWND priorForeground = nullptr);
     bool activate(std::uint64_t token);
     bool launch(std::uint64_t app);
     bool bind(std::map<std::uint64_t, Launch> pins);

@@ -1,6 +1,7 @@
 #include "bar.h"
 #include "identity.h"
 #include "layout.h"
+#include "lume_dock_spring.h"
 
 #include <shellscalingapi.h>
 #include "desktop_prompt.h"
@@ -13,7 +14,8 @@ using std::min;
 
 namespace vitra::dock {
 namespace {
-constexpr UINT_PTR motion = 42;
+constexpr UINT_PTR motionTimer = 42;
+constexpr UINT resumeCycle = WM_APP + 42;
 constexpr UINT raiseIcons = WM_APP + 35;
 constexpr UINT indexReady = WM_APP + 37;
 constexpr const wchar_t* apps[] = {
@@ -52,6 +54,7 @@ bool Bar::create()
     auto initial = host.takeScene();
     if (!initial) return false;
     scene = *initial;
+    motionPreference();
     bindPins();
     Gdiplus::GdiplusStartupInput options;
     if (Gdiplus::GdiplusStartup(&gdiplus, &options, nullptr) != Gdiplus::Ok) return false;
@@ -109,7 +112,7 @@ bool Bar::refreshIcons()
             if (++added == IconCache::sourcesPerApp) break;
         }
     }
-    icons.update(sources, std::lround(60 * dpi), GetTickCount64());
+    icons.update(sources, std::lround(layout::maxIconSize * dpi), GetTickCount64());
     bool changed = false;
     for (auto& tile : art.tiles) {
         if (tile.app < 16) continue;
@@ -122,10 +125,10 @@ bool Bar::refreshIcons()
     return changed;
 }
 
-void Bar::scan()
+std::vector<Window> Bar::scan()
 {
     nextScan = GetTickCount64() + scanInterval;
-    auto windows = catalog.scan();
+    auto windows = catalog.scan(priorForeground);
     // A group can keep its ID and count when its representative HWND changes.
     if (refreshIcons()) draw();
     VgDockInventory next{sizeof(VgDockInventory), VG_DOCK_VERSION};
@@ -140,10 +143,11 @@ void Bar::scan()
         std::memcpy(item.label, window.label.data(), length * sizeof(wchar_t));
     }
     if (last.count == next.count &&
-        !std::memcmp(last.windows, next.windows, next.count * sizeof(VgDockWindow))) return;
+        !std::memcmp(last.windows, next.windows, next.count * sizeof(VgDockWindow))) return windows;
     next.revision = last.revision + 1;
     last = next;
     host.inventory(next);
+    return windows;
 }
 
 void Bar::bindPins()
@@ -166,6 +170,7 @@ bool Bar::sync(bool poll)
     if (dialog || art.pressed >= 0 || IsWindowVisible(menu.window)) return false;
     if (poll) {
         const auto now = GetTickCount64();
+        if (pending && now > pending->expires) pending.reset();
         if (until && now >= until) {
             art.message.clear();
             until = 0;
@@ -179,9 +184,31 @@ bool Bar::sync(bool poll)
         adding = 0;
         notice(L"固定列表未保存，已还原");
     }
-    if (scene.count == next->count &&
-        !std::memcmp(scene.items, next->items, scene.count * sizeof(VgDockItem))) return false;
+    if (pending && next->revision == last.revision) PostMessageW(input, resumeCycle, 0, 0);
+    // A focus change can change the next token without moving any tile.
+    // Avoid rebuilding pins, regions and glass surfaces for these updates.
+    bool same = scene.count == next->count;
+    for (uint32_t i = 0; same && i < next->count; ++i) {
+        const auto& a = scene.items[i];
+        const auto& b = next->items[i];
+        same = a.app == b.app && !((a.flags ^ b.flags) & 1) &&
+               !std::memcmp(a.label, b.label, sizeof(a.label));
+    }
     scene = *next;
+    if (same) {
+        bool dirty = false;
+        for (int i = 0; i < count(); ++i) {
+            const auto& item = scene.items[start + i];
+            auto& tile = art.tiles[i];
+            const bool active = (item.flags & 2) != 0;
+            dirty |= tile.count != item.count || tile.active != active;
+            tile.count = item.count;
+            tile.active = active;
+        }
+        observe();
+        if (dirty) draw();
+        return false;
+    }
     bindPins();
     if (adding && pinned(adding)) {
         for (uint32_t i = 0; i < scene.count; ++i)
@@ -212,15 +239,24 @@ void Bar::layout(Geometry& g, RECT work, float scale)
     art.tiles = std::move(tiles);
     refreshIcons();
     if (!keep) {
-        art.emphasis.assign(n + 1, 0);
+        art.resetMotion();
+        pointerX.reset();
         art.hovered = art.pressed = -1;
         art.focused = std::min(art.focused, n);
+        layout::advance(art, dpi, {}, 0, true);
     }
     g.area = work;
     g.dock = true;
     g.scale = dpi;
     g.radiusDip = 27;
     g.panel = placement.panel;
+    observe();
+}
+
+void Bar::observe() const
+{
+    const auto& item = scene.items[start];
+    observeDock(input, item.app, item.count, (item.flags & 2) != 0, item.cycle_token);
 }
 
 bool Bar::draw()
@@ -276,12 +312,21 @@ void Bar::hide()
     windowsChanged();
     icons.update({}, 1, GetTickCount64());
     for (auto& tile : art.tiles) tile.icon = {};
-    KillTimer(input, motion);
+    KillTimer(input, motionTimer);
     animating = false;
     menu.close();
     art.hovered = art.focused = art.pressed = -1;
-    std::fill(art.emphasis.begin(), art.emphasis.end(), 0.f);
+    art.resetMotion();
+    priorForeground = nullptr;
+    pending.reset();
+    pointerX.reset();
     ShowWindow(overlay, SW_HIDE);
+}
+
+bool Bar::interacting() const
+{
+    return dialog || adding || pending || art.pressed >= 0 || GetCapture() == input ||
+           IsWindowVisible(menu.window) || (art.focused >= 0 && GetFocus() == input);
 }
 
 void Bar::notice(const wchar_t* text)
@@ -306,35 +351,44 @@ void Bar::status(bool live, bool frost, const wchar_t* message)
 
 int Bar::hit(LPARAM l) const
 {
-    return layout::hit({GET_X_LPARAM(l), GET_Y_LPARAM(l)}, count(), dpi);
+    return layout::hit({GET_X_LPARAM(l), GET_Y_LPARAM(l)}, art, dpi);
 }
 
 void Bar::animate()
 {
-    const auto now = GetTickCount64();
-    const int hot = art.hovered >= 0 ? art.hovered : art.focused;
-    const bool moving = layout::advance(art.emphasis, hot, double(now - frame), reduced);
+    const auto now = lume::platform::windows::AnimationSeconds();
+    const bool moving = layout::advance(art, dpi, pointerX, (now - frame) * 1000., reduced || !animating);
     frame = now;
-    draw();
+    if (art.motionChanged) draw();
     if (!moving && animating) {
-        KillTimer(input, motion);
+        KillTimer(input, motionTimer);
         animating = false;
     }
 }
 
-void Bar::target(int hover, int focus)
+void Bar::motionPreference()
 {
-    if (art.hovered == hover && art.focused == focus) return;
-    art.hovered = hover;
-    art.focused = focus;
     BOOL enabled{};
     reduced = !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled;
-    if (!animating && !reduced) {
-        frame = GetTickCount64();
-        animating = SetTimer(input, motion, 15, nullptr) != 0;
-        if (!animating) reduced = true;
-    }
-    animate();
+}
+
+void Bar::scheduleMotion()
+{
+    if (animating) return;
+    frame = lume::platform::windows::AnimationSeconds();
+    animating = SetTimer(input, motionTimer, 15, nullptr) != 0;
+    if (!animating) animate();
+}
+
+void Bar::target(int hover, int focus, std::optional<double> pointer)
+{
+    if (hover < 0 || hover >= count() || art.pressed >= 0) pointer.reset();
+    if (art.hovered == hover && art.focused == focus && pointerX == pointer) return;
+    art.hovered = hover;
+    art.focused = focus;
+    pointerX = pointer;
+    // Coalesce high-rate motion to the newest pointer sample per frame.
+    scheduleMotion();
 }
 
 bool Bar::pinned(uint64_t app) const
@@ -368,7 +422,7 @@ void Bar::popup(std::vector<Row> rows, int index, std::optional<POINT> at)
     RECT rect{};
     GetWindowRect(input, &rect);
     MONITORINFO info{sizeof(info)};
-    const auto anchor = at.value_or(layout::menuAnchor(rect, index, count(), dpi));
+    const auto anchor = at.value_or(layout::menuAnchor(rect, index, art, dpi));
     const auto monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
     if (!GetMonitorInfoW(monitor, &info)) return;
     UINT dx{}, dy{};
@@ -384,6 +438,11 @@ void Bar::settings(std::optional<POINT> at)
     std::vector<Row> rows;
     if (start > 0) rows.push_back({L"上一页", Action::Previous});
     if (start + count() < int(scene.count)) rows.push_back({L"下一页", Action::More});
+    const auto mode = host.dock->visibility.mode();
+    rows.push_back({mode == VG_DOCK_AUTO ? L"✓ 自动隐藏 · 收起停采" : L"自动隐藏 · 收起停采",
+                    Action::Visibility, VG_DOCK_AUTO});
+    rows.push_back({mode == VG_DOCK_AVOID ? L"✓ 最大化时隐藏 · 收起停采" : L"最大化时隐藏 · 收起停采",
+                    Action::Visibility, VG_DOCK_AVOID});
     rows.push_back({L"固定应用…", Action::Apps});
     rows.push_back({L"添加程序或快捷方式…", Action::Browse});
     rows.push_back({L"清透玻璃     1", Action::Clear});
@@ -491,6 +550,12 @@ void Bar::perform(Row row)
         nextScan = 0;
         break;
     case Action::Pin: edit(0x100 + uint32_t(row.value)); break;
+    case Action::Visibility: {
+        auto& visibility = host.dock->visibility;
+        visibility.select(visibility.mode() == row.value ? VG_DOCK_FLOAT : uint32_t(row.value));
+        notice(visibility.mode() ? L"移到工作区底边唤回 · 收起即停采" : L"保持显示");
+        break;
+    }
     case Action::Apps: {
         std::vector<Row> rows{{L"从已安装应用添加…", Action::Index}, {L"选择程序或快捷方式…", Action::Browse}};
         for (uint64_t i = 1; i <= ARRAYSIZE(apps); ++i)
@@ -530,14 +595,33 @@ void Bar::perform(Row row)
     }
 }
 
-void Bar::choose(int index, bool context)
+void Bar::choose(int index, bool context, bool retry)
 {
+    pending.reset();
     if (index < 0 || index >= count()) { settings(); return; }
     const auto app = art.tiles[index].app;
     std::vector<Row> rows;
-    for (auto& window : catalog.scan()) {
+    const auto& item = scene.items[start + index];
+    bool eligible = false;
+    for (auto& window : scan()) {
+        if (window.app == app && window.token == item.cycle_token && !window.active) eligible = true;
         if (window.app == app) rows.push_back({std::move(window.title), Action::Window, window.token});
     }
+    if (!context && rows.size() > 1) {
+        // Reordered Z-order and fast repeat clicks can precede the controller's
+        // reply. Wait once for a matching snapshot, without blocking the STA.
+        if (last.revision != scene.revision && !retry) {
+            pending = PendingCycle{app, GetForegroundWindow(), GetTickCount64() + 800};
+            return;
+        }
+        if (scene.revision == last.revision && eligible && item.app == app &&
+            rows.size() == item.count && catalog.activate(item.cycle_token)) {
+            nextScan = 0;
+            return;
+        }
+        // Stale, ambiguous or denied activation keeps the explicit chooser.
+    }
+    if (retry && rows.empty()) { notice(L"窗口已关闭"); return; }
     if (!context && rows.size() == 1) return perform(rows.front());
     if (app <= ARRAYSIZE(apps) || pins.contains(app)) {
         if (!context && rows.empty()) return perform({L"", Action::New, app});
@@ -555,7 +639,8 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     // Explorer can restart even during a session lock. Maintain registration
     // while suppressing all user actions until the panel is available again.
     if (auto event = tray.handle(msg, w, l)) {
-        if (interactive && !dialog && !stopping) {
+        if (interactive && !dialog && !stopping && event->action != Tray::Action::None) {
+            if (!IsWindowVisible(input) && !SendMessageW(input, reveal, 0, 0)) return 0;
             if (event->action == Tray::Action::Menu) settings(event->point);
             else if (event->action == Tray::Action::Focus) perform({L"", Action::Focus});
         }
@@ -570,12 +655,31 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         }
         return 0;
     }
-    if (!interactive && msg != WM_DESTROY) return {};
+    if (msg == WM_SETTINGCHANGE) motionPreference();
+    if ((!interactive || !IsWindowVisible(input)) && msg != WM_DESTROY) return {};
     switch (msg) {
+    case resumeCycle: {
+        if (!pending) return 0;
+        const auto request = *pending;
+        pending.reset();
+        if (dialog || art.pressed >= 0 || IsWindowVisible(menu.window) ||
+            request.foreground != GetForegroundWindow() || GetTickCount64() > request.expires) return 0;
+        for (int i = 0; i < count(); ++i) {
+            if (art.tiles[i].app == request.app) { choose(i, false, true); break; }
+        }
+        return 0;
+    }
+    case WM_MOUSEACTIVATE:
+        if (GetForegroundWindow() != input) priorForeground = GetForegroundWindow();
+        break;
     case WM_ACTIVATE:
         // The standalone overlay has no owner. Activation of the input HWND
         // can move its solid fill above the icons, including on menu dismissal.
-        if (LOWORD(w) != WA_INACTIVE) PostMessageW(input, raiseIcons, 0, 0);
+        if (LOWORD(w) != WA_INACTIVE) {
+            const auto previous = reinterpret_cast<HWND>(l);
+            if (previous && previous != menu.window) priorForeground = previous;
+            PostMessageW(input, raiseIcons, 0, 0);
+        }
         break;
     case raiseIcons:
         if (IsWindowVisible(overlay) && !IsWindowVisible(menu.window))
@@ -591,7 +695,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         if (IsWindowVisible(input) && !IsIconic(input) && refreshIcons()) draw();
         return 0;
     case WM_TIMER:
-        if (w == motion) { if (animating) animate(); return 0; }
+        if (w == motionTimer) { if (animating) animate(); return 0; }
         break;
     case WM_SETCURSOR:
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -599,21 +703,31 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     case WM_MOUSEMOVE: {
         TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, input, 0};
         TrackMouseEvent(&track);
-        target(hit(l), -1);
+        target(hit(l), -1, GET_X_LPARAM(l));
         return 0;
     }
     case WM_MOUSELEAVE: target(-1, art.focused); return 0;
-    case WM_LBUTTONDBLCLK: return 0;
+    case WM_LBUTTONDBLCLK: {
+        const int index = hit(l);
+        if (index < 0 || index >= count() || art.tiles[index].count < 2) return 0;
+        [[fallthrough]];
+    }
     case WM_LBUTTONDOWN:
+        pending.reset();
+        if (GetForegroundWindow() != input) priorForeground = GetForegroundWindow();
         SetFocus(input);
         SetCapture(input);
         art.pressed = hit(l);
+        target(art.pressed, -1);
+        layout::advance(art, dpi, {}, 0, true);
         draw();
         return 0;
     case WM_LBUTTONUP: {
         const int from = art.pressed, to = hit(l);
         art.pressed = -1;
         if (GetCapture() == input) ReleaseCapture();
+        target(to, -1, GET_X_LPARAM(l));
+        scheduleMotion();
         draw();
         if (from < 0 || to < 0) return 0;
         if (from == to) choose(to, false);
@@ -627,12 +741,13 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         if (art.pressed >= 0) {
             art.pressed = -1;
             if (GetCapture() == input) ReleaseCapture();
+            scheduleMotion();
             draw();
         }
         return 0;
     case WM_RBUTTONUP: choose(hit(l), true); return 0;
     case WM_MOUSEWHEEL: page(GET_WHEEL_DELTA_WPARAM(w) < 0 ? 1 : -1); return 0;
-    case WM_KILLFOCUS: target(art.hovered, -1); break;
+    case WM_KILLFOCUS: target(art.hovered, -1, pointerX); break;
     case WM_KEYDOWN: {
         if (w >= '1' && w <= '3') break;
         const int i = art.focused >= 0 ? art.focused : art.hovered;

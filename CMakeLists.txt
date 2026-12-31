@@ -27,7 +27,7 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_library(vitra_scene STATIC native/host/backdrop.cpp native/host/chrome.cpp native/host/lens.cpp
     native/dock/art.cpp native/dock/icons.cpp native/dock/launch.cpp native/dock/app_index.cpp)
 target_include_directories(vitra_scene PUBLIC native/host native/dock abi third-party/atrium-dock/native/core)
-target_link_libraries(vitra_scene PUBLIC vitra_glass gdi32 gdiplus user32 ole32 shell32 uuid propsys)
+target_link_libraries(vitra_scene PUBLIC vitra_modules vitra_glass gdi32 gdiplus user32 ole32 shell32 uuid propsys)
 
 set(icon "${CMAKE_CURRENT_BINARY_DIR}/vitra.ico")
 add_custom_command(OUTPUT "${icon}"
@@ -63,7 +63,7 @@ add_library(vitra_desktop STATIC native/host/desktop_session.cpp
     native/host/desktop_chrome.cpp)
 target_include_directories(vitra_desktop PRIVATE native/capture)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
-add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp
+add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp native/host/dock_visibility.cpp
     native/dock/bar.cpp native/dock/menu.cpp native/dock/catalog.cpp
     native/dock/drop.cpp native/dock/tray.cpp native/dock/window_events.cpp)
 target_link_libraries(vitra_host PUBLIC vitra_desktop gdiplus shell32 uuid shlwapi shcore comctl32 dwmapi advapi32 ole32 propsys)
@@ -140,6 +140,10 @@ if(BUILD_TESTING)
     add_test(NAME dock.window COMMAND vitra_dock_window
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDock.exe"
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
+    add_executable(vitra_dock_cycle tests/dock_cycle.cpp)
+    target_link_libraries(vitra_dock_cycle PRIVATE vitra_modules crypt32)
+    add_test(NAME dock.cycle COMMAND vitra_dock_cycle "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
+    set_tests_properties(dock.cycle PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
     set_tests_properties(dock.preview PROPERTIES TIMEOUT 45)
     set_tests_properties(dock.catalog dock.window PROPERTIES RUN_SERIAL TRUE TIMEOUT 45)
 

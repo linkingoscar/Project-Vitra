@@ -45,15 +45,18 @@ int exercise()
     Art art;
     for (const auto& src : sources)
         art.tiles.push_back({src.app, L"Vitra", 1, false, cache.find(src.app)});
-    art.emphasis.resize(apps + 1);
     std::vector<uint32_t> pixels(width * height);
     std::vector<double> times;
     DWORD handles{};
     for (int i = -8; i < frames; ++i) {
         if (i == 0) handles = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         const auto time = Clock::now();
-        art.hovered = ((i + frames) / 12) % apps;
-        layout::advance(art.emphasis, art.hovered, 16, false);
+        // A continuous, reversible sweep exercises the app path between slot
+        // centres as well as the old four-icon cache workload at 125% scale.
+        const int pos = 24 - std::abs((i + frames) % 48 - 24);
+        const LONG x = std::lround(1.25 * (47 + pos * layout::pitch / 8));
+        art.hovered = layout::hit({x, 50}, art, 1.25f);
+        layout::advance(art, 1.25f, x, 16, false);
         std::fill(pixels.begin(), pixels.end(), 0u);
         paintArt(pixels.data(), width, height, 1.25f, art);
         if (i >= 0) times.push_back(micros(time));
@@ -71,6 +74,14 @@ int exercise()
         return 1;
     }
     std::puts("Dock profile warm decodes=0");
+    art.hovered = -1;
+    int settling = 0, skipped = 0;
+    while (layout::advance(art, 1.25f, std::nullopt, 16, false)) {
+        if (!art.motionChanged) ++skipped;
+        if (++settling > 60) return 1;
+    }
+    if (layout::advance(art, 1.25f, std::nullopt, 16, false) || art.motionChanged || !skipped) return 1;
+    std::printf("Dock profile wave settled frames=%d redundant paints avoided=%d\n", settling, skipped);
     std::sort(times.begin(), times.end());
     std::printf("Dock profile hover frames=%d p50_us=%.1f p95_us=%.1f dynamic_draws=%d\n",
                 frames, times[frames/2], times[(frames * 95 - 1) / 100], frames * apps);

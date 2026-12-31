@@ -60,12 +60,6 @@ void line(Graphics& g, float x, float y, float u, float v, float weight, Color c
     g.DrawLine(&pen, x, y, u, v);
 }
 
-float strength(int index, const Art& art)
-{
-    if (index < 0 || index >= int(art.emphasis.size())) return 0;
-    return std::clamp(art.emphasis[index], 0.f, 1.f);
-}
-
 // Each built-in pictogram has its own silhouette on a 48-unit design grid.
 void folder(Graphics& g)
 {
@@ -304,17 +298,48 @@ void bubble(Graphics& g, int width, int height, float scale, const Art& art)
 RECT tileRect(int index, int width, int height, float scale, const Art& art)
 {
     const int count = int(art.tiles.size());
-    if (index < 0 || index > count || scale <= 0) return {};
-    const bool system = index == count;
-    const float t = strength(index, art);
-    const float shift = 5 * (strength(index - 1, art) - strength(index + 1, art));
-    const float cx = layout::centerX(index, count, width, scale) + (system ? 0.f : shift * scale);
-    // Keep the enlarged tile within the input window, including its top edge.
-    const float cy = height - (layout::baseline + (system ? 6 : 8)*t)*scale;
-    const float size = system ? 36 + 8*t : 44 + 16*t;
+    if (index < 0 || index > count || !std::isfinite(scale) || scale <= 0) return {};
+    double cx = layout::centerX(index, count, width, scale);
+    double cy = height - layout::baseline * scale;
+    double size = layout::iconSize;
+    const auto row = art.row.tiles();
+    if (index == count) {
+        size = 36 + 8 * art.menuZoom;
+        cy -= 6 * art.menuZoom * scale;
+    } else if (row.size() == art.tiles.size()) {
+        const auto& tile = row[index];
+        size = tile.size;
+        cx = (tile.left + size * .5) * scale;
+        cy = height + (tile.top + size * .5 - layout::body) * scale;
+    }
     const auto extent = std::max(1L, std::lround(size * scale * (art.pressed == index ? 0.91f : 1.f)));
     const auto left = std::lround(cx - extent*0.5f), top = std::lround(cy - extent*0.5f);
     return {left, top, left + extent, top + extent};
+}
+
+void Art::trackPixels(float dpi)
+{
+    const int count = int(tiles.size());
+    motionChanged = true;
+    if (tiles.size() > motion::HoverRow::capacity || !std::isfinite(dpi) || dpi <= 0) {
+        previous.count = -1;
+        return;
+    }
+    motionChanged = previous.count != count || previous.hovered != hovered ||
+                    previous.focused != focused || previous.pressed != pressed;
+    previous.count = count;
+    previous.hovered = hovered;
+    previous.focused = focused;
+    previous.pressed = pressed;
+    const int width = std::lround((layout::ends + layout::pitch * count) * dpi);
+    const auto height = layout::overlayHeight(dpi);
+    for (int i = 0; i <= count; ++i) {
+        const auto next = tileRect(i, width, height, dpi, *this);
+        auto& prior = previous.bounds[i];
+        if (prior.left != next.left || prior.top != next.top || prior.right != next.right)
+            motionChanged = true; // Extents are square.
+        prior = next;
+    }
 }
 
 void paintArt(void* pixels, int width, int height, float scale, const Art& art)

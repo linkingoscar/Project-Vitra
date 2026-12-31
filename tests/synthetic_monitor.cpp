@@ -5,6 +5,28 @@
 
 namespace vitra {
 
+bool dockPointer(HWND input, POINT& point)
+{
+    MONITORINFO monitor{sizeof(MONITORINFO)};
+    if (!GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor)) return false;
+    const auto& work = monitor.rcWork;
+    const bool edge = reinterpret_cast<UINT_PTR>(GetPropW(input, L"TestDockEdge")) == 1;
+    point = {(work.left + work.right) / 2, edge ? work.bottom - 1 : (work.top + work.bottom) / 2};
+    return true;
+}
+
+// A single atomic marker lets the controller wait for the new foreground
+// snapshot after each click without sleeping or reading any window titles.
+void observeDock(HWND input, uint64_t firstApp, uint32_t windows, bool active, uint64_t cycleToken)
+{
+    if (firstApp == 16 && active && (windows == 2 || windows == 3) && cycleToken &&
+        cycleToken <= (UINTPTR_MAX >> 8)) {
+        SetPropW(input, L"TestCycleReady", reinterpret_cast<HANDLE>((cycleToken << 8) | windows));
+    } else {
+        RemovePropW(input, L"TestCycleReady");
+    }
+}
+
 // Script two grants and then a denial. No OS consent prompts are automated.
 bool confirmCapture(HWND input)
 {

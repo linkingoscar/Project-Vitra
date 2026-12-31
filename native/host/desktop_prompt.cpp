@@ -2,6 +2,13 @@
 #include <shobjidl.h>
 #include <wrl/client.h>
 
+void vitra::observeDock(HWND, uint64_t, uint32_t, bool, uint64_t) {}
+
+bool vitra::dockPointer(HWND, POINT& point)
+{
+    return GetCursorPos(&point) != FALSE;
+}
+
 std::wstring vitra::pickProgram(HWND input)
 {
     using Microsoft::WRL::ComPtr;

@@ -1,8 +1,10 @@
 #pragma once
 
 #include <windows.h>
+#include "hover_motion.h"
 #include "icon_image.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -19,10 +21,28 @@ struct Tile {
 
 struct Art {
     std::vector<Tile> tiles;
-    std::vector<float> emphasis;
+    motion::HoverRow row;
+    float menuZoom{};
     int hovered{-1}, focused{-1}, pressed{-1};
     bool live{}, frost{};
     std::wstring message;
+
+    // A spring can keep settling after the last visible pixel change. Only
+    // the animation timer may skip a paint; icon and status updates still draw.
+    struct MotionFrame {
+        std::array<RECT, motion::HoverRow::capacity + 1> bounds{};
+        int count{-1}, hovered{-1}, focused{-1}, pressed{-1};
+    } previous;
+    bool motionChanged{true};
+    void trackPixels(float dpi);
+
+    void resetMotion()
+    {
+        row.reset();
+        menuZoom = 0;
+        previous.count = -1;
+        motionChanged = true;
+    }
 };
 
 // Overlay-local physical pixels, including the clear space above the glass.

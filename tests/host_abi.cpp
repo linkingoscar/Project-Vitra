@@ -1,5 +1,5 @@
 // Real UI and render threads, linked only to the scripted consent and frame source.
-#include "vitra_glass.h"
+#include "host.h"
 #include <windows.h>
 
 #include <cstdio>
@@ -12,6 +12,101 @@ namespace {
 void require(bool ok, const char* message)
 {
     if (!ok) throw std::runtime_error(message);
+}
+
+void cycleProtocol()
+{
+    // Exercise the public ABI against a deterministic inventory, without
+    // creating any real windows or allowing a live scan to race the fixture.
+    VgHost host;
+    host.dock = std::make_unique<VgHost::Dock>();
+    constexpr uint64_t token = 0x100000001ull;
+    VgDockInventory inventory{sizeof(VgDockInventory), VG_DOCK_VERSION, 3, 0, 5};
+    inventory.windows[0] = {1, 7, 1};
+    inventory.windows[1] = {2, 8};
+    inventory.windows[2] = {1, token};
+    host.inventory(inventory);
+    VgDockScene scene{sizeof(VgDockScene), VG_DOCK_VERSION, 1, 0, 5};
+    auto& tile = scene.items[0];
+    tile.app = 1;
+    tile.flags = 3;
+    tile.count = 2;
+    tile.cycle_token = token;
+    require(vg_dock_set(&host, &scene) == VG_OK, "valid cycle target rejected");
+    scene.version = 0x00020000u;
+    require(vg_dock_set(&host, &scene) == VG_VERSION, "old Dock ABI accepted");
+    scene.version = VG_DOCK_VERSION;
+    for (auto invalid : {7ull, 8ull, 9ull}) {
+        tile.cycle_token = invalid;
+        require(vg_dock_set(&host, &scene) == VG_INVALID, "foreign, active or unknown token accepted");
+    }
+    tile.cycle_token = token;
+    tile.count = 1;
+    require(vg_dock_set(&host, &scene) == VG_INVALID, "single window offered a cycle target");
+    const auto accepted = host.takeScene();
+    require(accepted && accepted->items[0].cycle_token == token && accepted->items[0].count == 2,
+            "invalid target replaced the approved scene");
+    ++inventory.revision;
+    inventory.windows[0].active = 0;
+    host.inventory(inventory);
+    tile.count = 2;
+    require(vg_dock_set(&host, &scene) == VG_EXPIRED, "stale window cycle accepted");
+    scene.revision = inventory.revision;
+    tile.flags = 1;
+    require(vg_dock_set(&host, &scene) == VG_INVALID, "background group skipped its top window");
+    tile.cycle_token = 7;
+    require(vg_dock_set(&host, &scene) == VG_OK, "background group target rejected");
+    std::puts("Dock cycle ABI: 64-bit targets, inventory binding and expiry passed");
+}
+
+void visibilityProtocol()
+{
+    VgHost host;
+    for (auto* missing : {static_cast<VgHost*>(nullptr), &host}) {
+        require(vg_dock_activity(missing) == VG_DOCK_BLOCKED &&
+                vg_dock_visibility_init(missing, VG_DOCK_AUTO) == VG_INVALID &&
+                vg_dock_visibility_reply(missing, VG_DOCK_BLOCKED, 1, 0) == VG_INVALID,
+                "visibility accepted a missing or non-Dock host");
+    }
+    host.dock = std::make_unique<VgHost::Dock>();
+    auto& ui = host.dock->visibility;
+    require(vg_dock_activity(&host) == VG_DOCK_BLOCKED && ui.mode() == VG_DOCK_FLOAT,
+            "Dock did not start blocked in floating mode");
+    require(vg_dock_visibility_init(&host, VG_DOCK_MODE) == VG_INVALID &&
+            vg_dock_activity(&host) == VG_DOCK_BLOCKED, "invalid visibility mode changed state");
+    require(vg_dock_visibility_init(&host, VG_DOCK_FLOAT) == VG_OK && !ui.activity(0) &&
+            vg_dock_visibility_reply(&host, vg_dock_activity(&host), 1, 0) == VG_OK &&
+            !ui.activity(0), "floating Dock retracted");
+
+    require(vg_dock_visibility_init(&host, VG_DOCK_AUTO) == VG_OK && ui.mode() == VG_DOCK_AUTO &&
+            !ui.activity(0), "mode change reused a previous retract request");
+    const auto away = vg_dock_activity(&host);
+    require(vg_dock_visibility_reply(&host, away, 2, 0) == VG_INVALID &&
+            vg_dock_visibility_reply(&host, away, 1, 2) == VG_INVALID && !ui.activity(0),
+            "invalid visibility reply changed state");
+    require(vg_dock_visibility_reply(&host, away, 1, 0) == VG_OK && ui.activity(0),
+            "current auto-hide reply did not retract");
+    require(!ui.activity(VG_DOCK_NEAR), "pointer entry did not reveal immediately");
+    const auto nearSample = vg_dock_activity(&host);
+    require((nearSample & VG_DOCK_NEAR) &&
+            vg_dock_visibility_reply(&host, nearSample, 1, 0) == VG_OK && !ui.activity(VG_DOCK_NEAR),
+            "retract reply hid the Dock during interaction");
+    // Returning to identical activity flags still starts a fresh delay.
+    require(!ui.activity(0) && vg_dock_activity(&host) != away &&
+            vg_dock_visibility_reply(&host, away, 1, 0) == VG_EXPIRED && !ui.activity(0),
+            "stale reply retracted the Dock after pointer exit");
+
+    require(vg_dock_visibility_init(&host, VG_DOCK_AVOID) == VG_OK && ui.mode() == VG_DOCK_AVOID &&
+            !ui.activity(VG_DOCK_MAXIMIZED), "maximized-window mode did not await a reply");
+    const auto maximized = vg_dock_activity(&host);
+    require((maximized & VG_DOCK_MAXIMIZED) &&
+            vg_dock_visibility_reply(&host, maximized, 1, 0) == VG_OK && ui.activity(VG_DOCK_MAXIMIZED) &&
+            vg_dock_visibility_reply(&host, maximized, 0, 0) == VG_OK && !ui.activity(VG_DOCK_MAXIMIZED),
+            "maximized-window decision did not follow current reply");
+    require(!ui.activity(VG_DOCK_BLOCKED) &&
+            vg_dock_visibility_reply(&host, vg_dock_activity(&host), 1, 0) == VG_OK &&
+            !ui.activity(VG_DOCK_BLOCKED), "blocked Dock accepted retraction");
+    std::puts("Dock visibility ABI: modes, interaction and generation checks passed");
 }
 
 HWND ownWindow(const wchar_t* type)
@@ -156,6 +251,8 @@ int main()
 {
     VgHost* host{};
     try {
+        cycleProtocol();
+        visibilityProtocol();
         require(vg_create(VG_ABI_VERSION + 1, &host) == VG_VERSION && !host, "ABI version mismatch");
         VgDockScene scene{sizeof(VgDockScene), VG_DOCK_VERSION, 1};
         scene.items[0].app = 16;

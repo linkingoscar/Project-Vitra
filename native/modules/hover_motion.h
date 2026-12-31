@@ -23,6 +23,9 @@ enum class Curve { MacDock, Atrium };
 struct Grid {
     double firstCenter, bottom, size, pitch, magnification;
     Curve curve{Curve::MacDock};
+    // A fixed glass plate spends the gap inside each button first. Free rows
+    // (e.g. a launcher without a trailing menu) may grow in both directions.
+    bool fixedSlots{};
 
     bool operator==(const Grid&) const = default;
 };
@@ -93,6 +96,7 @@ struct Scale {
 
 class HoverRow {
 public:
+    static constexpr std::size_t capacity = 40;
     // Only true while another animation frame is required. Each layout change
     // invalidates the previous pointer segment (DPI change, pagination, resize).
     // Reset the row on a page change if its geometry and count stay identical.
@@ -102,7 +106,8 @@ public:
         if (count == 0 || count > tiles_.size() || !std::isfinite(grid.firstCenter) ||
             !std::isfinite(grid.bottom) || !std::isfinite(grid.size) || !std::isfinite(grid.pitch) ||
             !std::isfinite(grid.magnification) || grid.size < 1 || grid.pitch < grid.size ||
-            grid.magnification < 1 || grid.magnification > 4) {
+            grid.magnification < 1 || grid.magnification > 4 ||
+            (grid.fixedSlots && grid.size * grid.magnification > grid.pitch)) {
             reset();
             return false;
         }
@@ -156,7 +161,16 @@ public:
         double left = grid.firstCenter - grid.size / 2 + shift;
         for (std::size_t i = 0; i < count; ++i) {
             const double width = grid.size * scales_[i].value;
-            tiles_[i] = {left, grid.bottom - width, width};
+            double x = left;
+            if (grid.fixedSlots) {
+                // Preserve the wave's offset near the pointer without moving
+                // distant icons or shifting a neighbour across a hit boundary.
+                const double rest = grid.firstCenter + i * grid.pitch - width / 2;
+                const double room = std::max(0., (grid.pitch - width) * .5 - 1);
+                const double limit = std::min(room, width - grid.size);
+                x = rest + std::clamp(left - rest, -limit, limit);
+            }
+            tiles_[i] = {x, grid.bottom - width, width};
             left += width + (grid.pitch - grid.size);
         }
         return moving;
@@ -182,8 +196,8 @@ public:
 private:
     Grid grid_{};
     std::size_t count_{};
-    std::array<Tile, 40> tiles_{};
-    std::array<detail::Scale, 40> scales_{};
+    std::array<Tile, capacity> tiles_{};
+    std::array<detail::Scale, capacity> scales_{};
     std::optional<double> last_;
     double focus_{};
 };

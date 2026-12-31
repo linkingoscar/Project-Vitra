@@ -16,12 +16,15 @@ namespace vitra::dock {
 class Bar {
 public:
     static constexpr UINT relayout = WM_APP + 32;
+    static constexpr UINT reveal = WM_APP + 41;
     Bar(VgHost& controller, HWND owner) : host(controller), input(owner) {}
     ~Bar();
     bool create();
     void layout(Geometry& g, RECT work, float scale);
     bool show();
     void hide();
+    bool interacting() const;
+    void notice(const wchar_t* text);
     void status(bool live, bool frost, const wchar_t* message = nullptr);
     bool protect(DWORD affinity);
     bool excluded() const;
@@ -32,7 +35,9 @@ public:
 
 private:
     VgHost& host;
-    HWND input{}, overlay{};
+    HWND input{}, overlay{}, priorForeground{};
+    struct PendingCycle { uint64_t app; HWND foreground; ULONGLONG expires; };
+    std::optional<PendingCycle> pending;
     Menu menu;
     Tray tray;
     PinDrop drop;
@@ -55,13 +60,16 @@ private:
     HGDIOBJ original{};
     void* pixels{};
     SIZE size{};
-    ULONGLONG frame{}, until{}, nextScan{};
+    ULONGLONG until{}, nextScan{};
+    double frame{};
+    std::optional<double> pointerX;
     UINT scanInterval{1000};
     bool animating{}, reduced{};
     int count() const { return int(art.tiles.size()); }
     int hit(LPARAM l) const;
     bool pinned(uint64_t app) const;
-    void scan();
+    std::vector<Window> scan();
+    void observe() const;
     void bindPins();
     void appList();
     void addPin(const std::wstring& source, const std::wstring& windowModel = {});
@@ -69,14 +77,15 @@ private:
     bool refreshIcons();
     void edit(uint32_t code);
     void page(int direction);
-    void choose(int index, bool context);
+    void choose(int index, bool context, bool retry = false);
     void popup(std::vector<Row> rows, int index, std::optional<POINT> at = {});
     void perform(Row row);
     void settings(std::optional<POINT> at = {});
     void animate();
-    void target(int hover, int focus);
+    void target(int hover, int focus, std::optional<double> pointer = {});
+    void motionPreference();
+    void scheduleMotion();
     bool draw();
-    void notice(const wchar_t* text);
 };
 
 } // namespace vitra::dock

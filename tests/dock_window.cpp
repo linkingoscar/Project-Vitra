@@ -85,6 +85,20 @@ bool readyMenu(HWND popup, HWND panel)
     return thread && GetGUIThreadInfo(thread, &info) && info.hwndCapture == popup;
 }
 
+void chooseSetting(const PROCESS_INFORMATION& child, HWND panel, int upFromQuit)
+{
+    queueSettings(panel);
+    HWND menu{};
+    waitFor(child.hProcess, [&] {
+        menu = visible(child.dwProcessId, L"VitraDockMenu");
+        return readyMenu(menu, panel);
+    }, "settings menu did not open");
+    // Optional page navigation precedes the fixed entries. Count from Quit.
+    send(menu, WM_KEYDOWN, VK_END, 0);
+    for (int i = 0; i < upFromQuit; ++i) send(menu, WM_KEYDOWN, VK_UP, 0);
+    send(menu, WM_KEYDOWN, VK_RETURN, 0);
+}
+
 // Allow the controller to atomically replace settings during polling.
 std::string prefix(const std::filesystem::path& path)
 {
@@ -110,17 +124,7 @@ void editSyntheticPin(const PROCESS_INFORMATION& child, HWND panel, const std::f
         require(prefix(order).starts_with(magic), "encrypted profile not retained on restart");
     }
 
-    queueSettings(panel);
-    HWND menu{};
-    const auto menuOpen = [&] {
-        menu = visible(child.dwProcessId, L"VitraDockMenu");
-        return readyMenu(menu, panel);
-    };
-    waitFor(child.hProcess, menuOpen, "settings menu did not open");
-    // Optional page navigation precedes the fixed entries. Count from Quit.
-    send(menu, WM_KEYDOWN, VK_END, 0);
-    for (int i = 0; i < (restart ? 6 : 5); ++i) send(menu, WM_KEYDOWN, VK_UP, 0);
-    send(menu, WM_KEYDOWN, VK_RETURN, 0);
+    chooseSetting(child, panel, restart ? 6 : 5);
     if (!restart) {
         require(GetPropW(panel, L"TestPinConfirmed") == panel, "synthetic program not reviewed");
         waitFor(child.hProcess, [&] {
@@ -129,13 +133,49 @@ void editSyntheticPin(const PROCESS_INFORMATION& child, HWND panel, const std::f
         }, "adding a custom pin did not persist the protected profile");
     } else {
         // The last entry in the pin list is the custom app restored by Rust.
-        waitFor(child.hProcess, menuOpen, "restored pin list did not appear");
+        HWND menu{};
+        waitFor(child.hProcess, [&] {
+            menu = visible(child.dwProcessId, L"VitraDockMenu");
+            return readyMenu(menu, panel);
+        }, "restored pin list did not appear");
         send(menu, WM_KEYDOWN, VK_END, 0);
         send(menu, WM_KEYDOWN, VK_RETURN, 0);
         waitFor(child.hProcess, [&] { return prefix(order) == original; },
                 "removing restored pin did not preserve the original order");
         require(!GetPropW(panel, L"TestPinConfirmed"), "removal reopened the picker");
     }
+}
+
+void exerciseAutoHide(const PROCESS_INFORMATION& child, HWND panel, HWND art, HWND surface,
+                      const std::filesystem::path& profile)
+{
+    const auto mode = profile / L"Vitra" / L"dock-visibility.txt";
+    require(!std::filesystem::exists(mode), "wrote visibility preference without an edit");
+    constexpr int autoHide = 8;
+    chooseSetting(child, panel, autoHide);
+    send(panel, WM_KEYDOWN, VK_ESCAPE, 0); // Release keyboard navigation.
+    waitFor(child.hProcess, [&] { return prefix(mode) == "auto\n"; }, "auto-hide was not saved");
+    waitFor(child.hProcess, [&] {
+        return !IsWindowVisible(panel) && !IsWindowVisible(art) && !IsWindowVisible(surface) &&
+               !visible(child.dwProcessId, L"VitraDockMenu");
+    }, "idle Dock did not retract");
+
+    // Only the synthetic binary interprets this property. Keep the pointer
+    // at the bottom edge until floating mode is committed.
+    const auto edge = reinterpret_cast<HANDLE>(UINT_PTR{1});
+    require(SetPropW(panel, L"TestDockEdge", edge) != FALSE, "could not simulate edge approach");
+    waitFor(child.hProcess, [&] {
+        BYTE alpha{};
+        return IsWindowVisible(panel) && IsWindowVisible(art) &&
+               !visible(child.dwProcessId, L"VitraDockSurface") &&
+               GetLayeredWindowAttributes(panel, nullptr, &alpha, nullptr) && alpha == 255;
+    }, "edge did not reveal the solid Dock");
+    chooseSetting(child, panel, autoHide);
+    waitFor(child.hProcess, [&] { return prefix(mode) == "floating\n"; }, "floating mode was not saved");
+    require(RemovePropW(panel, L"TestDockEdge") == edge, "could not release simulated pointer");
+    require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 1u,
+            "auto-hide or reveal requested capture without user intent");
+    std::puts("Synthetic Dock auto-hide, solid edge reveal and mode persistence passed");
 }
 
 void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::filesystem::path& profile,
@@ -277,6 +317,7 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
         }, "pause did not retire glass and restore solid Dock");
         require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 1u,
                 "pausing prompted for consent again");
+        if (restart) exerciseAutoHide(child, panel, art, surface, profile);
     }
 
     require(PostMessageW(panel, WM_CLOSE, 0, 0) != FALSE, "WM_CLOSE failed");
@@ -328,6 +369,7 @@ void run(const wchar_t* path, bool synthetic)
     const auto settings = profile / L"Vitra";
     DeleteFileW((settings / L"dock-v1.txt").c_str());
     DeleteFileW((settings / L"dock-v1.bak").c_str());
+    DeleteFileW((settings / L"dock-visibility.txt").c_str());
     RemoveDirectoryW(settings.c_str());
     RemoveDirectoryW(profile.c_str());
 }

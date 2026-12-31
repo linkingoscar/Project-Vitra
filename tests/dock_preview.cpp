@@ -127,18 +127,21 @@ void run()
     const int count = int(art.tiles.size());
     const auto idle = layout::place({0, 0, width, 225}, scale, count, 0);
     const auto hover = layout::place({0, 213, width, 438}, scale, count, 0);
-    art.emphasis.resize(count + 1);
     glass(lens, grid.get(), idle, output);
     icons(art, idle, output);
 
     const int bar = idle.panel.right - idle.panel.left, overlay = layout::overlayHeight(idle.dpi);
     const auto before = tileRect(2, bar, overlay, scale, art);
-    art.hovered = 2;
-    for (int i = 0; layout::advance(art.emphasis, art.hovered, 16, false); ++i)
+    const LONG x = std::lround(layout::centerX(2, count, bar, scale));
+    art.hovered = layout::hit({x, 50}, art, scale);
+    require(art.hovered == 2, "notebook pointer missed");
+    for (int i = 0; layout::advance(art, scale, x, 16, false); ++i)
         require(i < 30, "hover animation did not stop");
     const auto after = tileRect(2, bar, overlay, scale, art);
+    const auto adjacent = tileRect(3, bar, overlay, scale, art);
     require(after.top < before.top && after.right - after.left > before.right - before.left,
             "hover did not raise and enlarge the selected icon");
+    require(adjacent.top > after.top && adjacent.top < before.top, "continuous wave missed neighbour");
     glass(lens, grid.get(), hover, output);
     icons(art, hover, output);
     save(output);

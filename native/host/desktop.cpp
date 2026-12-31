@@ -93,11 +93,13 @@ struct Panel {
     uint64_t awaiting{}, quiescing{};
     int drag{HTTRANSPARENT};
     bool registered{}, closing{}, prompting{}, locked{}, disconnected{}, asleep{}, full{}, live{};
-    bool manual{}, hidden{}, demo{};
+    bool manual{}, hidden{}, demo{}, tucked{}, revealing{};
+    ULONGLONG keepVisibleUntil{GetTickCount64() + 2000};
     const wchar_t* status = L"纯色 · 采集已关闭";
 
     bool suspended() const { return locked || disconnected || asleep; }
-    bool blocked() const { return suspended() || full || hidden || closing; }
+    bool restricted() const { return suspended() || full || hidden || closing; }
+    bool blocked() const { return restricted() || tucked; }
 
     void stopDrag()
     {
@@ -318,7 +320,7 @@ struct Panel {
             if (!blocked()) ShowWindow(input, SW_SHOWNOACTIVATE);
             return;
         }
-        if (cmd.op == VG_SYNC && (cmd.flags & VG_RESUME) && !session && !suspended() && !full) {
+        if (cmd.op == VG_SYNC && (cmd.flags & VG_RESUME) && !session && !suspended() && !full && !tucked) {
             demo = hidden = false;
             if (!IsWindowVisible(input)) ShowWindow(input, SW_SHOWNOACTIVATE);
         }
@@ -438,7 +440,11 @@ struct Panel {
     {
         if (condition == value) return;
         condition = value;
-        if (value) pause(L"已暂停 · 需要重新授权");
+        if (value) {
+            if (bar) host.dock->visibility.activity(VG_DOCK_BLOCKED);
+            tucked = false;
+            pause(L"已暂停 · 需要重新授权");
+        }
         else {
             ++epoch;
             // A fullscreen app may have moved into the foreground while the
@@ -446,6 +452,7 @@ struct Panel {
             if (&condition != &full && !suspended() && !closing)
                 full = dock::primaryFullscreen(input, monitor);
             if (!blocked()) {
+                keepVisibleUntil = GetTickCount64() + 2000;
                 layout();
                 ShowWindow(input, SW_SHOWNOACTIVATE);
             }
@@ -510,6 +517,63 @@ struct Panel {
         bar->windowsChanged();
     }
 
+    bool revealDock()
+    {
+        if (!bar || !tucked || restricted() || prompting || host.closing() ||
+            dock::primaryFullscreen(input, monitor)) return false;
+        // While hidden we have no capture grant. Only show the solid layers.
+        if (!layout()) return false;
+        ++epoch;
+        tucked = false;
+        keepVisibleUntil = GetTickCount64() + 1500;
+        host.dock->visibility.activity(VG_DOCK_NEAR);
+        revealing = true;
+        ShowWindow(input, SW_SHOWNOACTIVATE);
+        revealing = false;
+        bar->status(false, false, L"纯色 · 按 1 或 2 重新开启玻璃");
+        bar->show();
+        publish();
+        return IsWindowVisible(input) != FALSE;
+    }
+
+    void updateVisibility()
+    {
+        if (!bar) return;
+        auto& state = host.dock->visibility;
+        if (restricted() || prompting || (!tucked && (!IsWindowVisible(input) || IsIconic(input)))) {
+            state.activity(VG_DOCK_BLOCKED);
+            return;
+        }
+        if (!tucked && state.saveFailed.exchange(false)) bar->notice(L"隐藏设置仅本次有效");
+        const auto mode = state.mode();
+        if (mode == VG_DOCK_FLOAT) {
+            if (tucked) revealDock();
+            else state.activity(0);
+            return;
+        }
+        const auto foreground = GetForegroundWindow();
+        const bool maximized = mode == VG_DOCK_AVOID && foreground && foreground != input &&
+            IsWindowVisible(foreground) && !IsIconic(foreground) && IsZoomed(foreground) &&
+            MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) == monitor;
+        const auto& g = view.geometry;
+        RECT zone = g.panel;
+        const LONG halo = std::lround(12 * g.scale);
+        InflateRect(&zone, halo, halo);
+        zone.bottom = g.area.bottom;
+        if (tucked) zone.top = zone.bottom - std::max(1L, std::lround(20 * g.scale));
+        POINT p{};
+        const bool nearby = !dockPointer(input, p) || PtInRect(&zone, relative(p)) ||
+            GetTickCount64() < keepVisibleUntil || bar->interacting();
+        const bool retract = state.activity((nearby ? VG_DOCK_NEAR : 0) |
+                                            (maximized ? VG_DOCK_MAXIMIZED : 0));
+        if (tucked) {
+            if (nearby || (mode == VG_DOCK_AVOID && !maximized)) revealDock();
+        } else if (retract) {
+            tucked = true;
+            pause(L"自动隐藏 · 采集已停止");
+        }
+    }
+
     void refresh()
     {
         // Hook callbacks never touch the inventory or the capture session.
@@ -521,6 +585,7 @@ struct Panel {
         if (!closing && !prompting && !suspended())
             restrict(full, dock::primaryFullscreen(input, monitor));
         reconcile();
+        updateVisibility();
         if (bar && !blocked() && !prompting && IsWindowVisible(input) && !IsIconic(input) &&
             bar->sync(true)) layout();
     }
@@ -528,7 +593,9 @@ struct Panel {
     LRESULT handle(UINT msg, WPARAM w, LPARAM l)
     {
         if (bar) {
-            if (auto result = bar->handle(msg, w, l, !blocked() && !prompting)) return *result;
+            if (auto result = bar->handle(msg, w, l, !restricted() && !prompting)) return *result;
+            if ((blocked() || prompting) && ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
+                msg == WM_KEYDOWN)) return 0;
         }
         switch (msg) {
         case WM_PAINT: paint(); return 0;
@@ -537,7 +604,7 @@ struct Panel {
             if (!w && !blocked() && (session || prompting)) pause(L"采集已暂停");
             if (bar) {
                 if (!w) bar->hide();
-                else PostMessageW(input, dock::Bar::relayout, 0, 0);
+                else if (!revealing) PostMessageW(input, dock::Bar::relayout, 0, 0);
             }
             break;
         case WM_SIZE:
@@ -597,6 +664,7 @@ struct Panel {
         case WM_KEYDOWN:
             if (!(l & (1LL << 30)) || (w >= VK_LEFT && w <= VK_DOWN)) key(w);
             return 0;
+        case dock::Bar::reveal: return revealDock();
         case dock::Bar::relayout:
             if (bar && !blocked() && !prompting) layout();
             return 0;

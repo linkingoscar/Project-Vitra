@@ -1,11 +1,12 @@
 #pragma once
 
+#include "art.h"
 #include "bar_edge.h"
 #include "motion.h"
 
 #include <algorithm>
 #include <cmath>
-#include <span>
+#include <optional>
 
 namespace vitra::dock::layout {
 
@@ -13,6 +14,8 @@ namespace vitra::dock::layout {
 constexpr float padding = 16, pitch = 62, menuWidth = 60;
 constexpr float ends = 2 * padding + menuWidth, margin = 12;
 constexpr float body = 80, overlay = 154, baseline = 41;
+constexpr float iconSize = 44, maxIconSize = 60;
+constexpr float iconBottom = body - baseline + iconSize / 2;
 constexpr float menuInset = 40, dividerInset = menuInset + menuWidth / 2;
 
 struct Placement {
@@ -45,7 +48,7 @@ inline Placement place(RECT work, float scale, int total, int start)
     if (!std::isfinite(scale) || scale <= 0) scale = 1;
     result.dpi = std::min({scale, frame.Along() / (ends + pitch), frame.Across() / (overlay + margin)});
     const float capacity = (frame.Along() / result.dpi - ends - 2 * margin) / pitch;
-    result.slots = int(std::clamp(capacity, 1.f, 40.f));
+    result.slots = int(std::clamp(capacity, 1.f, float(motion::HoverRow::capacity)));
     result.start = pageStart(start, result.slots, total, 0);
     result.count = std::min(result.slots, total - result.start);
 
@@ -63,43 +66,57 @@ inline Placement place(RECT work, float scale, int total, int start)
     return result;
 }
 
-// Hit targets and menu anchors stay on the resting grid while icons animate.
+// Always sample the wave on the resting grid so icons never chase the mouse.
 inline float centerX(int index, int count, int width, float dpi)
 {
     return index == count ? width - menuInset * dpi : (padding + pitch * (index + .5f)) * dpi;
 }
 
-inline int hit(POINT client, int count, float dpi)
+inline int hit(POINT client, const Art& art, float dpi)
 {
-    if (count < 0 || !std::isfinite(dpi) || dpi <= 0) return -1;
+    const int count = int(art.tiles.size());
+    if (!std::isfinite(dpi) || dpi <= 0) return -1;
     const float x = client.x / dpi, y = client.y / dpi;
     if (x < 10 || x > ends + pitch * count - 10 || y < 0 || y >= body - 2) return -1;
+    if (art.row.tiles().size() == art.tiles.size()) {
+        if (const int i = art.row.hit(x, y); i >= 0) return i;
+    }
+    // Preserve the larger button targets in the gaps, on running markers,
+    // and while collapsing the wave for drag and drop.
     return std::clamp(int((x - padding) / pitch), 0, count);
 }
 
-inline POINT menuAnchor(RECT panel, int index, int count, float dpi)
+inline POINT menuAnchor(RECT panel, int index, const Art& art, float dpi)
 {
-    const float x = centerX(index, count, panel.right - panel.left, dpi);
-    return {panel.left + std::lround(x), panel.top - std::lround(padding * dpi)};
+    const auto tile = tileRect(index, panel.right - panel.left, panel.bottom - panel.top, dpi, art);
+    return {panel.left + (tile.left + tile.right) / 2, panel.top - std::lround(padding * dpi)};
 }
 
-// Return true only while another frame is needed. A forced or system-wide
-// reduction in motion settles all values immediately, including neighbours.
-inline bool advance(std::span<float> emphasis, int hot, double elapsedMs, bool reduced)
+// The MacDock curve drives applications. V remains on its own side of the
+// divider and does not move the app row. Stop the timer once both are at rest.
+inline bool advance(Art& art, float dpi, std::optional<double> pointerX, double elapsedMs, bool reduced)
 {
-    if (hot >= int(emphasis.size())) hot = -1;
-    bool moving = false;
-    for (int i = 0; i < int(emphasis.size()); ++i) {
-        const float goal = hot < 0 ? 0.f : i == hot ? 1.f : std::abs(i - hot) == 1 ? .22f : 0.f;
-        auto& value = emphasis[i];
-        if (reduced) value = goal;
-        else {
-            value = atrium::motion::Approach(value, goal, std::max(0., elapsedMs), 1000.f / 48.f);
-            if (std::abs(value - goal) < .01f) value = goal;
-            else moving = true;
-        }
+    const auto count = int(art.tiles.size());
+    const int hot = art.hovered >= 0 ? art.hovered : art.focused;
+    const bool dragging = art.pressed >= 0;
+    constexpr motion::Grid grid{padding + pitch / 2, iconBottom, iconSize, pitch,
+                                double(maxIconSize) / iconSize, motion::Curve::MacDock, true};
+    std::optional<double> focus;
+    if (hot >= 0 && hot < count) {
+        focus = grid.firstCenter + grid.pitch * hot;
+        if (art.hovered >= 0 && pointerX && std::isfinite(*pointerX) && dpi > 0)
+            focus = std::clamp(*pointerX / dpi, grid.firstCenter, grid.firstCenter + grid.pitch * (count - 1));
     }
-    return moving;
+    const double ms = std::isfinite(elapsedMs) ? std::clamp(elapsedMs, 0., 100.) : 0;
+    const bool moving = art.row.advance(grid, art.tiles.size(), focus, ms / 1000., reduced, dragging);
+    const float goal = !dragging && hot == count ? 1.f : 0.f;
+    if (reduced || dragging) art.menuZoom = goal;
+    else if (art.menuZoom != goal) {
+        art.menuZoom = atrium::motion::Approach(art.menuZoom, goal, ms, 1000.f / 48.f);
+        if (std::abs(art.menuZoom - goal) < .01f) art.menuZoom = goal;
+    }
+    art.trackPixels(dpi);
+    return moving || art.menuZoom != goal;
 }
 
 } // namespace vitra::dock::layout

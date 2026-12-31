@@ -1,7 +1,7 @@
 #include "art.h"
 #include "layout.h"
 
-#include <array>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -31,29 +31,47 @@ void placement(float dpi)
 
     Art art;
     art.tiles.resize(p.count);
-    art.emphasis.resize(p.count + 1);
     const auto layer = layout::overlayHeight(dpi);
     for (int i = 0; i <= p.count; ++i) {
-        const auto anchor = layout::menuAnchor(r, i, p.count, dpi);
+        art.focused = i;
+        check(!layout::advance(art, dpi, std::nullopt, 0, true), "reduced motion kept timer running");
+        const auto anchor = layout::menuAnchor(r, i, art, dpi);
         const LONG x = anchor.x - r.left;
-        check(x == (i == p.count ? w - std::lround(40 * dpi) : std::lround((47 + 62 * i) * dpi)) &&
+        check(std::abs(x - layout::centerX(i, p.count, w, dpi)) <= 1 &&
               anchor.y == r.top - std::lround(16 * dpi), "menu anchor");
-        check(!layout::advance(art.emphasis, i, 0, true), "reduced motion kept timer running");
         const auto tile = tileRect(i, w, layer, dpi, art);
         const auto top = tile.top - (layer - h);
         check(top >= 0 && tile.bottom <= layer && tile.left >= 0 && tile.right <= w,
               "hover left the input window");
-        // The first icon shifts 1.1 DIP because it only has a right neighbour.
-        const float tolerance = i == 0 ? 1.1f * dpi + 1 : 1.f;
-        check(std::abs((tile.left + tile.right) * .5f - x) <= tolerance &&
-              layout::hit({x, top}, p.count, dpi) == i &&
-              layout::hit({tile.left, h / 2}, p.count, dpi) == i &&
-              layout::hit({tile.right - 1, h / 2}, p.count, dpi) == i &&
-              layout::hit({x, h / 2}, p.count, dpi) == i, "tile and hit grid disagree");
+        check((tile.left + tile.right) / 2 == x &&
+              layout::hit({x, top}, art, dpi) == i &&
+              layout::hit({tile.left, h / 2}, art, dpi) == i &&
+              layout::hit({tile.right - 1, h / 2}, art, dpi) == i &&
+              layout::hit({x, h / 2}, art, dpi) == i, "tile and hit grid disagree");
     }
-    check(layout::hit({0, h / 2}, p.count, dpi) == -1 && layout::hit({w - 1, h / 2}, p.count, dpi) == -1 &&
-          layout::hit({w / 2, -1}, p.count, dpi) == -1 && layout::hit({w / 2, h - 1}, p.count, dpi) == -1,
+    check(layout::hit({0, h / 2}, art, dpi) == -1 && layout::hit({w - 1, h / 2}, art, dpi) == -1 &&
+          layout::hit({w / 2, -1}, art, dpi) == -1 && layout::hit({w / 2, h - 1}, art, dpi) == -1,
           "padding intercepted a click");
+
+    // Walk every physical pixel. Even the enlarged top corners must remain
+    // usable and selecting the V button must never magnify a launcher.
+    art.focused = -1;
+    for (LONG px = std::lround(11 * dpi); px < w - 11 * dpi; ++px) {
+        art.hovered = layout::hit({px, h / 2}, art, dpi);
+        check(!layout::advance(art, dpi, px, 16, true), "reduced motion failed to settle");
+        LONG previous = 0;
+        for (int i = 0; i <= p.count; ++i) {
+            const auto tile = tileRect(i, w, h, dpi, art);
+            check(tile.left > previous && tile.top >= 0 && tile.right < w && tile.bottom <= h,
+                  "adjacent icons overlapped or left the plate");
+            check(layout::hit({tile.left, tile.top}, art, dpi) == i &&
+                  layout::hit({tile.right - 1, tile.top}, art, dpi) == i, "moving target mismatch");
+            previous = tile.right;
+        }
+    }
+    check(art.hovered == p.count && art.menuZoom == 1, "V not selected");
+    for (const auto& tile : art.row.tiles())
+        check(tile.size == layout::iconSize, "menu moved application row");
 }
 
 void paging()
@@ -80,31 +98,47 @@ void paging()
           layout::place({0, 0, 9, -1}, 1, 6, 0).count == 0 && layout::place(work, 1, 0, 0).count == 0,
           "empty work area or scene");
     check(layout::place(work, std::numeric_limits<float>::quiet_NaN(), 6, 0).dpi == 1 &&
-          layout::hit({1, 2}, 6, 0) == -1, "invalid scale");
+          layout::hit({1, 2}, Art{}, 0) == -1, "invalid scale");
 }
 
 void animation()
 {
-    std::array<float, 4> one{}, many{};
-    check(layout::advance(one, 1, 48, false) && std::abs(one[1] - .63212055f) < .00001f,
-          "48 ms time constant");
-    for (int step = 0; step < 6; ++step) layout::advance(many, 1, 8, false);
-    for (size_t i = 0; i < many.size(); ++i)
-        check(std::abs(one[i] - many[i]) < .00001f, "uneven frame timing");
-    check(layout::advance(many, 2, 12, false) && many[1] < one[1] && many[2] > one[2],
-          "rapid direction change");
-    for (const double hz : {60., 120., 144.}) {
-        many.fill(0);
+    Art art;
+    art.tiles.resize(4);
+    art.hovered = 1;
+    layout::advance(art, 1, 109, 0, true);
+    const auto peak = art.row.tiles()[1].size;
+    const auto neighbour = art.row.tiles()[2].size;
+    check(layout::hit({135, 41}, art, 1) == 1, "test did not remain in one slot");
+    layout::advance(art, 1, 135, 16, true);
+    check(art.row.tiles()[1].size < peak && art.row.tiles()[2].size > neighbour,
+          "moving within one slot did not change the wave");
+    layout::advance(art, 1, 140, 16, true);
+    check(std::abs(art.row.tiles()[1].size - art.row.tiles()[2].size) < .00001,
+          "wave jumped at the midpoint");
+    art.pressed = 1;
+    check(!layout::advance(art, 1, 140, 0, false), "drag kept timer running");
+    for (const auto& tile : art.row.tiles())
+        check(tile.size == layout::iconSize, "drag carried stale zoom");
+    art.pressed = -1;
+    for (const double hz : {30., 60., 120., 144., 240.}) {
+        art.resetMotion();
+        art.hovered = 0;
         int frames = 0;
-        while (layout::advance(many, 0, 1000 / hz, false))
+        while (layout::advance(art, 1, 47, 1000 / hz, false))
             check(++frames < hz, "animation did not settle");
-        check(many == std::array{1.f, .22f, 0.f, 0.f}, "first tile target");
-        check(!layout::advance(many, -1, 0, true) && many == std::array<float, 4>{},
-              "reduced motion on pointer leave");
-        check(!layout::advance(many, 3, 0, true) && many == std::array{0.f, 0.f, .22f, 1.f},
-              "reduced motion on menu focus");
-        check(!layout::advance(many, -1, 1000, false) && many == std::array<float, 4>{},
-              "timer after pointer leave");
+        check(frames > 0 && std::abs(art.row.tiles()[0].size - layout::maxIconSize) < .001,
+              "full emphasis");
+        check(!layout::advance(art, 1, 47, 1000 / hz, false) && !art.motionChanged,
+              "stationary pointer requested another paint");
+        art.hovered = -1;
+        check(layout::advance(art, 1, std::nullopt, 0, false) && art.motionChanged,
+              "tooltip dismissal did not redraw");
+        frames = 0;
+        while (layout::advance(art, 1, std::nullopt, 1000 / hz, false))
+            check(++frames < hz, "timer after pointer leave");
+        for (const auto& tile : art.row.tiles())
+            check(tile.size == layout::iconSize, "row did not return to idle");
     }
 }
 } // namespace

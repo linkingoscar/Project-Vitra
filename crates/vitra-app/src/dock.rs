@@ -1,10 +1,12 @@
 //! Translate native snapshots and atomically commit user-approved pin profiles.
+pub(crate) mod autohide;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
-use vitra_core::dock::{Edit, Pins, Window};
+use vitra_core::dock::{window_cycle::WindowCycles, Edit, Pins, Window};
 use vitra_sys as sys;
 
 const ORDER: &str = "dock-v1.txt";
@@ -15,6 +17,7 @@ const MAX_FILE: usize = 768 * 1024;
 
 pub(crate) struct Dock {
     profile: Profile,
+    cycles: WindowCycles,
     directory: Option<PathBuf>,
     pub(crate) safe_start: bool,
 }
@@ -48,7 +51,7 @@ fn label(text: &str) -> [u16; 64] {
     result
 }
 
-fn items(pins: &Pins, windows: Vec<sys::VgDockWindow>) -> Vec<sys::VgDockItem> {
+fn items(pins: &Pins, cycles: &mut WindowCycles, windows: Vec<sys::VgDockWindow>) -> Vec<sys::VgDockItem> {
     let windows = windows.into_iter().map(|w| {
         let n = w.label.iter().position(|&unit| unit == 0).unwrap_or(w.label.len());
         Window {
@@ -58,7 +61,7 @@ fn items(pins: &Pins, windows: Vec<sys::VgDockWindow>) -> Vec<sys::VgDockItem> {
             label: if n == 0 { "应用".into() } else { String::from_utf16_lossy(&w.label[..n]) },
         }
     });
-    pins.groups(windows, sys::VG_DOCK_ITEMS)
+    cycles.groups(pins, windows, sys::VG_DOCK_ITEMS)
         .into_iter()
         .map(|g| sys::VgDockItem {
             app: g.app,
@@ -66,6 +69,7 @@ fn items(pins: &Pins, windows: Vec<sys::VgDockWindow>) -> Vec<sys::VgDockItem> {
                 | (u32::from(g.active) * sys::VG_DOCK_ACTIVE),
             count: g.count,
             label: label(&g.label),
+            cycle_token: cycles.target(g.app).unwrap_or(0),
         })
         .collect()
 }
@@ -242,13 +246,17 @@ struct Staged(PathBuf);
 
 impl Staged {
     fn write(path: &Path, profile: &Profile) -> io::Result<Self> {
+        Self::write_bytes(path, &profile.encode()?)
+    }
+
+    fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<Self> {
         let mut name = path.as_os_str().to_owned();
         name.push(format!(".{}.tmp", std::process::id()));
         let temp = PathBuf::from(name);
         let mut file = File::create_new(&temp)?;
         let staged = Self(temp);
         let result = (|| {
-            file.write_all(&profile.encode()?)?;
+            file.write_all(bytes)?;
             file.sync_all()
         })();
         drop(file);
@@ -276,7 +284,7 @@ impl Dock {
         let directory = std::env::var_os("LOCALAPPDATA")
             .and_then(|base| settings_dir(Path::new(&base)));
         let (profile, safe_start) = directory.as_deref().map_or((Profile::default(), false), Self::restore);
-        Self { profile, directory, safe_start }
+        Self { profile, cycles: WindowCycles::default(), directory, safe_start }
     }
 
     fn restore(directory: &Path) -> (Profile, bool) {
@@ -315,17 +323,18 @@ impl Dock {
     }
 
     pub(crate) fn start(&self) -> Result<sys::Host, i32> {
-        sys::Host::create_dock_with_pins(&items(&self.profile.pins, Vec::new()), &self.profile.launches)
+        let initial = items(&self.profile.pins, &mut WindowCycles::default(), Vec::new());
+        sys::Host::create_dock_with_pins(&initial, &self.profile.launches)
     }
 
-    fn publish(host: &mut sys::Host, pins: &Pins, rollback: bool) -> Result<(), i32> {
+    fn publish(host: &mut sys::Host, pins: &Pins, cycles: &mut WindowCycles, rollback: bool) -> Result<(), i32> {
         let (revision, windows) = host.dock_read()?;
-        host.dock_set(revision, &items(pins, windows), rollback)
+        host.dock_set(revision, &items(pins, cycles, windows), rollback)
     }
 
     pub(crate) fn update(&mut self, host: &mut sys::Host, reason: Option<u32>) -> Result<(), i32> {
         let Some(reason) = reason else {
-            return Self::publish(host, &self.profile.pins, false);
+            return Self::publish(host, &self.profile.pins, &mut self.cycles, false);
         };
         let adding = (0x310..=0x337).contains(&reason);
         let slot = u64::from(reason & 255);
@@ -333,16 +342,16 @@ impl Dock {
             if adding && !self.profile.pins.ids().contains(&slot) {
                 host.forget_pin(slot)?;
             }
-            return Self::publish(host, &self.profile.pins, true);
+            return Self::publish(host, &self.profile.pins, &mut self.cycles, true);
         };
         if next == self.profile {
-            return Self::publish(host, &self.profile.pins, false);
+            return Self::publish(host, &self.profile.pins, &mut self.cycles, false);
         }
         if let Ok((draft, path)) = self.stage(&next) {
             // A foreground change can invalidate the inventory between read and set.
-            let mut result = Self::publish(host, &next.pins, false);
+            let mut result = Self::publish(host, &next.pins, &mut self.cycles, false);
             if result == Err(sys::VG_EXPIRED) {
-                result = Self::publish(host, &next.pins, false);
+                result = Self::publish(host, &next.pins, &mut self.cycles, false);
             }
             if result.is_ok() && draft.commit(&path).is_ok() {
                 self.profile = next;
@@ -357,7 +366,7 @@ impl Dock {
         if adding {
             host.forget_pin(slot)?;
         }
-        Self::publish(host, &self.profile.pins, true)
+        Self::publish(host, &self.profile.pins, &mut self.cycles, true)
     }
 }
 
@@ -365,6 +374,41 @@ impl Dock {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn cycle_target(cycles: &mut WindowCycles, windows: &[(u64, bool)]) -> u64 {
+        let windows = windows.iter().map(|&(token, active)| sys::VgDockWindow {
+            app: 1,
+            token,
+            active: u32::from(active),
+            reserved: 0,
+            label: [0; 64],
+        }).collect();
+        items(&Pins::default(), cycles, windows)[0].cycle_token
+    }
+
+    #[test]
+    fn scene_cycles_by_observed_focus_despite_z_order_changes() {
+        let mut cycles = WindowCycles::default();
+        let first = [(11, true), (22, false), (33, false)];
+        assert_eq!(cycle_target(&mut cycles, &first), 22);
+        // A refused activation leaves the same foreground window.
+        assert_eq!(cycle_target(&mut cycles, &first), 22);
+        assert_eq!(cycle_target(&mut cycles, &[(22, true), (11, false), (33, false)]), 33);
+        assert_eq!(cycle_target(&mut cycles, &[(33, true), (22, false), (11, false)]), 11);
+        // Returning from another app should first raise this group's top window.
+        assert_eq!(cycle_target(&mut cycles, &[(22, false), (33, false), (11, false)]), 22);
+    }
+
+    #[test]
+    fn scene_drops_closed_windows_and_declines_ambiguous_targets() {
+        let mut cycles = WindowCycles::default();
+        assert_eq!(cycle_target(&mut cycles, &[(1, true), (2, false), (3, false)]), 2);
+        assert_eq!(cycle_target(&mut cycles, &[(1, true), (4, false), (3, false)]), 3);
+        assert_eq!(cycle_target(&mut cycles, &[(1, true), (4, true)]), 0);
+        assert_eq!(cycle_target(&mut cycles, &[(1, true), (0, false), (1, false)]), 0);
+        assert_eq!(cycle_target(&mut cycles, &[(1, false)]), 0);
+        assert_eq!(cycle_target(&mut cycles, &[]), 0);
+    }
 
     #[test]
     fn dock_updates_respect_ids_and_utf16_boundaries() {
@@ -425,7 +469,12 @@ mod tests {
     fn custom_profiles_are_protected_recoverable_and_revert_to_plain_ids_on_removal() {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("vitra-custom-{}-{nonce}", std::process::id()));
-        let mut model = Dock { profile: Profile::default(), directory: Some(dir.clone()), safe_start: false };
+        let mut model = Dock {
+            profile: Profile::default(),
+            cycles: WindowCycles::default(),
+            directory: Some(dir.clone()),
+            safe_start: false,
+        };
         let args = r#"--profile "Private value" --Case=AbC"#;
         let first = model.profile.edited(0x310, |id| Some(shortcut(id, args))).unwrap();
         let (draft, path) = model.stage(&first).unwrap();
@@ -474,6 +523,7 @@ mod tests {
         assert!(!dir.exists());
         let model = Dock {
             profile: Profile::default(),
+            cycles: WindowCycles::default(),
             directory: Some(dir.clone()),
             safe_start: false,
         };
