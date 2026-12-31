@@ -17,5 +17,8 @@ name = "VitraDock"
 path = "src/dock_main.rs"
 
 [dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.154"
+serde_path_to_error = "=0.1.20"
 vitra-core = { path = "../vitra-core" }
 vitra-sys = { path = "../vitra-sys" }
