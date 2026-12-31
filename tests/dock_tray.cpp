@@ -2,6 +2,7 @@
 // The message-only window owns a real retry timer but no system tray icon.
 #include "tray.h"
 #include "tray_organizer.h"
+#include "reliability/tray_resolution.h"
 #include "shell/tray_protocol.h"
 
 #include <algorithm>
@@ -17,6 +18,9 @@ using vitra::dock::Action;
 using vitra::dock::Row;
 using vitra::dock::TrayButton;
 using vitra::dock::TrayOrganizer;
+using vitra::dock::TrayResult;
+using vitra::dock::TrayStatus;
+namespace targets = vitra::dock::tray_resolution;
 using atrium::tray::HostAction;
 
 void require(bool ok, const char* message)
@@ -212,6 +216,143 @@ template<class Predicate> void waitFor(Predicate ready, const char* message)
     }
 }
 
+// Synthetic provider only. Exercise the production resolver, including
+// changed shell evidence between reading the menu and requesting an action.
+TrayResult snapshot;
+std::atomic_uint actions{}, requests{};
+TrayResult query(HWND, const std::atomic_bool& stop, const TrayButton* selected)
+{
+    ++requests;
+    if (stop) return {TrayStatus::Cancelled};
+    if (!selected) return snapshot;
+    if (snapshot.status != TrayStatus::Ready) return {snapshot.status};
+    if (snapshot.items.empty()) return {TrayStatus::Stale};
+    const auto match = targets::Scan(snapshot.items).resolve(*selected, snapshot.items.front().key);
+    if (match.status != TrayStatus::Ready) return {match.status};
+    if (!stop && snapshot.items.at(match.index) == *selected) ++actions;
+    return {TrayStatus::Invoked};
+}
+
+void reliability(HWND owner)
+{
+    vg_register_tray_policy(policy);
+    const TrayButton first{{owner, 91, 1ull << 40, {1, 2}}, L"同名项", 12};
+    auto second = first;
+    second.key.runtime.back()++;
+    auto invalid = first;
+    invalid.key.runtime.clear();
+    auto conflict = first;
+    conflict.label = L"冲突项";
+    auto restarted = first;
+    ++restarted.key.started;
+    auto changed = first;
+    ++changed.preference;
+    const std::vector<TrayButton> fresh{second, first};
+    const targets::Scan scan(fresh);
+    require(scan.resolve(first, first.key).index == 1 && scan.resolve(second, first.key).index == 0 &&
+            scan.resolve(invalid, first.key).status == TrayStatus::Stale &&
+            scan.resolve(first, restarted.key).status == TrayStatus::Stale &&
+            scan.resolve(conflict, first.key).status == TrayStatus::Stale &&
+            scan.resolve(changed, first.key).status == TrayStatus::Stale, "strict target evidence");
+    TrayOrganizer tray(query);
+    auto rows = tray.select(owner, 0);
+    const auto find = [&](const wchar_t* text) {
+        return std::find_if(rows.begin(), rows.end(), [=](const Row& row) {
+            return row.action == Action::Tray && row.text.find(text) != std::wstring::npos;
+        });
+    };
+    const auto choose = [&](const wchar_t* text) {
+        const auto item = find(text);
+        require(item != rows.end(), "missing tray recovery or item");
+        const auto value = item->value;
+        rows = tray.select(owner, value);
+        if (!rows.empty()) tray.beforePopup(rows);
+        return value;
+    };
+    const auto ticket = [&] {
+        MSG event{};
+        waitFor([&] { return PeekMessageW(&event, owner, TrayOrganizer::ready, TrayOrganizer::ready, PM_REMOVE); },
+                "tray status completion missing");
+        return event.wParam;
+    };
+    const auto finish = [&] {
+        const auto id = ticket();
+        rows = tray.complete(id);
+        require(tray.complete(id).empty(), "duplicate completion");
+        if (!rows.empty()) tray.beforePopup(rows);
+    };
+    const auto status = [&](const wchar_t* text) {
+        auto it = find(text);
+        require(it != rows.end() && TrayOrganizer::isNotice(*it) && find(L"重新读取系统托盘") != rows.end() &&
+                find(L"任务栏设置") != rows.end(), "missing distinct status, retry or system settings");
+    };
+    snapshot = {TrayStatus::Ready, {first, second, conflict, invalid}};
+    choose(L"读取可见系统托盘");
+    finish();
+    status(L"2 个托盘项身份重复");
+    status(L"1 个托盘项已失效");
+    require(rows.size() == 6 && rows.front().text.ends_with(L"同名项") && find(L"冲突项") == rows.end(),
+            "duplicate runtime erased unrelated item or became actionable");
+    choose(L"同名项");
+    const auto run = choose(L"运行系统托盘项");
+    finish();
+    require(actions == 1 && rows.empty() && tray.select(owner, run).empty(), "unique selection or replay");
+    rows = tray.select(owner, 0);
+    snapshot = {TrayStatus::Ready, {first, first}};
+    choose(L"读取可见系统托盘");
+    finish();
+    status(L"身份重复");
+    const auto before = requests.load();
+    choose(L"身份重复");
+    require(rows.empty() && requests == before && actions == 1, "notice invoked provider");
+    rows = tray.select(owner, 0);
+    snapshot = {TrayStatus::Ready, {invalid}};
+    choose(L"读取可见系统托盘");
+    finish();
+    status(L"已失效");
+    snapshot = {TrayStatus::Ready, {}};
+    choose(L"重新读取系统托盘");
+    finish();
+    status(L"当前没有");
+    snapshot = {TrayStatus::ReadFailed, {first}};
+    choose(L"重新读取系统托盘");
+    finish();
+    status(L"读取系统托盘失败");
+    require(find(L"同名项") == rows.end(), "partial scan became actionable");
+    snapshot = {TrayStatus::Ready, std::vector<TrayButton>(VG_TRAY_LIMIT + 1, first)};
+    choose(L"重新读取系统托盘");
+    finish();
+    status(L"读取系统托盘失败");
+    for (const auto& replacement : {restarted, changed, conflict, second, first}) {
+        snapshot = {TrayStatus::Ready, {first}};
+        choose(L"重新读取系统托盘");
+        finish();
+        choose(L"同名项");
+        snapshot = {TrayStatus::Ready, {replacement}};
+        if (replacement == first) snapshot.items.push_back(first);
+        const auto command = choose(L"运行系统托盘项");
+        finish();
+        status(replacement == first ? L"身份重复" : L"已失效");
+        require(actions == 1 && tray.select(owner, command).empty(), "changed target or stale click dispatched");
+    }
+    snapshot = {TrayStatus::Ready, {first}};
+    choose(L"重新读取系统托盘");
+    finish();
+    choose(L"同名项");
+    snapshot = {TrayStatus::InvokeFailed};
+    choose(L"运行系统托盘项");
+    const auto late = ticket();
+    tray.menuClosed();
+    rows = tray.quick();
+    status(L"操作未能确认");
+    const auto prior = requests.load();
+    require(tray.complete(late).empty(), "late action republished");
+    rows = tray.quick();
+    require(find(L"操作未能确认") == rows.end() && requests == prior && actions == 1, "action retried");
+    vg_register_tray_policy(nullptr);
+    std::puts("R3 tray: unique survivor, duplicate runtimes, restart, stale, empty, failed, retry and one action passed");
+}
+
 void organize(HWND owner)
 {
     vg_register_tray_policy(policy);
@@ -277,7 +418,10 @@ void organize(HWND owner)
     unavailable = true;
     rows = tray.select(owner, 0);
     read();
-    require(rows.front().text.find(L"任务栏设置") != std::wstring::npos && launches == 1,
+    require(TrayOrganizer::isNotice(rows.front()) &&
+            std::any_of(rows.begin(), rows.end(), [](const Row& row) {
+                return row.text.find(L"任务栏设置") != std::wstring::npos && !TrayOrganizer::isNotice(row);
+            }) && launches == 1,
             "missing settings fallback or replayed invocation");
     choose(L"返回 Vitra");
     waitForCancel = true;
@@ -299,6 +443,7 @@ int main()
     try {
         run(owner);
         std::puts("Dock tray: v4, legacy, keyboard, tooltips, restart, retry and cleanup passed");
+        reliability(owner);
         organize(owner);
         std::puts("Dock tray: shortcuts, background provider, order, selection, cancellation and fallback passed");
     } catch (const std::exception& error) {
