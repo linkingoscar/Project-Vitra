@@ -9,6 +9,8 @@ mod damage;
 #[path = "../../../abi/vitra_glass.rs"]
 mod ffi;
 mod grouping;
+mod preferences;
+pub use preferences::{install_preferences, VG_DISPLAYS, VG_LAUNCHER};
 mod tray_policy;
 pub use tray_policy::install_tray_preferences;
 mod visibility;

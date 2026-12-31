@@ -28,8 +28,12 @@ struct Library {
     std::wstring pictures;
     bool remember(const std::wstring& key);
     bool addFolder(std::wstring path);
-    bool save(const std::filesystem::path& directory) const;
+    bool save(const std::filesystem::path& directory);
     static std::optional<Library> load(const std::filesystem::path& directory);
+
+private:
+    // Exact DPAPI bytes when read. A copied draft keeps its original revision.
+    std::vector<uint8_t> revision;
 };
 
 std::vector<size_t> matches(std::span<const AppEntry> apps, const std::wstring& text);
@@ -76,7 +80,8 @@ private:
     bool loading{}, modal{}, refreshing{}, composing{};
     uint64_t serial{};
     int px(int value) const;
-    bool commit(launcher::Library next);
+    bool reload();
+    bool commit(launcher::Library next, bool privacy = false);
     void rebuild();
     void filter();
     void display(int index);

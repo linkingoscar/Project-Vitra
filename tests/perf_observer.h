@@ -21,10 +21,11 @@ void observeDockFrame(HWND input, bool dragging)
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&frequency);
 
-    // The UI thread is the sole writer. Keep a fixed buffer even for the
-    // eight-hour run. At the 90 Hz rendering cap, 60 s needs 5400 entries.
+    // Reuse one fixed buffer across rounds, outside the UI thread's stack.
+    // A 60 s round at 160 Hz needs 9,600 entries. Cover up to 1,000 Hz
+    // including the observer's three-second grace period.
     static HANDLE current{};
-    static std::array<UINT_PTR, 8192> intervals{};
+    static std::array<UINT_PTR, 64 * 1024> intervals{};
     static UINT_PTR n{}, drags{}, hovers{};
     static LONGLONG first{}, previous{};
     static bool done{};

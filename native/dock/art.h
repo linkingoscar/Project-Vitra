@@ -47,7 +47,7 @@ struct Art {
     motion::HoverRow row;
     lume::platform::windows::DockSpring menuZoom, pressDepth;
     int hovered{-1}, focused{-1}, pressed{-1}, released{-1};
-    bool live{}, frost{};
+    bool live{}, frost{}, deferLabel{};
     std::wstring message;
 
     // A spring can keep settling after the last visible pixel change. Only
@@ -55,8 +55,10 @@ struct Art {
     struct MotionFrame {
         std::array<RECT, motion::HoverRow::capacity + 1> bounds{};
         int count{-1}, hovered{-1}, focused{-1}, pressed{-1};
+        bool deferLabel{};
     } previous;
     bool motionChanged{true};
+    RECT damage{};
     void trackPixels(float dpi);
 
     void resetMotion()
@@ -65,6 +67,7 @@ struct Art {
         menuZoom = {};
         pressDepth = {};
         released = -1;
+        deferLabel = false;
         previous.count = -1;
         motionChanged = true;
     }
@@ -74,6 +77,9 @@ struct Art {
 // The Vitra menu immediately follows the last app.
 RECT tileRect(int index, int width, int height, float scale, const Art& state);
 void paintArt(void* pixels, int width, int height, float scale, const Art& state);
+// Reuse the caller's existing premultiplied layer. A full paint is required
+// for a new bitmap, icon, status or theme. Motion keeps untouched pixels.
+RECT repaintArt(void* pixels, int width, int height, float scale, const Art& state, bool full = false);
 void paintGlyph(HDC dc, RECT rect, const Tile& tile);
 
 } // namespace vitra::dock

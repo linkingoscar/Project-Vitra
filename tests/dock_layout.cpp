@@ -251,6 +251,8 @@ void artPixels()
 
 void animation()
 {
+    static_assert(layout::framePeriod(160) == .00625 && layout::framePeriod(240) < layout::framePeriod(160));
+    static_assert(layout::framePeriod(0) == layout::framePeriod(60) && layout::framePeriod(1) == 1. / 60.);
     Art art;
     art.tiles.resize(4);
     art.hovered = 1;
@@ -273,7 +275,7 @@ void animation()
         check(tile.size == layout::iconSize, "drag carried stale zoom");
     layout::setPressed(art, -1, false);
     check(art.released == -1 && art.pressDepth.value == 0, "drop rebounded on the wrong tile");
-    for (const double hz : {30., 60., 120., 144., 240.}) {
+    for (const double hz : {30., 60., 120., 144., 160., 240.}) {
         art.resetMotion();
         art.hovered = 0;
         int frames = 0;
@@ -422,6 +424,6 @@ int main()
     paging();
     artPixels();
     animation();
-    for (const double hz : {30., 60., 120., 144., 240.}) springs(hz);
+    for (const double hz : {30., 60., 120., 144., 160., 240.}) springs(hz);
     std::puts("Dock work area, pagination, tile hits, menu anchors, wave and press springs passed");
 }

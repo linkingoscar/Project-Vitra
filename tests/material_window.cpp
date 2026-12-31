@@ -536,6 +536,67 @@ void recovery(const wchar_t* exe, const fs::path& dir)
     fs::remove(config.wstring() + L".lock");
 }
 
+bool atEdge(HWND panel, int edge)
+{
+    MONITORINFO info{sizeof(info)};
+    RECT p{};
+    if (!GetMonitorInfoW(MonitorFromWindow(panel, MONITOR_DEFAULTTONULL), &info) ||
+        !GetWindowRect(panel, &p) || ((p.bottom - p.top) > (p.right - p.left)) != (edge >= 2)) return false;
+    const auto& a = info.rcWork;
+    const LONG gaps[]{a.bottom - p.bottom, p.top - a.top, p.left - a.left, a.right - p.right};
+    return gaps[edge] >= 0 && gaps[edge] < MulDiv(48, GetDpiForWindow(panel), 96);
+}
+
+void staticEdges(const wchar_t* exe, const fs::path& dir)
+{
+    require(fs::create_directory(dir) && SetEnvironmentVariableW(L"VITRA_SYNTHETIC_RECOVERY", L"1") &&
+            SetEnvironmentVariableW(L"VITRA_TEST_STATIC_EDGE", L"1"), "isolate static edge test");
+    Host app(exe, true);
+    app.start(895);
+    const HWND panel = app.panel;
+    const auto value = [&](PCWSTR name) { return reinterpret_cast<UINT_PTR>(GetPropW(panel, name)); };
+    const auto editor = app.open(895);
+    send(GetDlgItem(editor, Editor::DockPage), BM_CLICK);
+    // One seed per source, then complete silence. Unlike the periodic session
+    // test, no stray frame can rescue an incorrectly reused strip.
+    UINT_PTR seeds{};
+    for (const int edge : {0, 1, 2, 3, 0, 1, 2, 3}) {
+        if (seeds) send(GetDlgItem(editor, Editor::EdgeBottom + edge), BM_CLICK);
+        ++seeds;
+        app.wait([&] {
+            BYTE alpha{};
+            return atEdge(panel, edge) && app.showing(895) &&
+                   GetLayeredWindowAttributes(panel, nullptr, &alpha, nullptr) && alpha == 1 &&
+                   value(L"TestStaticSources") == seeds && value(L"TestFrameReads") == seeds;
+        }, "static edge did not present exactly one new seed");
+    }
+    // Editing within the current strip must reuse that seed indefinitely.
+    slide(editor, Editor::IconSize, 50);
+    app.wait([&] { return value(L"TestDockIconSize") == 51 && app.showing(895); }, "static resize failed");
+    require(value(L"TestFrameReads") == seeds && value(L"TestStaticSources") == seeds, "stale source reopened");
+
+    require(SetPropW(panel, L"TestSuppressSeed", panel), "suppress next seed");
+    send(GetDlgItem(editor, Editor::EdgeBottom), BM_CLICK);
+    app.wait([&] { return value(L"TestStaticSources") == seeds + 1; }, "missing edge source");
+    const auto start = GetTickCount64();
+    app.wait([&] {
+        BYTE alpha{};
+        DWORD affinity{};
+        require(!app.visible(app.surface) && GetLayeredWindowAttributes(panel, nullptr, &alpha, nullptr) &&
+                alpha == 255, "old strip became visible while waiting for a new seed");
+        return !app.visible(Editor::className) && IsWindowVisible(panel) && app.visible(L"VitraDockArt") &&
+               atEdge(panel, 0) && (!GetWindowDisplayAffinity(panel, &affinity) || affinity == WDA_NONE);
+    }, "missing seed never returned to solid Dock");
+    const auto elapsed = GetTickCount64() - start;
+    require(elapsed <= 2000 && value(L"TestFrameReads") == seeds && value(L"TestStaticSources") == seeds + 1,
+            "late timeout, spurious frame or silent capture retry");
+    app.close();
+    require(!fs::exists(dir / L"dock-materials.json"), "timed-out preview overwrote settings");
+    fs::remove(dir / L"dock-materials.json.lock");
+    std::printf("Static Dock: bottom/top/left/right x2, 8 one-frame sources, missing seed retired in %llu ms\n",
+                elapsed);
+}
+
 void session(const wchar_t* exe, const fs::path& dir)
 {
     require(fs::create_directory(dir) && SetEnvironmentVariableW(L"VITRA_SYNTHETIC_RECOVERY", L"1") &&
@@ -572,18 +633,9 @@ void session(const wchar_t* exe, const fs::path& dir)
     require(!IsWindowEnabled(dispersion), "zero refraction left dispersion active");
     slide(editor, Editor::Refraction, 190);
     send(GetDlgItem(editor, Editor::DockPage), BM_CLICK);
-    MONITORINFO info{sizeof(info)};
-    require(GetMonitorInfoW(MonitorFromWindow(panel, MONITOR_DEFAULTTONULL), &info), "work area");
     for (int edge : {1, 3, 0, 2}) {
         send(GetDlgItem(editor, Editor::EdgeBottom + edge), BM_CLICK);
-        app.wait([&] {
-            RECT p{};
-            const auto& a = info.rcWork;
-            if (!GetWindowRect(panel, &p) || !app.showing(895)) return false;
-            if (((p.bottom - p.top) > (p.right - p.left)) != (edge >= 2)) return false;
-            const LONG gaps[]{a.bottom - p.bottom, p.top - a.top, p.left - a.left, a.right - p.right};
-            return gaps[edge] >= 0 && gaps[edge] < MulDiv(48, GetDpiForWindow(panel), 96);
-        }, "edge preview misplaced or stale");
+        app.wait([&] { return atEdge(panel, edge) && app.showing(895); }, "edge preview misplaced or stale");
     }
     mark(L"TestDockEdge", 3);
     send(GetDlgItem(editor, Editor::Thumbnails), BM_CLICK);
@@ -681,7 +733,8 @@ int wmain(int argc, wchar_t** argv)
 {
     const bool recover = argc == 3 && !lstrcmpW(argv[2], L"--recovery");
     const bool optIn = argc == 3 && !lstrcmpW(argv[2], L"--session");
-    if (argc != 5 && !recover && !optIn) return 2;
+    const bool staticEdge = argc == 3 && !lstrcmpW(argv[2], L"--static-edge");
+    if (argc != 5 && !recover && !optIn && !staticEdge) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
@@ -690,8 +743,9 @@ int wmain(int argc, wchar_t** argv)
         require(fs::create_directory(root) && SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()),
                 "could not isolate material profiles");
         const auto settings = root / L"Vitra";
-        if (recover || optIn) {
+        if (recover || optIn || staticEdge) {
             if (recover) recovery(argv[1], settings);
+            else if (staticEdge) staticEdges(argv[1], settings);
             else session(argv[1], settings);
             fs::remove(settings);
             fs::remove(root);

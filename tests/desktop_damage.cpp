@@ -116,17 +116,20 @@ Stats exercise(Lens& lens, SIZE size, float dpi, LONG taskbar)
         // One narrow allocation per edge. A switch must never reuse pixels
         // from the previous strip, even with an empty dirty-region plan.
         LastFrame selected;
-        for (unsigned edge : {2u, 1u, 3u, 0u}) {
+        for (unsigned edge : {0u, 1u, 2u, 3u, 0u}) {
             VgDockStyle style = VG_DOCK_STYLE_DEFAULT;
             style.edge = edge;
             const auto initial = page(work, dpi, 3, style);
             const auto region = captureArea(initial, size);
             const auto bounds = region.storage;
+            require(!selected.covers(region.view), "edge change did not exercise a new seed");
             const auto update = selected.copy(gpu, pool.get(), bounds, outside);
             require(update.redraw && update.pixels == pixels(bounds) && update.pixels < reference.pixels &&
                     selected.covers(region.view) && !(bounds.left % 64 || bounds.top % 64) &&
                     (edge < 2 ? bounds.right - bounds.left == size.cx : bounds.bottom - bounds.top == size.cy),
                     "switch failed to seed the newly selected aligned strip");
+            require(draw(lens, initial, Material::Clear, selected) == draw(lens, initial, Material::Clear, full),
+                    "clear edge differs from the uncropped static desktop");
             for (unsigned align : {1u, 2u}) {
                 style.alignment = align;
                 style.icon_dip = 64;
@@ -139,6 +142,7 @@ Stats exercise(Lens& lens, SIZE size, float dpi, LONG taskbar)
                         "edge preview differs from uncropped static desktop");
             }
         }
+        std::puts("Static edges: bottom/top/left/right/bottom matched full source pixels for clear and frost");
     }
     // No second source frame: slide to either extreme, grow and shrink the row.
     for (VgDockStyle style : {VgDockStyle{1, 64, 28, 48, 100, 0}, VgDockStyle{2, 32, 8, 4, 0, 0}}) {

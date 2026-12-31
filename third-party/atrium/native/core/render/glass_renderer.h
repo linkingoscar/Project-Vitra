@@ -34,7 +34,7 @@ struct GlassParams {
     // Melting parts (GlassShape::parts), window px; partCount 0: the shape above.
     float parts[10][4];
     float partRadii[10][4];
-    float partCount, melt, partMix, pad1; // partMix: 0 the parts, 1 the rectangle above (Shape, Radius)
+    float partCount, melt, partMix, dockScale; // partMix: 0 the parts, 1 the rectangle above (Shape, Radius)
     float tailX, tailHalfWidth, tailHeight, tailInset; // optional Dock label pointer
     float waveX, waveWidth, waveHeight, wavePad; // optional upward Dock hover wave
     D2D1_MATRIX_3X2_F fromArea{1, 0, 0, 1, 0, 0}; // window px to layout px (EdgeFrame::FromAreaMatrix)
@@ -99,8 +99,8 @@ public:
     // topmost: the composition target's layer. A popup window has two: the
     // glass below (topmost = false) and its content drawn by Surface above.
     // overlay: whether Present draws a Direct2D overlay (the popups' glass does not).
-    GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool topmost = true, bool overlay = true, bool alignedBackdrop = false);
-    GlassRenderer(Offscreen, Gpu gpu, int width, int height, bool overlay = true, bool alignedBackdrop = false);
+    GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool topmost = true, bool overlay = true, bool alignedBackdrop = false, bool compareBackdrop = true);
+    GlassRenderer(Offscreen, Gpu gpu, int width, int height, bool overlay = true, bool alignedBackdrop = false, bool compareBackdrop = true);
     ~GlassRenderer();
     GlassRenderer(const GlassRenderer&) = delete;
     GlassRenderer& operator=(const GlassRenderer&) = delete;
@@ -161,6 +161,8 @@ private:
     Gpu gpu_;
     int w_, h_;
     bool alignedBackdrop_ = false;
+    // Vitra Dock invalidates its own captured region and uses no echo readback.
+    bool compareBackdrop_ = true;
     UINT roiW_ = 0, roiH_ = 0;
     POINT roiOrigin_{kPad, kPad};
     winrt::com_ptr<IDXGISwapChain1> swap_;

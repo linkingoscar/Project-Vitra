@@ -98,7 +98,7 @@ void glass(Lens& lens, ID3D11Texture2D* grid, const layout::Placement& p, Image&
     // Compare paired, warmed-up offscreen presents. Alternate order to
     // reduce startup bias, synchronizing both paths with the same readback.
     // Timing is diagnostic only. A shared WARP runner is not a GPU benchmark.
-    Renderer plain(Renderer::Offscreen{}, gpu, desc.Width, desc.Height, false, true);
+    Renderer plain(Renderer::Offscreen{}, gpu, desc.Width, desc.Height, false, true, false);
     const auto params = mapMaterial(g, Material::Clear, clear);
     using Clock = std::chrono::steady_clock;
     using Paint = std::function<void(ID2D1DeviceContext2*)>;
@@ -120,6 +120,7 @@ void glass(Lens& lens, ID3D11Texture2D* grid, const layout::Placement& p, Image&
         if (!(i % 2)) a = sample(old, noop);
         if (i >= 0) { cached[i] = a; uncached[i] = b; }
     }
+    require(!plain.ReadbackPending(), "Dock retained an unused echo comparison");
     std::sort(cached.begin(), cached.end());
     std::sort(uncached.begin(), uncached.end());
     std::printf("Dock WARP A/B: 15 pairs incl. readback, median cached %.3f ms, direct %.3f ms\n",

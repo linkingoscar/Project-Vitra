@@ -27,7 +27,7 @@ NOTIFYICONDATAW Tray::data() const
     info.uFlags = NIF_TIP | NIF_SHOWTIP;
     const auto* state = mode == Mode::Presentation ? L"演示模式 · 纯色" : mode == Mode::Solid ? L"纯色" :
                         mode == Mode::Frost ? L"磨砂玻璃" : L"清透玻璃";
-    swprintf_s(info.szTip, L"Vitra Dock · %ls\n左键聚焦，右键打开菜单", state);
+    swprintf_s(info.szTip, L"Vitra Dock · %.95ls\n左键聚焦，右键打开菜单", group.empty() ? state : group.c_str());
     return info;
 }
 
@@ -87,6 +87,15 @@ void Tray::status(bool live, bool frost, bool presenting)
     if (!window || waiting) return;
     auto info = data();
     if (!installed || !notify(NIM_MODIFY, info)) schedule();
+}
+
+void Tray::groupStatus(const std::wstring& text)
+{
+    if (text == group) return;
+    group = text;
+    if (!window || waiting || !installed) return;
+    auto info = data();
+    if (!notify(NIM_MODIFY, info)) schedule();
 }
 
 void Tray::stop()

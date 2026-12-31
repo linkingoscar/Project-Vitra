@@ -51,13 +51,13 @@
     "native/core/render/genie_mesh.h": {
       "blob": "6b6b88890f0b6e29e580a4366c5a4de60affe1fa",
       "target": "native/dock/window_effects.cpp",
-      "functions": ["ComputeGenieRows"],
+      "functions": ["ComputeGenieRows", "GenieSmoothStep", "GenieTimingForSpeed"],
       "scope": "Two-stage deformation and monotonic rows for DWM strips."
     },
     "native/core/ui/window_preview.cpp": {
       "blob": "b7d1c1f989fa9e6c8d9db37e935ac52b8bae6701",
       "target": "native/dock/window_effects.cpp",
-      "functions": ["WindowPreview::SetWindows", "WindowPreview::UpdateThumbs", "WindowPreview::DropThumbs"],
+      "functions": ["WindowPreview::Layout", "WindowPreview::SetWindows", "WindowPreview::UpdateThumbs", "WindowPreview::DropThumbs"],
       "scope": "DWM registration, placement and teardown without readback."
     },
     "native/core/shell/drop_target.cpp": {
@@ -76,8 +76,8 @@
       "blob": "92c91669d7bebc7b8ee22f5602cb434c4068fa01",
       "target": "native/dock/window_events.cpp",
       "additional_targets": ["native/dock/displays.cpp"],
-      "functions": ["ShouldSkipCoverWindow", "FillsMonitor", "ConnectedDisplays", "ResolveDisplay"],
-      "scope": "Monitor selection, interface identity and foreground coverage."
+      "functions": ["ShouldSkipCoverWindow", "FillsMonitor", "ConnectedDisplays", "ResolveDisplay", "FrontAppWindowOnMonitor", "TilesFill"],
+      "scope": "Monitor selection, interface identity and independent per-monitor coverage."
     },
     "native/core/app_runtime.cpp": {
       "blob": "701f65309bd7e36809120994659892195b1a0d5a",

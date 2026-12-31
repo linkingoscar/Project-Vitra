@@ -16,6 +16,9 @@ constexpr float ends = 2 * padding + menuWidth, sideInset = 12;
 constexpr float pitch = DockMetrics{}.pitch(), iconSize = DockMetrics{}.icon, maxIconSize = DockMetrics{}.peak();
 constexpr float menuInset = 40, dividerInset = menuInset + menuWidth / 2;
 
+// EnumDisplaySettings returns 0 or 1 for an unspecified default refresh.
+constexpr double framePeriod(unsigned hz) { return hz < 24 || hz > 1000 ? 1. / 60. : 1. / hz; }
+
 constexpr atrium::BarEdge barEdge(unsigned edge)
 {
     return edge <= 3 ? static_cast<atrium::BarEdge>(edge) : atrium::BarEdge::Bottom;
@@ -182,7 +185,8 @@ inline bool advance(Art& art, float dpi, std::optional<double> pointerX, double 
             focus = std::clamp(*pointerX / dpi, grid.firstCenter, grid.firstCenter + grid.pitch * (count - 1));
     }
     const double ms = std::isfinite(elapsedMs) ? std::clamp(elapsedMs, 0., 100.) : 0;
-    const bool moving = art.row.advance(grid, art.tiles.size(), focus, ms / 1000., immediate, dragging);
+    const bool moving = art.row.advance(grid, art.tiles.size(), focus, elapsedMs / 1000., immediate, dragging);
+    art.deferLabel = art.hovered >= 0 && pointerX && art.pressed < 0 && art.row.deferLabel();
     using namespace lume::platform::windows;
     const float dt = float(ms / 1000.);
     const bool menu = stepSpring(art.menuZoom, !dragging && hot == count ? m.strength : 0.f, dt,

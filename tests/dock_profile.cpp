@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <objidl.h>
+#include <utility>
 
 using std::max;
 using std::min;
@@ -58,6 +59,61 @@ bool reducedFeedback(Art art, bool systemReduced)
     art.focused = -1;
     art.tiles.front().active = true;
     return !bodyMatches(render(), idle);
+}
+
+bool partialOverlay(const Tile& decoded)
+{
+    constexpr int count = 16;
+    unsigned partial{}, painted{};
+    for (unsigned edge = 0; edge < 4; ++edge) {
+        Art art;
+        art.metrics.edge = edge;
+        for (int i = 0; i < count; ++i) {
+            auto tile = decoded;
+            tile.label = L"Recent application with a long synthetic title";
+            tile.count = i % 3;
+            tile.active = i == 5;
+            tile.attention = i == 3;
+            art.tiles.push_back(std::move(tile));
+        }
+        const auto dpi = edge % 2 ? 1.25f : 1.5f;
+        const auto panel = layout::place({0, 0, 3840, 2160}, dpi, count, 0, art.metrics).panel;
+        const auto layer = layout::overlayRect(panel, dpi, art.metrics);
+        const int w = layer.right - layer.left, h = layer.bottom - layer.top;
+        const RECT whole{0, 0, w, h};
+        std::vector<uint32_t> reused(w * h), expected(w * h);
+        for (int step = 0; step <= 80; ++step) {
+            const auto x = 47. + (20 - std::abs(std::min(step, 40) - 20)) * 20;
+            art.hovered = step < 60 ? int((x - layout::padding) / layout::pitch) : -1;
+            art.focused = step >= 60 && step < 70 ? count - 1 : -1;
+            if (step == 47) layout::setPressed(art, 0, false);
+            if (step == 52) layout::setPressed(art, -1, false);
+            layout::advance(art, dpi, x * dpi, 6.25, false);
+            const auto dirty = repaintArt(reused.data(), w, h, dpi, art);
+            if (art.motionChanged == !!IsRectEmpty(&dirty)) return false;
+            if (!IsRectEmpty(&dirty)) {
+                ++painted;
+                if (!EqualRect(&dirty, &whole)) ++partial;
+            }
+            std::fill(expected.begin(), expected.end(), 0u);
+            paintArt(expected.data(), w, h, dpi, art);
+            if (expected != reused) {
+                const auto mismatch = std::mismatch(expected.begin(), expected.end(), reused.begin());
+                const auto offset = mismatch.first - expected.begin();
+                std::fprintf(stderr, "Dock dirty paint mismatch edge=%u step=%d at (%td,%td) %08x vs %08x\n",
+                             edge, step, offset % w, offset / w, *mismatch.first, *mismatch.second);
+                return false;
+            }
+        }
+        layout::advance(art, dpi, {}, 0, false, true);
+        repaintArt(reused.data(), w, h, dpi, art);
+        layout::advance(art, dpi, {}, 6.25, false);
+        const auto idle = repaintArt(reused.data(), w, h, dpi, art);
+        if (!IsRectEmpty(&idle)) return false;
+    }
+    std::printf("Dock dirty paint: 4 edges, %u/%u partial paints, 160 Hz step, full reference matched\n",
+                partial, painted);
+    return partial && partial < painted;
 }
 
 int exercise()
@@ -141,6 +197,7 @@ int exercise()
         return 1;
     }
     std::puts("Dock reduced motion: stable icons, labels, focus and press feedback passed");
+    if (!partialOverlay(art.tiles.front())) return 1;
     std::sort(times.begin(), times.end());
     std::printf("Dock profile hover frames=%d p50_us=%.1f p95_us=%.1f dynamic_draws=%d\n",
                 frames, times[frames/2], times[(frames * 95 - 1) / 100], frames * apps);

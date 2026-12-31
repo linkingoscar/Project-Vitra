@@ -1,6 +1,7 @@
 // WARP only. The borrowed texture below is a generated pattern, never a capture.
 #include "last_frame.h"
 #include "lens.h"
+#include "dock_fade.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -60,6 +61,23 @@ int contrast(const Image& image)
 
 void checkMaterial()
 {
+    for (int hz : {60, 160}) {
+        dock::VisibilityFade fade;
+        fade.start(true, 0, false, true);
+        for (int i = 1; i <= hz / 5; ++i) {
+            const auto previous = fade.alpha();
+            fade.sample(double(i) / hz, false);
+            require(fade.alpha() >= previous, "non-monotonic reveal");
+        }
+        require(!fade.active() && fade.alpha() == 255, "incomplete reveal");
+        fade.start(false, 1, false);
+        fade.sample(1.04, false);
+        const auto interrupted = fade.alpha();
+        fade.start(true, 1.04, false);
+        require(interrupted > 1 && interrupted < 255 && fade.alpha() == interrupted, "fade reversal jumped");
+        fade.sample(1.05, true);
+        require(fade.alpha() == 255 && !fade.active(), "reduced motion left partial opacity");
+    }
     Geometry g;
     g.layout(1040, 650, 1.25f);
     VgCmd cmd{};
@@ -74,6 +92,12 @@ void checkMaterial()
     cmd.shadow = 0.2f;
     cmd.tint_rgb = 0xff8000;
     const auto p = mapMaterial(g, Material::Clear, cmd);
+    auto hidpi = g;
+    hidpi.dock = true;
+    hidpi.scale = 2;
+    const auto dockMaterial = mapMaterial(hidpi, Material::Clear, cmd);
+    require(p.dockScale == 0 && dockMaterial.dockScale == 2 &&
+            std::abs(dockMaterial.blurLod - p.blurLod - 1) < .001f, "Dock blur must track DPI");
     require(p.radius == 25 && p.radius == g.radius() && p.edge == 10 && p.refract == 15,
             "material DIP conversion diverged from hit testing");
     require(p.blurMix == 1 && std::abs(p.blurLod - 2.8f) < 0.001f &&

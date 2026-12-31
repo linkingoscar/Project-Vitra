@@ -134,26 +134,28 @@ void GlassRenderer::InitPipeline(bool overlay)
     Check(dev->CreatePixelShader(g_GlassBasicPS, sizeof(g_GlassBasicPS), nullptr, basicPs_.put()));
     Check(dev->CreatePixelShader(g_BackdropEdgePS, sizeof(g_BackdropEdgePS), nullptr, edgePs_.put()));
     Check(dev->CreatePixelShader(g_BackdropHdrPS, sizeof(g_BackdropHdrPS), nullptr, hdrPs_.put()));
-    Check(dev->CreateComputeShader(g_CompareCS, sizeof(g_CompareCS), nullptr, cs_.put()));
 
     D3D11_BUFFER_DESC cbd{sizeof(GlassParams), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
     Check(dev->CreateBuffer(&cbd, nullptr, cb_.put()));
     D3D11_BUFFER_DESC ccbd{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
-    Check(dev->CreateBuffer(&ccbd, nullptr, cmpCb_.put()));
     Check(dev->CreateBuffer(&ccbd, nullptr, edgeCb_.put()));
     D3D11_BUFFER_DESC hcbd{sizeof(HdrBackdropParams), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
     Check(dev->CreateBuffer(&hcbd, nullptr, hdrCb_.put()));
-    // Out[0] changed pixels, Out[1] max difference (per-tile slots unused here).
-    D3D11_BUFFER_DESC ob{4 * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
-    Check(dev->CreateBuffer(&ob, nullptr, cmpOut_.put()));
-    D3D11_BUFFER_DESC sb{4 * 4, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
-    for (auto& s : slots_)
-        Check(dev->CreateBuffer(&sb, nullptr, s.counters.put()));
-    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
-    ud.Format = DXGI_FORMAT_UNKNOWN;
-    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    ud.Buffer.NumElements = 4;
-    Check(dev->CreateUnorderedAccessView(cmpOut_.get(), &ud, cmpUav_.put()));
+    if (compareBackdrop_) {
+        Check(dev->CreateComputeShader(g_CompareCS, sizeof(g_CompareCS), nullptr, cs_.put()));
+        Check(dev->CreateBuffer(&ccbd, nullptr, cmpCb_.put()));
+        // Out[0] changed pixels, Out[1] max difference (per-tile slots unused here).
+        D3D11_BUFFER_DESC ob{4 * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4};
+        Check(dev->CreateBuffer(&ob, nullptr, cmpOut_.put()));
+        D3D11_BUFFER_DESC sb{4 * 4, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
+        for (auto& s : slots_)
+            Check(dev->CreateBuffer(&sb, nullptr, s.counters.put()));
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_UNKNOWN;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        ud.Buffer.NumElements = 4;
+        Check(dev->CreateUnorderedAccessView(cmpOut_.get(), &ud, cmpUav_.put()));
+    }
 
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -201,11 +203,12 @@ void GlassRenderer::CreateOffscreenTarget()
     Check(gpu_.device->CreateTexture2D(&td, nullptr, offscreenBack_.put()));
 }
 
-GlassRenderer::GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool topmost, bool overlay, bool alignedBackdrop)
+GlassRenderer::GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool topmost, bool overlay, bool alignedBackdrop, bool compareBackdrop)
     : gpu_(std::move(gpu)),
       w_(std::max(1, width)),
       h_(std::max(1, height)),
       alignedBackdrop_(alignedBackdrop),
+      compareBackdrop_(compareBackdrop),
       sync_(0) // composition swap chains sync to DWM vblank without blocking in Present(1, 0)
 {
     InitPipeline(overlay);
@@ -237,11 +240,12 @@ GlassRenderer::GlassRenderer(Gpu gpu, HWND hwnd, int width, int height, bool top
     CreateSizeDependent();
 }
 
-GlassRenderer::GlassRenderer(Offscreen, Gpu gpu, int width, int height, bool overlay, bool alignedBackdrop)
+GlassRenderer::GlassRenderer(Offscreen, Gpu gpu, int width, int height, bool overlay, bool alignedBackdrop, bool compareBackdrop)
     : gpu_(std::move(gpu)),
       w_(std::max(1, width)),
       h_(std::max(1, height)),
       alignedBackdrop_(alignedBackdrop),
+      compareBackdrop_(compareBackdrop),
       sync_(0)
 {
     InitPipeline(overlay);
@@ -280,7 +284,8 @@ void GlassRenderer::CreateSizeDependent()
     D3D11_TEXTURE2D_DESC td{};
     td.Width = rw;
     td.Height = rh;
-    td.MipLevels = 0;
+    // Vitra Dock clamps blur to LOD 5.5 (the linear sampler also reads mip 6).
+    td.MipLevels = compareBackdrop_ ? 0 : 7;
     td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     td.SampleDesc.Count = 1;
@@ -299,18 +304,19 @@ void GlassRenderer::CreateSizeDependent()
     rd.Format = td.Format;
     rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     Check(dev->CreateRenderTargetView(roi_.get(), &rd, roiRtv_.put()));
-    // Luminance grid: the first mip at most 96 texels wide (~16 px cells).
-    D3D11_TEXTURE2D_DESC created{};
-    roi_->GetDesc(&created);
-    gridMip_ = 0;
-    while (gridMip_ + 1 < created.MipLevels && (rw >> gridMip_) > 96)
-        ++gridMip_;
-    gridW_ = std::max(1, int(rw >> gridMip_));
-    gridH_ = std::max(1, int(rh >> gridMip_));
-    D3D11_TEXTURE2D_DESC gd{UINT(gridW_), UINT(gridH_), 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
-    for (auto& s : slots_) {
-        s.grid = nullptr;
-        Check(dev->CreateTexture2D(&gd, nullptr, s.grid.put()));
+    if (compareBackdrop_) {
+        // Luminance grid: the first mip at most 96 texels wide (~16 px cells).
+        D3D11_TEXTURE2D_DESC created{};
+        roi_->GetDesc(&created);
+        gridMip_ = 0;
+        while (gridMip_ + 1 < created.MipLevels && (rw >> gridMip_) > 96)
+            ++gridMip_;
+        gridW_ = std::max(1, int(rw >> gridMip_));
+        gridH_ = std::max(1, int(rh >> gridMip_));
+        D3D11_TEXTURE2D_DESC gd{UINT(gridW_), UINT(gridH_), 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+        for (auto& s : slots_) {
+            s.grid = nullptr;
+            Check(dev->CreateTexture2D(&gd, nullptr, s.grid.put()));
     }
 
     td.MipLevels = 1;
@@ -323,6 +329,7 @@ void GlassRenderer::CreateSizeDependent()
 
     const UINT cp[4] = {rw, rh, 1, 1u << 30}; // one tile covering everything
     gpu_.context->UpdateSubresource(cmpCb_.get(), 0, nullptr, cp, 0, 0);
+    }
     glassCache_ = nullptr;
     glassCacheRtv_ = nullptr;
     normParams_.clear();
@@ -395,8 +402,10 @@ void GlassRenderer::UpdateBackdrop(ID3D11Texture2D* frame, int x, int y, float s
     }
     mipsDirty_ = true;
     hasBackdrop_ = true;
-    comparisonPending_ = true;
-    QueueComparison();
+    if (compareBackdrop_) {
+        comparisonPending_ = true;
+        QueueComparison();
+    }
 }
 
 void GlassRenderer::ConvertHdrBackdrop(ID3D11Texture2D* frame, const D3D11_TEXTURE2D_DESC& source, int x0, int y0, float sdrWhiteScale)
@@ -768,7 +777,7 @@ bool GlassRenderer::PresentSpan(std::span<const GlassParams> shapes, const std::
     ready_ = next.ready;
     hasPresented_ = next.hasPresented;
     lastPresentBusy_ = next.lastPresentBusy;
-    if (next.commitPresentedBackdrop)
+    if (compareBackdrop_ && next.commitPresentedBackdrop)
         ctx->CopySubresourceRegion(presented_.get(), 0, 0, 0, 0, roi_.get(), 0, nullptr);
     if (SUCCEEDED(hr) || hr == DXGI_ERROR_WAS_STILL_DRAWING)
         return true;
