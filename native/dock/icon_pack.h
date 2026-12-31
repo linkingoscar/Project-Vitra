@@ -28,6 +28,8 @@ public:
     bool apply(const std::wstring& source, const Preview& draft);
     bool restore(const std::wstring& source);
     bool undo();
+    // Only for a confirmed uninstall of this exact source. On unpin, pack
+    // movement or an inconclusive scan use invalidate() to retain overrides.
     void forget(const std::wstring& source);
     void invalidate();
     uint64_t version() const { return revision; }
@@ -39,7 +41,8 @@ public:
     bool canUndo() const { return last.has_value(); }
 
     bool load(std::wstring folder);
-    void decorate(IconSource& source, const std::wstring& label, const Launch* pin = nullptr) const;
+    void decorate(IconSource& source, const std::wstring& label, const Launch* pin = nullptr,
+                  const SYSTEMTIME* localTime = nullptr) const;
     const std::wstring& directory() const { return root; }
     size_t size() const { return byToken.size(); }
 

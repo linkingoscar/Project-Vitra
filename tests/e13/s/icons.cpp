@@ -34,15 +34,43 @@ BYTE red(const atrium::IconImage& image)
     return image.Data()[(16 * 32 + 16) * 4 + 2];
 }
 
-BYTE cached(IconCache& cache, const IconSource& source)
+atrium::IconImage cachePixels(IconCache& cache, const IconSource& source)
 {
     const auto deadline = GetTickCount64() + 5000;
     do {
         cache.update(std::span<const IconSource>(&source, 1), 32, GetTickCount64());
-        if (!cache.busy()) return red(cache.find(source.app));
+        if (!cache.busy()) return cache.find(source.app);
         Sleep(1);
     } while (GetTickCount64() < deadline);
     throw std::runtime_error("worker did not deliver pixels");
+}
+
+BYTE cached(IconCache& cache, const IconSource& source)
+{
+    return red(cachePixels(cache, source));
+}
+
+void midnight(IconCache& cache)
+{
+    const IconPack pack;
+    const SYSTEMTIME before{2026, 12, 4, 31, 23, 59}, after{2027, 1, 5, 1}, later{2027, 2, 1, 1};
+    for (const auto* file : {L"Calendar.exe", L"Clock.exe"}) {
+        IconSource source{21, 100, nullptr, 0, file};
+        pack.decorate(source, L"", nullptr, &before);
+        const auto queued = source;
+        const auto yesterday = cachePixels(cache, queued);
+        pack.decorate(source, L"", nullptr, &after);
+        const auto today = cachePixels(cache, source);
+        require(!yesterday.Empty() && !today.Empty() && source.revision != queued.revision &&
+                yesterday.Bytes() != today.Bytes(), "stale midnight pixels");
+        require(loadDecoratedIcon(queued, 32).Bytes() == yesterday.Bytes() &&
+                loadDecoratedIcon(source, 32).Bytes() == today.Bytes(), "late decode used wall clock");
+        const auto january = source.revision;
+        pack.decorate(source, L"", nullptr, &later);
+        require(source.revision != january && cachePixels(cache, source).Bytes() == today.Bytes(),
+                "same day-of-month or minute reused previous date");
+    }
+    std::puts("Dynamic icons: injected midnight, year/month rollover and delayed decode pixels passed");
 }
 
 // The native adapter only sees ciphertext. Rust exercises the real writer
@@ -119,6 +147,7 @@ void exercise()
     pack.decorate(source, pin.label, &pin);
     IconCache cache(loadDecoratedIcon);
     cache.start(nullptr);
+    midnight(cache);
     require(cached(cache, source) == 45, "pack first");
     const auto base = source.revision;
     const auto draft = pack.preview(key, chosen.native(), 32);
@@ -153,11 +182,44 @@ void exercise()
     require(pending && !pack.apply(key, *pending) && cached(cache, source) == 45, "renamed override or stale draft");
     std::ofstream(chosen, std::ios::binary) << "bad PNG";
     require(red(loadDecoratedIcon(source, 32)) == 45, "corrupt override skipped pack");
-    fs::rename(folder, root / L"moved pack");
-    require(loadDecoratedIcon(source, 32).Bytes() == loadIconPixels(source, 32).Bytes(), "system fallback");
+    // Use a real, read-only icon resource so a pair of empty images cannot pass.
+    wchar_t system[MAX_PATH]{};
+    const auto n = GetSystemDirectoryW(system, ARRAYSIZE(system));
+    require(n && n < ARRAYSIZE(system), "system icon directory");
+    IconSource fallback{19, 14, nullptr, 0, std::wstring(system) + L"\\Taskmgr.exe"};
+    const auto original = loadIconPixels(fallback, 32);
+    pack.decorate(fallback, pin.label, &pin);
+    require(!original.Empty() && cached(cache, fallback) == 45, "warm pack cache");
+    const auto moved = root / L"moved pack";
+    fs::rename(folder, moved);
+    pack.invalidate();
+    require(!pack.load(folder.native()) && pack.directory() == folder.native() &&
+            pack.overrides().at(key) == chosen.native(), "missing pack lost settings");
+    pack.decorate(fallback, pin.label, &pin);
+    require(cachePixels(cache, fallback).Bytes() == original.Bytes(), "stale pack or missing system fallback");
+    const auto oldPack = pack.preview(key, other.native(), 32);
+    require(oldPack && pack.load(moved.native()) && !pack.apply(key, *oldPack), "stale pack preview");
+    pack.decorate(fallback, pin.label, &pin);
+    require(cached(cache, fallback) == 45 && pack.overrides().at(key) == chosen.native(),
+            "explicit pack reselection");
     require(pack.restore(key), "restore removed item");
     pack.forget(key);
     require(!pack.undo() && pack.overrides().empty(), "uninstalled item's undo resurrected");
+    const auto siblingIcon = pack.preview(sibling, other.native(), 32);
+    require(siblingIcon && pack.apply(sibling, *siblingIcon), "sibling fixture");
+    const auto own = pack.preview(key, (root / L"moved.png").native(), 32);
+    require(own && pack.apply(key, *own), "uninstall fixture");
+    pack.invalidate(); // Unpin or partial scan has no uninstall authority.
+    pack.decorate(source, pin.label, &pin);
+    require(pack.overrides().size() == 2 && cached(cache, source) == 123, "unconfirmed removal");
+    const auto beforeRemoval = pack.preview(key, other.native(), 32);
+    pack.forget(key); // Simulated confirmation for this exact source only.
+    pack.decorate(source, pin.label, &pin);
+    pack.decorate(launcher, pin.label);
+    require(beforeRemoval && !pack.apply(key, *beforeRemoval) && !pack.undo() &&
+            pack.overrides().size() == 1 && pack.overrides().contains(sibling) &&
+            cached(cache, source) == 45 && cached(cache, launcher) == 77, "uninstall isolation or stale override");
+    std::puts("Pack: move, system fallback, reselection, unpin and confirmed exact-source uninstall passed");
     const auto oversized = root / L"oversized.png";
     png(oversized, 42, 1025);
     require(!pack.preview(key, oversized.native(), 32), "width bound");

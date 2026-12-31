@@ -15,14 +15,18 @@ namespace vitra::dock::stack {
 enum class Kind { Folder, File };
 enum class Error { None, Invalid, Missing, Denied, Disconnected, Changed, Read };
 
-struct Entry {
-    Kind kind;
-    std::wstring name, path;
-};
-
 struct DirectoryId {
     DWORD volume{}, high{}, low{};
     bool operator==(const DirectoryId&) const = default;
+};
+
+struct Entry {
+    Kind kind;
+    std::wstring name, path;
+    // A failed metadata probe leaves a searchable name, never a verified selection.
+    DirectoryId identity{};
+    uint64_t request{};
+    DWORD code{};
 };
 
 struct Batch {
@@ -34,6 +38,7 @@ struct Batch {
     Error error{};
     DWORD code{};
     DirectoryId identity{};
+    DirectoryId rootIdentity{};
 };
 
 // One worker per owner, one pending request and one ready batch. Keep the
@@ -74,6 +79,9 @@ private:
 // Re-check on a worker before consuming a selection. A matching directory
 // alone is not permission to execute anything or follow a reparse point.
 bool currentDirectory(const Batch& batch);
+// Retain the original Entry and a batch header from the same Reader request.
+// The owner must still discard replies after query, directory or selection changes.
+Error validateFile(const Batch& batch, const Entry& entry);
 Error directoryError(DWORD code);
 
 } // namespace vitra::dock::stack
