@@ -272,7 +272,7 @@ bool VgHost::propose(const VgDockPin& pin)
     if (!dock || stopping || !validPin(pin) || dock->pending == dock->edits.size()) return false;
     // Only the UI can propose a binding. A scene that contains a numeric ID
     // alone cannot supply a path or introduce a new launchable application.
-    dock->bindings.insert_or_assign(pin.app, pin);
+    if (!dock->bindings.emplace(pin.app, pin).second) return false;
     dock->edits[dock->pending++] = 0x300 + uint32_t(pin.app);
     changed.notify_one();
     return true;
@@ -285,6 +285,17 @@ int VgHost::readPin(uint64_t app, VgDockPin& out)
     const auto it = dock->bindings.find(app);
     if (it == dock->bindings.end()) return VG_INVALID;
     out = it->second;
+    return VG_OK;
+}
+
+int VgHost::forgetPin(uint64_t app)
+{
+    std::lock_guard guard(mutex);
+    if (!dock || stopping) return VG_CLOSING;
+    if (auto it = dock->bindings.find(app); it != dock->bindings.end()) {
+        SecureZeroMemory(&it->second, sizeof(VgDockPin));
+        dock->bindings.erase(it);
+    }
     return VG_OK;
 }
 
@@ -412,6 +423,12 @@ extern "C" int32_t __cdecl vg_dock_pin(VgHost* host, uint64_t app, VgDockPin* ou
 {
     if (!host || !out || !customSlot(app)) return VG_INVALID;
     return boundary([&] { return host->readPin(app, *out); });
+}
+
+extern "C" int32_t __cdecl vg_dock_forget_pin(VgHost* host, uint64_t app)
+{
+    if (!host || !customSlot(app)) return VG_INVALID;
+    return boundary([&] { return host->forgetPin(app); });
 }
 
 extern "C" int32_t __cdecl vg_dock_read(VgHost* host, VgDockInventory* out)

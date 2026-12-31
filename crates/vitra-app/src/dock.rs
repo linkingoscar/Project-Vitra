@@ -327,7 +327,12 @@ impl Dock {
         let Some(reason) = reason else {
             return Self::publish(host, &self.profile.pins, false);
         };
+        let adding = (0x310..=0x337).contains(&reason);
+        let slot = u64::from(reason & 255);
         let Some(next) = self.profile.edited(reason, |app| host.dock_pin(app).ok()) else {
+            if adding && !self.profile.pins.ids().contains(&slot) {
+                host.forget_pin(slot)?;
+            }
             return Self::publish(host, &self.profile.pins, true);
         };
         if next == self.profile {
@@ -341,8 +346,16 @@ impl Dock {
             }
             if result.is_ok() && draft.commit(&path).is_ok() {
                 self.profile = next;
+                // The previous binding must remain valid until a failed
+                // unpin can no longer roll back to the previous profile.
+                if (0x110..=0x137).contains(&reason) {
+                    host.forget_pin(slot)?;
+                }
                 return Ok(());
             }
+        }
+        if adding {
+            host.forget_pin(slot)?;
         }
         Self::publish(host, &self.profile.pins, true)
     }

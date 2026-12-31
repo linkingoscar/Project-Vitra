@@ -157,6 +157,22 @@ int main()
     VgHost* host{};
     try {
         require(vg_create(VG_ABI_VERSION + 1, &host) == VG_VERSION && !host, "ABI version mismatch");
+        VgDockScene scene{sizeof(VgDockScene), VG_DOCK_VERSION, 1};
+        scene.items[0].app = 16;
+        scene.items[0].flags = 1;
+        scene.items[0].label[0] = 'A';
+        require(vg_create_dock(VG_ABI_VERSION, &scene, &host) == VG_INVALID && !host,
+                "unbound application ID was launchable");
+        VgDockPin pin{};
+        pin.app = 16;
+        pin.label[0] = 'B';
+        pin.source[0] = pin.target[0] = 'X';
+        require(vg_create_dock_with_pins(VG_ABI_VERSION, &scene, &pin, 1, &host) == VG_INVALID && !host,
+                "unmatched launch label accepted");
+        pin.label[0] = 'A';
+        pin.args[2047] = '!';
+        require(vg_create_dock_with_pins(VG_ABI_VERSION, &scene, &pin, 1, &host) == VG_INVALID && !host,
+                "unterminated arguments accepted");
         require(vg_create(VG_ABI_VERSION, &host) == VG_OK && host, "create failed");
         exercise(host);
         const auto rc = vg_stop(host, 0);

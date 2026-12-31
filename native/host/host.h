@@ -31,6 +31,7 @@ struct VgHost {
     bool edit(uint32_t reason);
     bool propose(const VgDockPin& pin);
     int readPin(uint64_t app, VgDockPin& out);
+    int forgetPin(uint64_t app);
     static constexpr UINT dispatch = WM_APP + 13;
     void start();
     void attach(HWND input);

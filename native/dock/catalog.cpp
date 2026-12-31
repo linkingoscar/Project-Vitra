@@ -374,15 +374,16 @@ std::vector<Window> Catalog::scan()
         const auto old = std::find_if(state->targets.begin(), state->targets.end(), [&](const Target& t) {
             return t.hwnd == hwnd && t.type == item.type && t.identity.matches(info);
         });
-        const auto pin = state->match(info);
+        const bool anonymousFrame = info.model.empty() && same(item.type, L"ApplicationFrameWindow") &&
+                                    info.owner == info.process;
+        const auto pin = anonymousFrame ? 0 : state->match(info);
         if (old != state->targets.end() && (pin == old->app || (!pin && (old->app < 16 || old->app >= 256)))) {
             item.token = old->token;
             item.app = old->app;
         } else {
             item.token = state->nextToken++;
             item.app = pin ? pin : state->builtins.identify(info.file, info.model, info.package, item.type);
-            if (!item.app && info.model.empty() && (identity::sharedHost(info.file) ||
-                (same(item.type, L"ApplicationFrameWindow") && info.owner == info.process))) {
+            if (!item.app && info.model.empty() && (identity::sharedHost(info.file) || anonymousFrame)) {
                 // Keep anonymous hosts stable only for the lifetime of this target.
                 item.app = state->nextApp++;
             }

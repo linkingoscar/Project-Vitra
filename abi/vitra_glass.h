@@ -133,6 +133,7 @@ int32_t __cdecl vg_create_dock(uint32_t abi, const VgDockScene *initial, VgHost 
 int32_t __cdecl vg_create_dock_with_pins(uint32_t abi, const VgDockScene *initial,
                                         const VgDockPin *pins, uint32_t count, VgHost **out);
 int32_t __cdecl vg_dock_pin(VgHost *h, uint64_t app, VgDockPin *out);
+int32_t __cdecl vg_dock_forget_pin(VgHost *h, uint64_t app);
 int32_t __cdecl vg_dock_read(VgHost *h, VgDockInventory *out);
 int32_t __cdecl vg_dock_set(VgHost *h, const VgDockScene *scene);
 int32_t __cdecl vg_submit(VgHost *h, const VgCmd *cmd);

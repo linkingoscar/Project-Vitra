@@ -147,6 +147,11 @@ void pinning(Catalog& catalog, const Window& running)
             !catalog.activate(running.token) && fixedIcons.size() > 1 &&
             fixedIcons.front().file == pin->target && !fixedIcons.front().hwnd,
             "running window did not move to a file-backed pin");
+    for (const auto& w : fixed) {
+        if (w.title == name(parent, L'C') || w.title == name(parent, L'D') ||
+            w.title == name(parent, L'F') || w.title == name(parent, L'G'))
+            require(w.app != 16, "plain program claimed a distinct explicit ID or anonymous hosted window");
+    }
     require(catalog.bind({}), "unpin was ignored");
     const auto free = catalog.scan();
     const auto dynamic = std::ranges::find(free, running.title, &Window::title);

@@ -90,6 +90,11 @@ impl Host {
         Ok(pin)
     }
 
+    pub fn forget_pin(&mut self, app: u64) -> Result<(), i32> {
+        // SAFETY: the controller owns the live host and passes only a slot ID.
+        check(unsafe { ffi::vg_dock_forget_pin(self.raw.as_ptr(), app) })
+    }
+
     pub fn dock_read(&mut self) -> Result<(u64, Vec<VgDockWindow>), i32> {
         let mut inventory = ffi::VgDockInventory {
             size: size_of::<ffi::VgDockInventory>() as u32,

@@ -175,6 +175,7 @@ unsafe extern "C" {
         count: u32, out: *mut *mut VgHost,
     ) -> i32;
     pub fn vg_dock_pin(h: *mut VgHost, app: u64, out: *mut VgDockPin) -> i32;
+    pub fn vg_dock_forget_pin(h: *mut VgHost, app: u64) -> i32;
     pub fn vg_dock_read(h: *mut VgHost, out: *mut VgDockInventory) -> i32;
     pub fn vg_dock_set(h: *mut VgHost, scene: *const VgDockScene) -> i32;
     pub fn vg_submit(h: *mut VgHost, cmd: *const VgCmd) -> i32;
