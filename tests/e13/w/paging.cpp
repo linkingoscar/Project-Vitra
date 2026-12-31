@@ -1,4 +1,3 @@
-#pragma once
 // No desktop, COM, DWM or window creation. Only rectangle arithmetic.
 #include "windows/preview.h"
 
@@ -6,7 +5,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace paging_test {
+namespace {
 using namespace vitra::dock::preview;
 using vitra::lume_dock::Edge;
 
@@ -116,11 +115,18 @@ void selection()
     require(!Selection{777, 19, 1.25}.consume(777, 19, 1.25), "expired click");
 }
 
-inline void run()
-{
-    paging();
-    images();
-    selection();
-    std::puts("1/4/5/12/32 windows, four edges, 100-200% DPI, clipping and session checks passed without DWM");
 }
+
+int main()
+{
+    try {
+        paging();
+        images();
+        selection();
+        std::puts("1/4/5/12/32 windows, four edges, 100-200% DPI, clipping and session checks passed without DWM");
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "Window paging: %s\n", error.what());
+        return 1;
+    }
+    return 0;
 }

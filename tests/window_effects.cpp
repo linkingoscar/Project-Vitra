@@ -1,10 +1,6 @@
 // Exercise only test-owned windows. No desktop capture or third-party HWNDs.
 #include "window_effects.h"
-#include "e13/w/paging.h"
-#include <string_view>
-#if __has_include("preview_snapshot.h")
 #include "preview_snapshot.h"
-#endif
 #include "visuals.h"
 #include "lume_dock_spring.h"
 
@@ -116,7 +112,6 @@ struct Fixture {
     ~Fixture() { if (window) DestroyWindow(window); }
 };
 
-#if __has_include("preview_snapshot.h")
 void pages(HWND input, const WNDCLASSW& wc, RECT tile)
 {
     constexpr uint64_t app = 16, first = 1ull << 40;
@@ -185,6 +180,7 @@ void pages(HWND input, const WNDCLASSW& wc, RECT tile)
     require(effects.previewKey(VK_RETURN) && !posted(), "accepted closed target");
     list.targets.pop_back();
     open();
+    open(); // Another reorder/refresh cannot approve the replacement.
     require(effects.previewKey(VK_RETURN) && !posted(), "Enter selected a replacement");
     require(effects.previewKey(VK_HOME) && effects.previewKey(VK_ESCAPE) && !effects.active(), "Esc failed");
 
@@ -221,7 +217,6 @@ void pages(HWND input, const WNDCLASSW& wc, RECT tile)
             "canceled pending selection survived");
     std::puts("DWM pages 1/4/5/12/32, fallback captions, token focus and stale-session rejection passed");
 }
-#endif
 
 void windows()
 {
@@ -258,9 +253,7 @@ void windows()
         return;
     }
     DwmUnregisterThumbnail(test);
-#if __has_include("preview_snapshot.h")
     pages(input, wc, tile);
-#endif
     require(effect.preview(input, {stale, source, source}, tile, 0, 1) && effect.active(), "thumbnail failed");
     const auto findPopup = [&] {
         HWND candidate{};
@@ -339,16 +332,8 @@ void windows()
 }
 }
 
-int main(int argc, char** argv)
+int main()
 {
-    try {
-        // Also run on E12, before the per-line CTest entry or DWM probe.
-        paging_test::run();
-        if (argc == 2 && std::string_view(argv[1]) == "--paging") return 0;
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "Window paging: %s\n", error.what());
-        return 1;
-    }
     Gdiplus::GdiplusStartupInput options;
     ULONG_PTR token{};
     if (Gdiplus::GdiplusStartup(&token, &options, nullptr) != Gdiplus::Ok) return 1;

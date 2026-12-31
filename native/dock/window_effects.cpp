@@ -4,9 +4,7 @@
 // Copyright (c) 2026 wynter-yaxley and Atrium Desktop contributors.
 #include "window_effects.h"
 #include "windows/preview.h"
-#if __has_include("preview_snapshot.h")
 #include "preview_snapshot.h"
-#endif
 #include "layout.h"
 #include "visuals.h"
 #include "lume_dock_spring.h"
@@ -521,7 +519,8 @@ struct WindowEffects::State {
                 DrawTextW(dc, card.unavailable ? L"窗口不可用" : L"仅标题", -1, &status,
                           DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             }
-            DrawTextW(dc, confirmMove && hot == i ? L"窗口已变化，请重新选择" : card.title.c_str(), -1, &text,
+            const bool warn = confirmMove && hot == i && page.slots == cursor.total;
+            DrawTextW(dc, warn ? (L"请重选 · " + card.title).c_str() : card.title.c_str(), -1, &text,
                       DT_NOPREFIX | DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             if (hot == i) {
                 RECT ring = card.box;
@@ -540,7 +539,7 @@ struct WindowEffects::State {
                            cursor.total, cursor.first() / page.slots + 1, (cursor.total - 1) / page.slots + 1);
             else swprintf_s(counter, L"%zu/%zu", cursor.index + 1, cursor.total);
             caption(page.back, L"◀", cursor.before());
-            caption(page.counter, counter, true);
+            caption(page.counter, confirmMove ? L"窗口已变化，请重新选择" : counter, true);
             caption(page.next, L"▶", cursor.after());
         }
         RestoreDC(dc, saved);
@@ -669,17 +668,18 @@ bool WindowEffects::preview(HWND input, const std::vector<IconSource>& sources, 
     return true;
 }
 
-#if __has_include("preview_snapshot.h")
 bool WindowEffects::preview(HWND input, const PreviewSnapshot& snapshot, RECT tile, unsigned edge,
                             float dpi, bool reduced)
 {
     if (snapshot.session <= lastSession) return false;
     lastSession = snapshot.session;
     auto next = std::make_unique<State>();
-    uint64_t prior{};
+    IconSource prior{};
+    bool needsMove{};
     if (previewing() && !state->dismissed && state->input == input && state->session &&
         state->cards[state->hot].source.app == snapshot.app) {
-        prior = state->cards[state->hot].source.token;
+        prior = state->cards[state->hot].source;
+        needsMove = state->confirmMove;
         next->keyboard = state->keyboard;
     }
     close();
@@ -688,7 +688,7 @@ bool WindowEffects::preview(HWND input, const PreviewSnapshot& snapshot, RECT ti
     next->session = LPARAM(snapshot.session);
     next->items.reserve(snapshot.targets.size());
     size_t focus = 0;
-    next->confirmMove = prior != 0;
+    next->confirmMove = prior.token != 0;
     uint64_t previous{};
     for (const auto& target : snapshot.targets) {
         const auto& window = target.window;
@@ -697,18 +697,17 @@ bool WindowEffects::preview(HWND input, const PreviewSnapshot& snapshot, RECT ti
         previous = window.token;
         const auto& src = target.source;
         if (src && (src->app != window.app || src->token != window.token)) return false;
-        if (window.token == prior) {
+        if (window.token == prior.token && src && src->hwnd == prior.hwnd && src->pid == prior.pid) {
             focus = next->items.size();
-            next->confirmMove = false;
+            next->confirmMove = needsMove;
         }
-        next->items.push_back({src.value_or(IconSource{window.app, window.token, nullptr, 0}),
+        next->items.push_back({{window.app, window.token, src ? src->hwnd : nullptr, src ? src->pid : 0},
                                window.title.empty() ? window.label : window.title});
     }
     if (!next->create(input, tile, edge, false) || !next->previews(dpi, reduced, focus)) return false;
     state = std::move(next);
     return true;
 }
-#endif
 
 bool WindowEffects::minimize(HWND input, IconSource source, RECT tile, unsigned edge, float dpi)
 {
