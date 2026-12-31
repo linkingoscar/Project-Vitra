@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <span>
+#include <string_view>
 #include <utility>
 
 namespace vitra::dock {
@@ -36,7 +37,20 @@ private:
     std::vector<uint8_t> revision;
 };
 
-std::vector<size_t> matches(std::span<const AppEntry> apps, const std::wstring& text);
+// Native adapter for I's single synchronous call. All views expire on return.
+// Pass only labels and NLS evidence to Rust, never commands or launch sources.
+enum class Local { Miss, Exact, Prefix, Contains };
+struct Candidate { std::wstring_view label; Local local; };
+enum class Reason { Exact, Prefix, Word, Initials, Alias, Contains, Subsequence, Transposed };
+struct Hit { size_t index; Reason reason; };
+struct Batch {
+    uint64_t catalog, query;
+    std::vector<Hit> hits;
+};
+using Ranker = std::optional<Batch> (*)(uint64_t catalog, uint64_t query, std::wstring_view text,
+                                       std::wstring_view locale, std::span<const Candidate> apps);
+std::vector<size_t> matches(std::span<const AppEntry> apps, const std::wstring& text,
+                            Ranker rank = nullptr, uint64_t catalog = 0, uint64_t query = 0);
 std::wstring builtin(uint64_t id);
 }
 
@@ -52,6 +66,7 @@ public:
     bool visible() const { return window && IsWindowVisible(window); }
     bool show(Page page, float scale, std::vector<AppEntry> entries, bool loading);
     void update(std::vector<AppEntry> entries);
+    void setRanker(launcher::Ranker value) { ranker = value; }
     void close(bool refocus = false);
     void stop() { icons.stop(); }
     bool choosePack();
@@ -74,10 +89,12 @@ private:
     std::vector<std::wstring> trail;
     std::vector<IconSource> sources;
     size_t folders{};
-    std::wstring message;
+    std::wstring message, committed;
+    launcher::Ranker ranker{};
+    uint64_t querySerial{};
     int current{}, width{}, height{}, iconSize{}, wheel{};
     float scale{1.f};
-    bool loading{}, modal{}, refreshing{}, composing{};
+    bool loading{}, modal{}, refreshing{}, composing{}, reselect{};
     uint64_t serial{};
     int px(int value) const;
     bool reload();
