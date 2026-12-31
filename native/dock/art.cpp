@@ -1,8 +1,8 @@
 #include "art.h"
+#include "layout.h"
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <objidl.h>
 
 // Some Windows SDK versions use unqualified min/max inside GDI+ headers.
@@ -201,46 +201,14 @@ void menu(Graphics& g, const Art& art)
     disc(g, 40, 39, 3.9f, ink(art.live ? 0x51ffce : 0xb6a0ff));
 }
 
-// DrawIconEx applies both the classic AND mask and newer alpha-blended icons.
-// Rendering against black and white recovers premultiplied coverage for either.
-bool applicationIcon(Graphics& g, HICON icon, int extent)
+bool applicationIcon(Graphics& g, const atrium::IconImage& icon)
 {
-    if (!icon || extent <= 0) return false;
-    const int size = std::min(256, extent);
-    BITMAPINFO info{};
-    info.bmiHeader = {sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB};
-    HDC dc = CreateCompatibleDC(nullptr);
-    if (!dc) return false;
-    void* pixels{};
-    auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
-    if (!bitmap) {
-        DeleteDC(dc);
-        return false;
-    }
-    const auto old = SelectObject(dc, bitmap);
-    const auto count = size_t(size) * size;
-    auto draw = [&](int background) {
-        std::memset(pixels, background, count * 4);
-        const auto ok = DrawIconEx(dc, 0, 0, icon, size, size, 0, nullptr, DI_NORMAL);
-        GdiFlush();
-        return ok != FALSE;
-    };
-    bool ok = draw(0);
-    auto* white = static_cast<BYTE*>(pixels);
-    std::vector<BYTE> black(white, white + count * 4);
-    ok = ok && draw(255);
-    if (ok) {
-        for (size_t i = 0; i < count * 4; i += 4) {
-            const int alpha = 255 - (int(white[i]) - black[i]);
-            black[i + 3] = BYTE(std::clamp(alpha, 0, 255));
-        }
-        Bitmap image(size, size, size * 4, PixelFormat32bppPARGB, black.data());
-        ok = g.DrawImage(&image, RectF(0, 0, 48, 48)) == Ok;
-    }
-    SelectObject(dc, old);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-    return ok;
+    if (icon.Empty()) return false;
+    // GDI+ exposes only a mutable scan0 signature. This view is a drawing
+    // source, never a render target, and the tile keeps its storage alive.
+    Bitmap image(icon.width, icon.height, icon.width * 4, PixelFormat32bppPARGB,
+                 const_cast<BYTE*>(icon.Data()));
+    return image.GetLastStatus() == Ok && g.DrawImage(&image, RectF(0, 0, 48, 48)) == Ok;
 }
 
 void paintTile(Graphics& g, const Art& art, int index, RECT r, int height, float scale)
@@ -274,7 +242,7 @@ void paintTile(Graphics& g, const Art& art, int index, RECT r, int height, float
         case 7: console(g); break;
         case 8: chart(g); break;
         default:
-            if (!applicationIcon(g, tile->icon, int(size))) {
+            if (!applicationIcon(g, tile->icon)) {
                 box(g, {3, 3, 42, 42}, 11, ink(0xb4a7ff), ink(0x5446c0));
                 for (float u : {16.f, 32.f})
                     for (float v : {16.f, 32.f}) disc(g, u, v, 5, ink(0xffffff, 233));
@@ -340,9 +308,9 @@ RECT tileRect(int index, int width, int height, float scale, const Art& art)
     const bool system = index == count;
     const float t = strength(index, art);
     const float shift = 5 * (strength(index - 1, art) - strength(index + 1, art));
-    const float cx = system ? width - 40*scale : (47 + 62.f*index + shift)*scale;
+    const float cx = layout::centerX(index, count, width, scale) + (system ? 0.f : shift * scale);
     // Keep the enlarged tile within the input window, including its top edge.
-    const float cy = height - (41 + (system ? 6 : 8)*t)*scale;
+    const float cy = height - (layout::baseline + (system ? 6 : 8)*t)*scale;
     const float size = system ? 36 + 8*t : 44 + 16*t;
     const auto extent = std::max(1L, std::lround(size * scale * (art.pressed == index ? 0.91f : 1.f)));
     const auto left = std::lround(cx - extent*0.5f), top = std::lround(cy - extent*0.5f);
@@ -358,7 +326,7 @@ void paintArt(void* pixels, int width, int height, float scale, const Art& art)
     g.SetPageUnit(UnitPixel);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-    const float x = width - 70 * scale, y = height - 41 * scale;
+    const float x = width - layout::dividerInset * scale, y = height - layout::baseline * scale;
     line(g, x, y-19*scale, x, y+19*scale, 2*scale, ink(0x0a1838, 89));
     line(g, x+scale, y-19*scale, x+scale, y+19*scale, scale, ink(0xffffff, 158));
     for (int i = 0; i <= int(art.tiles.size()); ++i)

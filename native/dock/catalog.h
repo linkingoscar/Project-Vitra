@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,7 +16,15 @@ struct Window {
     bool active;
 };
 
-// UI-thread only. Only opaque, process-local IDs leave the catalog.
+// A snapshot for native icon extraction. The worker must check HWND/PID and
+// the UI must still match the token when accepting the result.
+struct IconSource {
+    std::uint64_t app, token;
+    HWND hwnd;
+    DWORD pid;
+};
+
+// UI-thread only. Only opaque, process-local IDs cross the controller ABI.
 class Catalog {
 public:
     Catalog();
@@ -23,7 +32,7 @@ public:
     std::vector<Window> scan();
     bool activate(std::uint64_t token);
     bool launch(std::uint64_t app);
-    HICON icon(std::uint64_t app, int pixels); // Caller destroys the copy.
+    std::vector<IconSource> iconSources(std::uint64_t app) const;
 
 private:
     struct State;

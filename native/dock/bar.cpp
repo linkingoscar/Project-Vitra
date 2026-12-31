@@ -1,4 +1,5 @@
 #include "bar.h"
+#include "layout.h"
 
 #include <shellapi.h>
 #include <windowsx.h>
@@ -26,7 +27,6 @@ Bar::~Bar()
     if (original) SelectObject(dc, original);
     if (bitmap) DeleteObject(bitmap);
     if (dc) DeleteDC(dc);
-    for (auto [_, icon] : icons) if (icon) DestroyIcon(icon);
     if (gdiplus) Gdiplus::GdiplusShutdown(gdiplus);
 }
 
@@ -59,6 +59,7 @@ bool Bar::create()
         0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
     dc = CreateCompatibleDC(nullptr);
     if (!overlay || !dc || !menu.create(input)) return false;
+    icons.start(input);
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     notify(NIM_ADD);
     return true;
@@ -88,10 +89,38 @@ bool Bar::excluded() const
            GetWindowDisplayAffinity(menu.window, &mode) && mode == WDA_EXCLUDEFROMCAPTURE;
 }
 
+bool Bar::refreshIcons()
+{
+    std::vector<IconSource> sources;
+    for (const auto& tile : art.tiles) {
+        if (tile.app < 256) continue;
+        size_t added = 0;
+        for (const auto& source : catalog.iconSources(tile.app)) {
+            DWORD owner{};
+            if (!GetWindowThreadProcessId(source.hwnd, &owner) || owner != source.pid) continue;
+            sources.push_back(source);
+            if (++added == IconCache::sourcesPerApp) break;
+        }
+    }
+    icons.update(sources, std::lround(60 * dpi), GetTickCount64());
+    bool changed = false;
+    for (auto& tile : art.tiles) {
+        if (tile.app < 256) continue;
+        auto image = icons.find(tile.app);
+        if (tile.icon.Data() != image.Data()) {
+            tile.icon = std::move(image);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 void Bar::scan()
 {
     nextScan = GetTickCount64() + 1000;
     auto windows = catalog.scan();
+    // A group can keep its ID and count when its representative HWND changes.
+    if (refreshIcons()) draw();
     VgDockInventory next{sizeof(VgDockInventory), VG_DOCK_VERSION};
     for (const auto& window : windows) {
         if (next.count == ARRAYSIZE(next.windows)) break;
@@ -134,55 +163,40 @@ bool Bar::sync(bool poll)
 void Bar::layout(Geometry& g, RECT work, float scale)
 {
     menu.close();
-    const int available = work.right - work.left;
     const float oldDpi = dpi;
-    dpi = std::min({scale > 0 ? scale : 1.f, available / 154.f, (work.bottom - work.top) / 154.f});
-    slots = std::clamp(int((available / dpi - 116) / 62), 1, 40);
-    start = std::min(start, int(scene.count) - 1) / slots * slots;
-    const int n = std::min(slots, int(scene.count) - start);
+    const auto placement = layout::place(work, scale, int(scene.count), start);
+    dpi = placement.dpi;
+    slots = placement.slots;
+    start = placement.start;
+    const int n = placement.count;
     std::vector<Tile> tiles;
-    for (auto it = icons.begin(); it != icons.end();) {
-        if (oldDpi != dpi || std::none_of(scene.items + start, scene.items + start + n,
-                [&](auto& item) { return it->first == item.app; })) {
-            if (it->second) DestroyIcon(it->second);
-            it = icons.erase(it);
-        } else ++it;
-    }
     bool keep = n == count() && oldDpi == dpi;
     for (int i = 0; i < n; ++i) {
         const auto& item = scene.items[start + i];
-        HICON icon{};
-        if (item.app >= 256) {
-            auto [it, inserted] = icons.try_emplace(item.app);
-            if (inserted) it->second = catalog.icon(item.app, std::lround(60 * dpi));
-            icon = it->second;
-        }
         wchar_t label[64]{};
         std::memcpy(label, item.label, sizeof(item.label));
-        tiles.push_back({item.app, label, item.count, (item.flags & 2) != 0, icon});
+        tiles.push_back({item.app, label, item.count, (item.flags & 2) != 0});
         keep = keep && art.tiles[i].app == item.app;
     }
     art.tiles = std::move(tiles);
+    refreshIcons();
     if (!keep) {
         art.emphasis.assign(n + 1, 0);
         art.hovered = art.pressed = -1;
         art.focused = std::min(art.focused, n);
     }
-    const auto w = std::lround((92 + 62 * n) * dpi);
-    const auto x = work.left + (available - w) / 2;
-    const auto y = work.bottom - std::lround(12 * dpi);
     g.area = work;
     g.dock = true;
     g.scale = dpi;
     g.radiusDip = 27;
-    g.panel = {x, y - std::lround(80 * dpi), x + w, y};
+    g.panel = placement.panel;
 }
 
 bool Bar::draw()
 {
     RECT rect{};
     if (!GetWindowRect(input, &rect) || !IsWindowVisible(input) || IsIconic(input)) return false;
-    const SIZE next{rect.right - rect.left, std::lround(154 * dpi)};
+    const SIZE next{rect.right - rect.left, layout::overlayHeight(dpi)};
     if (!bitmap || next.cx != size.cx || next.cy != size.cy) {
         BITMAPINFO info{};
         auto& h = info.bmiHeader;
@@ -227,6 +241,8 @@ bool Bar::show()
 
 void Bar::hide()
 {
+    icons.update({}, 1, GetTickCount64());
+    for (auto& tile : art.tiles) tile.icon = {};
     KillTimer(input, motion);
     animating = false;
     menu.close();
@@ -256,26 +272,15 @@ void Bar::status(bool live, bool frost, const wchar_t* message)
 
 int Bar::hit(LPARAM l) const
 {
-    const float x = GET_X_LPARAM(l) / dpi, y = GET_Y_LPARAM(l) / dpi;
-    if (x < 10 || x > 82 + 62 * count() || y < 0 || y >= 78) return -1;
-    return std::clamp(int((x - 16) / 62), 0, count());
+    return layout::hit({GET_X_LPARAM(l), GET_Y_LPARAM(l)}, count(), dpi);
 }
 
 void Bar::animate()
 {
     const auto now = GetTickCount64();
-    const float step = reduced ? 1.f : 1.f - std::exp(-float(now - frame) / 48.f);
-    frame = now;
-    bool moving = false;
     const int hot = art.hovered >= 0 ? art.hovered : art.focused;
-    for (int i = 0; i < int(art.emphasis.size()); ++i) {
-        const int dist = std::abs(i - hot);
-        const float goal = hot < 0 ? 0.f : dist == 0 ? 1.f : dist == 1 ? 0.22f : 0.f;
-        auto& value = art.emphasis[i];
-        value += (goal - value) * step;
-        if (std::abs(value - goal) < .01f) value = goal;
-        else moving = true;
-    }
+    const bool moving = layout::advance(art.emphasis, hot, double(now - frame), reduced);
+    frame = now;
     draw();
     if (!moving && animating) {
         KillTimer(input, motion);
@@ -317,8 +322,8 @@ void Bar::edit(uint32_t code)
 
 void Bar::page(int direction)
 {
-    int next = start + direction * slots;
-    if (next < 0 || next >= int(scene.count) || art.pressed >= 0) return;
+    const int next = layout::pageStart(start, slots, int(scene.count), direction);
+    if (next == start || art.pressed >= 0) return;
     start = next;
     PostMessageW(input, relayout, 0, 0);
 }
@@ -329,11 +334,10 @@ void Bar::popup(std::vector<Row> rows, int index)
     GetWindowRect(input, &rect);
     MONITORINFO info{sizeof(info)};
     if (!GetMonitorInfoW(MonitorFromWindow(input, MONITOR_DEFAULTTOPRIMARY), &info)) return;
-    const auto x = index == count() ? rect.right - std::lround(40 * dpi) :
-                                       rect.left + std::lround((47 + index * 62) * dpi);
+    const auto anchor = layout::menuAnchor(rect, index, count(), dpi);
     menu.anchor = index;
     target(-1, -1);
-    menu.show(std::move(rows), x, rect.top - std::lround(16 * dpi), info.rcWork, dpi);
+    menu.show(std::move(rows), anchor.x, anchor.y, info.rcWork, dpi);
 }
 
 void Bar::settings()
@@ -417,8 +421,12 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l)
             SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return 0;
     case WM_DESTROY:
+        icons.stop();
         if (tray) notify(NIM_DELETE);
         break;
+    case IconCache::ready:
+        if (IsWindowVisible(input) && !IsIconic(input) && refreshIcons()) draw();
+        return 0;
     case WM_TIMER:
         if (w == motion) { if (animating) animate(); return 0; }
         break;

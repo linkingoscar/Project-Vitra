@@ -1,11 +1,10 @@
 #pragma once
 #include "art.h"
 #include "catalog.h"
+#include "icons.h"
 #include "menu.h"
 #include "geometry.h"
 #include "host.h"
-
-#include <map>
 
 namespace vitra::dock {
 
@@ -33,7 +32,7 @@ private:
     Catalog catalog;
     VgDockScene scene{};
     VgDockInventory last{sizeof(VgDockInventory), VG_DOCK_VERSION};
-    std::map<uint64_t, HICON> icons;
+    IconCache icons;
     Art art;
     int start{}, slots{1};
     float dpi{1.f};
@@ -51,6 +50,7 @@ private:
     bool pinned(uint64_t app) const;
     void notify(DWORD action);
     void scan();
+    bool refreshIcons();
     void edit(uint32_t code);
     void page(int direction);
     void choose(int index, bool context);

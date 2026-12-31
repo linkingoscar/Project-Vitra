@@ -1,0 +1,35 @@
+{
+  "repository": "https://github.com/wynter-yaxley/atrium-desktop",
+  "commit": "8fda9ca385d057d7ec5875beffcb4621e05ae43d",
+  "license": "MIT",
+  "shared_license": {
+    "source": "atrium/LICENSE",
+    "policy": "Both revisions carry byte-identical notices. Embed one copy as RCDATA 102 in each executable and include it as Atrium-LICENSE.txt in each portable archive."
+  },
+  "blobs": {
+    "LICENSE": "17daab204faeafb45e6898bdaea343b18b82d1c3",
+    "native/core/bar_edge.h": "86bcccf852aa4080b263c29b1c9020ff40c98b14",
+    "native/core/icon_image.h": "a1941bbd2b6a825d83be1c96da0fd970abc8d2fc",
+    "native/core/shell/app_icon_cache.h": "48f5501bbdc72df4fa509b4a556cce7d4bcbef0e"
+  },
+  "shared_blobs": {
+    "native/core/motion.h": {
+      "source": "atrium/native/core/motion.h",
+      "blob": "1a2aa3f4f2cb20a9fd3ea112a9e5fb2bee276097"
+    }
+  },
+  "adaptations": {
+    "native/core/shell/task_model_windows.cpp": {
+      "blob": "fc6fa34cd57839c25878d31804ef66b3ed3b11ba",
+      "target": "native/dock/catalog.cpp",
+      "functions": ["PackagedAumid", "StoreAumid", "ReadWindowAppIdentity", "HostedUwpAumid", "ComputeTaskWinInfo"],
+      "scope": "Read-only application ID lookup, hosted window resolution and identity precedence."
+    },
+    "native/core/shell/task_rules.h": {
+      "blob": "e6f1377562b357c5bf4a0f616e6e78c63493483f",
+      "target": "native/dock/catalog.cpp",
+      "functions": ["SelectActivationTarget"],
+      "scope": "Choose an enabled popup for activation when its owner is disabled."
+    }
+  }
+}

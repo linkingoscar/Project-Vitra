@@ -1,0 +1,95 @@
+// Fixed synthetic hover workload. The runner only prints aggregate timings.
+#include "art.h"
+#include "catalog.h"
+#include "icons.h"
+#include "layout.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <objidl.h>
+
+using std::max;
+using std::min;
+#include <gdiplus.h>
+
+using Clock = std::chrono::steady_clock;
+using namespace vitra::dock;
+constexpr int frames = 96, apps = 4, scans = 20;
+constexpr int width = 425, height = 193;
+std::atomic<int> decodes{};
+
+double micros(Clock::time_point start)
+{
+    return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+}
+
+int exercise()
+{
+    IconCache cache([](const IconSource&, int size) {
+        ++decodes;
+        return decodeIcon(LoadIconW(nullptr, IDI_APPLICATION), size);
+    });
+    cache.start(nullptr);
+    std::vector<IconSource> sources;
+    for (unsigned i = 0; i < apps; ++i) sources.push_back({256 + i, i + 1, nullptr, 0});
+    const auto startDecode = Clock::now();
+    do {
+        cache.update(sources, 75, GetTickCount64());
+        if (micros(startDecode) > 5000000) return 1;
+        if (cache.busy()) Sleep(1);
+    } while (cache.busy());
+    if (decodes != apps || cache.bytes() != size_t(apps) * 75 * 75 * 4) return 1;
+    std::printf("Dock profile cold decodes=%d cached_bytes=%zu\n", decodes.load(), cache.bytes());
+    Art art;
+    for (const auto& src : sources)
+        art.tiles.push_back({src.app, L"Vitra", 1, false, cache.find(src.app)});
+    art.emphasis.resize(apps + 1);
+    std::vector<uint32_t> pixels(width * height);
+    std::vector<double> times;
+    DWORD handles{};
+    for (int i = -8; i < frames; ++i) {
+        if (i == 0) handles = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        const auto time = Clock::now();
+        art.hovered = ((i + frames) / 12) % apps;
+        layout::advance(art.emphasis, art.hovered, 16, false);
+        std::fill(pixels.begin(), pixels.end(), 0u);
+        paintArt(pixels.data(), width, height, 1.25f, art);
+        if (i >= 0) times.push_back(micros(time));
+        if (i % 12 == 0) cache.update(sources, 75, GetTickCount64());
+    }
+    if (cache.busy() || decodes != apps ||
+        GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) > handles + 1) return 1;
+    // A broken GDI+ view could silently draw the placeholder on every hit.
+    // Repaint the same frame with only the first tile's pixels removed.
+    std::vector<uint32_t> fallback(width * height);
+    art.tiles.front().icon = {};
+    paintArt(fallback.data(), width, height, 1.25f, art);
+    if (pixels == fallback) {
+        std::fputs("Cached icon did not replace the fallback tile\n", stderr);
+        return 1;
+    }
+    std::puts("Dock profile warm decodes=0");
+    std::sort(times.begin(), times.end());
+    std::printf("Dock profile hover frames=%d p50_us=%.1f p95_us=%.1f dynamic_draws=%d\n",
+                frames, times[frames/2], times[(frames * 95 - 1) / 100], frames * apps);
+    Catalog catalog;
+    catalog.scan();
+    const auto start = Clock::now();
+    for (int i = 0; i < scans; ++i) catalog.scan();
+    std::printf("Dock profile scans=%d mean_us=%.1f\n", scans, micros(start) / scans);
+    return 0;
+}
+
+int main()
+{
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    Gdiplus::GdiplusStartupInput options;
+    ULONG_PTR token{};
+    if (Gdiplus::GdiplusStartup(&token, &options, nullptr) != Gdiplus::Ok) return 1;
+    const int result = exercise();
+    Gdiplus::GdiplusShutdown(token);
+    CoUninitialize();
+    return result;
+}
