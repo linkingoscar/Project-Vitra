@@ -284,9 +284,18 @@ uint64_t builtinId(const std::wstring& source)
 
 Launcher::~Launcher()
 {
-    icons.stop();
+    stop();
     if (window) DestroyWindow(window);
     if (font) DeleteObject(font);
+}
+
+void Launcher::stop()
+{
+#if defined(VITRA_L_STACKS)
+    stackPanel.cancel(window);
+    stackPanel.reader.reset();
+#endif
+    icons.stop();
 }
 
 bool Launcher::create(HWND parent, std::filesystem::path profile)
@@ -324,6 +333,9 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
         launcher::Grid{std::clamp((width - px(32)) / px(116), 3, 6),
                        std::clamp((height - px(top + bottom)) / px(94), 1, 4)};
     iconSize = px(page == Page::Search ? 34 : 48);
+#if defined(VITRA_L_STACKS)
+    defaultGrid = grid;
+#endif
     refreshing = true;
     for (int id = queryId; id < firstTile + maxTiles; ++id) {
         if (id > nextId && id < firstTile) continue;
@@ -386,6 +398,9 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
 void Launcher::close(bool refocus)
 {
     if (!window || !search || refreshing) return;
+#if defined(VITRA_L_STACKS)
+    stackPanel.cancel(window);
+#endif
     refreshing = true;
     if (visible()) ShowWindow(window, SW_HIDE);
     icons.update({}, 1, GetTickCount64());
@@ -504,6 +519,9 @@ void Launcher::update(std::vector<AppEntry> entries)
 
 void Launcher::rebuild()
 {
+#if defined(VITRA_L_STACKS)
+    stackPanel.cancel(window);
+#endif
     message.clear();
     serial += items.size() + 1;
     items.clear();
@@ -513,12 +531,18 @@ void Launcher::rebuild()
             for (const auto& path : library.folders)
                 items.push_back({std::filesystem::path(path).filename().native(), path});
             folders = items.size();
+#if defined(VITRA_L_STACKS)
+        } else if (!stackPanel.begin(window, trail.front(), trail.back(), items)) {
+            message = L"暂时无法读取，请刷新或返回上层";
+        }
+#else
         } else if (auto group = folderEntries(trail.back())) {
             folders = group->folders.size();
             items = std::move(group->folders);
             items.insert(items.end(), group->files.begin(), group->files.end());
             if (group->truncated) message = L"仅显示部分项目";
         } else message = L"无法读取此本地文件夹";
+#endif
     } else if (page == Page::Recent) {
         for (const auto& key : library.recent) {
             const auto entry = std::find_if(catalog.begin(), catalog.end(), [&](const AppEntry& app) {
@@ -547,6 +571,14 @@ void Launcher::display(int index)
 {
     const int count = int(results.size());
     current = std::clamp(index, 0, std::max(0, count - 1));
+#if defined(VITRA_L_STACKS)
+    grid = defaultGrid;
+    if (page == Page::Folders) {
+        const RECT viewport{px(16), px(top), width - px(16), height - px(bottom)};
+        if (const auto rows = stackPanel.arrange(window, owner, font, viewport, scale, current, items, results))
+            grid = {1, rows};
+    }
+#endif
     const int first = current / grid.capacity() * grid.capacity();
     const int cellWidth = (width - px(32)) / grid.columns, cellHeight = (height - px(top + bottom)) / grid.rows;
     const auto focus = GetFocus();
@@ -566,6 +598,17 @@ void Launcher::display(int index)
             if (!system || source.style == IconSource::Style::Pack) sources.push_back(std::move(source));
         }
         SetWindowTextW(child, item.label.c_str());
+#if defined(VITRA_L_STACKS)
+        if (stackPanel.placement) {
+            stackPanel.place(window, child, i);
+            InvalidateRect(child, nullptr, FALSE);
+            continue;
+        }
+        if (stackPanel.shaped[i]) {
+            SetWindowRgn(child, nullptr, FALSE);
+            stackPanel.shaped[i] = false;
+        }
+#endif
         SetWindowPos(child, nullptr, px(16) + i % grid.columns * cellWidth, px(top) + i / grid.columns * cellHeight,
                      cellWidth, cellHeight, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         InvalidateRect(child, nullptr, FALSE);
@@ -624,6 +667,11 @@ void Launcher::paint(HDC dc) const
     if (info.empty()) {
         if (page == Page::Folders) {
             if (trail.empty()) info = results.empty() ? L"仅保存在本机" : items[results[current]].source;
+#if defined(VITRA_L_STACKS)
+            else if (stackPanel.pending) info = L"正在核对所选项目…";
+            else if (stackPanel.view.request) info = L"读取中 · " + std::to_wstring(items.size()) + L" 项";
+            else if (!results.empty()) info = L"文件只定位 · " + items[results[current]].label;
+#endif
             else info = L"文件在资源管理器定位  ·  " + trail.back();
         } else if (loading) info = L"正在读取本机应用…";
         else if (page == Page::Recent) info = L"仅记录从琉境启动的应用，最多 16 条";
@@ -661,6 +709,46 @@ void Launcher::draw(const DRAWITEMSTRUCT& item) const
     const bool active = (item.itemState & (ODS_FOCUS | ODS_SELECTED)) || (tile && index == current);
     const bool down = (item.itemState & ODS_SELECTED) != 0;
     const auto fill = down ? c.press : active ? c.selection : c.card;
+#if defined(VITRA_L_STACKS)
+    if (tile && stackPanel.placement) {
+        const auto& cell = stackPanel.cells[offset];
+        const auto& label = cell.label;
+        Tile image;
+        image.app = stackPanel.view.folder(results[index]) ? 1 : 3;
+        const auto& entry = items[results[index]];
+        using namespace visuals;
+        {
+            Graphics g(dc);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            const float cx = (label.left + label.right) * .5f;
+            const float cy = (label.top + label.bottom) * .5f;
+            g.TranslateTransform(cx, cy);
+            g.RotateTransform(cell.angle * 57.29578f);
+            g.TranslateTransform(-cx, -cy);
+            RectF bounds(float(label.left) + 1, float(label.top) + 1,
+                         float(label.right - label.left) - 2, float(label.bottom - label.top) - 2);
+            box(g, bounds, float(px(12)), brush(fill), brush(fill));
+            if (active || c.contrast) edge(g, bounds, float(px(12)), brush(c.accent), scale);
+            const auto pad = float(px(8));
+            bounds.Inflate(-pad, 0.f);
+            if (!stackPanel.placement->placement.fan) {
+                const float gap = cell.icon.right + pad - bounds.X;
+                bounds.X += gap;
+                bounds.Width -= gap;
+            }
+            StringFormat format;
+            format.SetFormatFlags(StringFormatFlagsNoWrap);
+            format.SetTrimming(StringTrimmingEllipsisCharacter);
+            format.SetLineAlignment(StringAlignmentCenter);
+            Font face(dc, font);
+            SolidBrush ink(brush(active && c.contrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : c.text));
+            g.DrawString(entry.label.c_str(), -1, &face, bounds, &format, &ink);
+        }
+        paintGlyph(dc, cell.icon, image);
+        RestoreDC(dc, saved);
+        return;
+    }
+#endif
     if (active || !tile) {
         using namespace visuals;
         Graphics g(dc);
@@ -680,6 +768,9 @@ void Launcher::draw(const DRAWITEMSTRUCT& item) const
         const int y = (r.bottom - iconSize - (list ? 0 : px(24))) / 2;
         Tile image;
         image.app = page == Page::Folders ? (record < folders ? 1 : 3) : builtinId(entry.source);
+#if defined(VITRA_L_STACKS)
+        if (stackPanel.view.snapshot) image.app = stackPanel.view.folder(record) ? 1 : 3;
+#endif
         if (page != Page::Folders) image.icon = icons.find(image.app ? image.app : uint64_t(16 + offset));
         paintGlyph(dc, {x, y, x + iconSize, y + iconSize}, image);
         if (list) { r.left = x + iconSize + px(15); flags = DT_LEFT; }
@@ -704,7 +795,20 @@ void Launcher::choose(int index)
         choice = item;
         SendMessageW(owner, selected, 0, 0);
         choice.reset();
-    } else if (record < folders) {
+#if defined(VITRA_L_STACKS)
+    } else if (!trail.empty()) {
+        if (current != index) display(index);
+        if (stackPanel.pending) return;
+        if (!stackPanel.verify(window, item, stackPanel.view.folder(record)))
+            message = L"暂时无法核对，请稍后重试";
+        InvalidateRect(window, nullptr, FALSE);
+#endif
+    } else enterStack(item, record < folders);
+}
+
+void Launcher::enterStack(const AppEntry& item, bool folder)
+{
+    if (folder) {
         trail.push_back(item.source);
         refreshing = true;
         SetWindowTextW(search, L"");
@@ -718,6 +822,63 @@ void Launcher::choose(int index)
             MessageBoxW(owner, L"此文件已变动或无法在资源管理器中定位。", L"琉境 · 文件夹堆栈", MB_ICONINFORMATION);
     }
 }
+
+#if defined(VITRA_L_STACKS)
+void Launcher::readStack()
+{
+    using Result = launcher::StackPanel::View::Result;
+    auto& state = stackPanel;
+    if (!visible() || page != Page::Folders || trail.empty() || refreshing || modal || composing) return;
+    if (state.view.request) {
+        if (auto batch = state.reader->take(state.view.request)) {
+            const auto error = batch->error;
+            const auto previous = results.empty() ? std::wstring{} : items[results[current]].source;
+            const auto focus = GetFocus();
+            const bool tile = focus && IsChild(window, focus) && GetDlgCtrlID(focus) >= firstTile;
+            if (auto pressed = GetCapture(); pressed && IsChild(window, pressed) && GetDlgCtrlID(pressed) >= firstTile)
+                SendMessageW(pressed, WM_CANCELMODE, 0, 0);
+            const auto result = state.view.accept(std::move(*batch), stack::Reader::batchSize, items);
+            if (result == Result::Stale) return;
+            if (result == Result::Failed || result == Result::Invalid || result == Result::Limited) {
+                state.reader->cancel();
+                state.pending.reset();
+                message = result == Result::Limited ? L"已显示前 8,192 项" : state.error(error);
+            } else message.clear();
+            filter();
+            if (!previous.empty()) {
+                const auto it = std::find_if(results.begin(), results.end(),
+                    [&](size_t i) { return items[i].source == previous; });
+                if (it != results.end()) {
+                    display(int(it - results.begin()));
+                    if (tile) SetFocus(GetDlgItem(window, firstTile + current % grid.capacity()));
+                }
+            }
+        }
+    }
+    if (state.pending && state.ready()) {
+        const auto selection = std::exchange(state.pending, std::nullopt);
+        bool valid = false;
+        try {
+            valid = state.check.get();
+        } catch (...) {
+            // No invocation if the worker could not validate the directory.
+        }
+        if (state.view.snapshot && selection->request == state.view.snapshot->request &&
+            !results.empty() && selection->item.source == items[results[current]].source) {
+            if (!valid) {
+                state.cancel(window);
+                items.clear();
+                message = state.error(stack::Error::Changed);
+                filter();
+                return;
+            }
+            enterStack(selection->item, selection->folder);
+            return;
+        }
+    }
+    if (!state.view.request && !state.pending) KillTimer(window, state.timer);
+}
+#endif
 
 void Launcher::pageBy(int delta)
 {
@@ -812,13 +973,17 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
         return true;
     }
     if (w == VK_NEXT || w == VK_PRIOR) { pageBy(w == VK_NEXT ? 1 : -1); return true; }
-    if (w == VK_BACK && child != search && page == Page::Folders && !trail.empty()) {
+    if (w == VK_BACK && (child != search || !GetWindowTextLengthW(search)) &&
+        page == Page::Folders && !trail.empty()) {
         command(primaryId);
         return true;
     }
     if (w < VK_LEFT || w > VK_DOWN || results.empty()) return false;
     if (child == search && (w == VK_LEFT || w == VK_RIGHT) && GetWindowTextLengthW(search)) return false;
     if (child != search && id < firstTile) return false;
+#if defined(VITRA_L_STACKS)
+    if (stackPanel.bottomUp && (w == VK_UP || w == VK_DOWN)) w = w == VK_UP ? VK_DOWN : VK_UP;
+#endif
     const int next = grid.move(current, int(results.size()), (w == VK_RIGHT) - (w == VK_LEFT),
                                 (w == VK_DOWN) - (w == VK_UP));
     if (next != current || reselect) {
@@ -880,7 +1045,15 @@ LRESULT CALLBACK Launcher::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         if (const auto steps = p.wheel / WHEEL_DELTA) p.pageBy(-steps);
         p.wheel %= WHEEL_DELTA;
         return 0;
+#if defined(VITRA_L_STACKS)
+    case WM_TIMER:
+        if (w == launcher::StackPanel::timer) p.readStack();
+        return 0;
+#endif
     case WM_COMMAND:
+#if defined(VITRA_L_STACKS)
+        if (LOWORD(w) == queryId && HIWORD(w) == EN_CHANGE) p.stackPanel.pending.reset();
+#endif
         if (!p.visible() || p.refreshing || p.modal) return 0;
         if (LOWORD(w) == queryId && HIWORD(w) == EN_CHANGE && !p.composing) p.filter();
         else if (HIWORD(w) == BN_CLICKED && l && GetDlgItem(hwnd, LOWORD(w)) == reinterpret_cast<HWND>(l))
