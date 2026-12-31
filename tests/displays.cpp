@@ -1,6 +1,8 @@
 #include "displays.h"
 #include "profile_directory.h"
+#include "reliability/display_paths.h"
 #include "vitra_preferences.h"
+#include <array>
 #include <cstring>
 #include <cstdio>
 #include <stdexcept>
@@ -8,12 +10,25 @@
 namespace {
 using namespace vitra::dock;
 bool attachSecond{true}, attachThird{};
+bool swapPrimary{}, duplicate{}, clone{}, firstOnline{true};
 uint64_t firstKey{}, saved{};
+DisplayPath path(UINT target, uint64_t key)
+{
+    return {{9, -2}, target, key, 0x12345678}; // intentionally identical models
+}
 std::vector<Screen> topology()
 {
-    std::vector<Screen> result{{HMONITOR(1), 100, true, L"A"}};
-    if (attachSecond) result.push_back({HMONITOR(2), firstKey, false, L"B"});
-    if (attachThird) result.push_back({HMONITOR(3), firstKey + 1, false, L"C"});
+    std::vector<Screen> result;
+    if (firstOnline) result.push_back({HMONITOR(1), 100, !swapPrimary, L"A",
+        {0,0,3840,2160}, {0,0,3840,2080}, 192, {path(1, 100)}});
+    if (attachSecond) {
+        result.push_back({HMONITOR(2), firstKey, swapPrimary, L"B",
+            {-1920,0,0,1080}, {-1920,0,0,1040}, 120, {path(2, firstKey)}});
+        if (clone) result.back().paths.push_back(path(4, firstKey + 2));
+        if (duplicate) result.push_back({HMONITOR(4), firstKey, false, L"D"});
+    }
+    if (attachThird) result.push_back({HMONITOR(3), firstKey + 1, false, L"C", {}, {}, 96,
+                                      {path(3, firstKey + 1)}});
     return result;
 }
 
@@ -44,6 +59,53 @@ void require(bool ok, const char* what)
     if (!ok) throw std::runtime_error(what);
 }
 
+void identities()
+{
+    DISPLAYCONFIG_PATH_INFO route{};
+    std::array<DISPLAYCONFIG_MODE_INFO, 1> modes{};
+    auto& mode = modes.front();
+    mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+    mode.sourceMode.position = {-1920, 0};
+    require(sourcePosition(route, modes) && sourcePosition(route, modes)->x == -1920, "negative source");
+    route.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    require(!sourcePosition(route, modes), "missing source index");
+    route.sourceInfo.modeInfoIdx = 0;
+    mode.adapterId.HighPart = 1;
+    require(!sourcePosition(route, modes), "different source adapter");
+    mode.adapterId.HighPart = 0;
+    mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+    require(!sourcePosition(route, modes), "target misread as source");
+
+    const auto history = topology();
+    auto now = history;
+    const auto scan = identifyDisplays(19, now, history);
+    require(scan.revision == 19 && scan.matches[1].screen.dpi == 120 &&
+            scan.matches[1].screen.work.left == -1920 && scan.resolve(100, firstKey) == HMONITOR(2),
+            "unique paths on identical models");
+    now[1].paths[0].target = 1;
+    require(!identifyDisplays(20, now).resolve(100, firstKey), "duplicate target");
+    now[1].paths[0].adapter.HighPart = 2;
+    require(identifyDisplays(21, now).resolve(100, firstKey) == HMONITOR(2), "LUID high part ignored");
+    now[1].key = now[1].paths[0].interfaceKey = firstKey + 10;
+    const auto drift = identifyDisplays(22, now, history);
+    require(drift.matches[1].identity == ScreenIdentity::Rebind && !drift.resolve(100, now[1].key) &&
+            drift.matches[1].candidates == std::vector<uint64_t>{100, firstKey},
+            "same-model replug selected a historical profile");
+    now[1].key = firstKey;
+    require(!identifyDisplays(23, now, history).resolve(100, firstKey), "conflicting interface accepted");
+    now = history;
+    now[1].paths[0].model++;
+    require(!identifyDisplays(24, now, history).resolve(100, firstKey), "reused port with new model");
+    now[1].incomplete = true;
+    require(!identifyDisplays(25, now).resolve(100, firstKey), "incomplete scan");
+    now = history;
+    now[1].primary = true;
+    require(!resolveScreen(now, 0, 0), "multiple primaries");
+    now[1].key = 100;
+    require(!resolveScreen(now, 100, 0) && !resolveScreen(now, 0, 100), "duplicate key selected");
+    std::puts("Dock identities: LUID, source bounds, identical models, profile isolation and interface drift passed");
+}
+
 int fixture(HWND input)
 {
     int count{};
@@ -64,6 +126,7 @@ int fixture(HWND input)
     screens.ready();
     if (!third) SetPropW(owner, L"FixtureChild", input);
     bool confirmed{};
+    LONG lastReceipt{};
     while (screens.connected()) {
         if (!third && GetPropW(owner, L"CrashChild")) return 5;
         if (!third && GetPropW(owner, L"UserExit") == input) return 0;
@@ -84,12 +147,17 @@ int fixture(HWND input)
             // Deliberately ignore wake-ups and hold the acknowledgement, as
             // when the UI cannot finish disposing of a previous frame.
             if (!third && GetPropW(owner, L"BlockChild")) {
+                if (lastReceipt && lastReceipt != round && GetPropW(owner, L"SendStale")) {
+                    screens.acknowledge(lastReceipt);
+                    SetPropW(owner, L"SentStale", input);
+                }
                 if (InterlockedCompareExchange(screens.cancellation(), 0, 0) == round)
                     SetPropW(owner, L"StopVisible", input);
                 Sleep(20);
                 continue;
             }
             screens.acknowledge(round);
+            lastReceipt = round;
             confirmed = true;
         } else if (!third && confirmed) {
             SetPropW(owner, L"ReleasedAfterStop", input);
@@ -107,9 +175,14 @@ void exercise(HWND input)
     require(std::filesystem::create_directory(root) && SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()),
             "isolate profile");
     firstKey = uint64_t(GetCurrentProcessId()) << 32;
+    identities();
     vg_register_preferences(preferences);
     Displays displays(topology);
-    require(displays.start(input) && displays.configure(), "enable group");
+    require(displays.start(input), "start coordinator");
+    swapPrimary = duplicate = true;
+    require(!displays.configure() && !saved, "ambiguous primary persisted");
+    swapPrimary = duplicate = false;
+    require(displays.configure() && saved == 100, "enable group");
     const auto wait = [&](auto done, const char* what) {
         const auto until = GetTickCount64() + 7000;
         for (;;) {
@@ -145,13 +218,19 @@ void exercise(HWND input)
                                 GetPropW(input, L"StopVisible") == child; }, "stalled child not identified");
     RemovePropW(input, L"BlockChild");
     wait([](auto& s) { return s.stopped == 2 && !s.timeout; }, "late confirmation");
-    displays.present(false);
-    SetPropW(input, L"BlockChild", input);
-    displays.present(true);
-    require(displays.poll(true).stopped == 1, "stale confirmation reused");
+    // F4 is already over two seconds old. A late join starts its own timeout.
     attachThird = true;
     displays.refresh(true);
-    wait([](auto& s) { return s.total == 3 && s.stopped == 2 && s.pending == L"B"; }, "new child missed presentation");
+    const auto joined = displays.poll(true, false);
+    require(joined.total == 3 && joined.pending == L"C" && !joined.timeout, "new screen inherited old timeout");
+    wait([](auto& s) { return s.stopped == 3; }, "new screen failed to stop");
+    displays.present(false);
+    SetPropW(input, L"BlockChild", input);
+    SetPropW(input, L"SendStale", input);
+    displays.present(true);
+    wait([&](auto& s) { return GetPropW(input, L"SentStale") == child && s.total == 3 &&
+                               s.stopped == 2 && s.pending == L"B"; }, "stale receipt accepted");
+    RemovePropW(input, L"SendStale");
     RemovePropW(input, L"BlockChild");
     wait([](auto& s) { return s.stopped == 3; }, "presentation not confirmed on all screens");
     // Disable and immediately re-enable while the old B still holds its mutex.
@@ -181,6 +260,31 @@ void exercise(HWND input)
     attachSecond = true;
     displays.refresh(true);
     wait([](auto& s) { return s.stopped == 3; }, "replug did not restore a dismissed Dock");
+    swapPrimary = true;
+    displays.refresh(true);
+    require(displays.screen() == HMONITOR(1) && displays.poll(true).stopped == 3, "primary swap moved home");
+    firstOnline = false;
+    displays.refresh(true);
+    require(displays.screen() == HMONITOR(2), "offline home fallback");
+    wait([](auto& s) { return s.total == 2 && s.stopped == 2; }, "two instances on fallback screen");
+    firstOnline = true;
+    swapPrimary = false;
+    displays.refresh(true);
+    wait([](auto& s) { return s.stopped == 3; }, "home return");
+    for (bool* conflict : {&duplicate, &clone}) {
+        *conflict = true;
+        displays.refresh(true);
+        const auto& scan = displays.topology();
+        require(!scan.resolve(100, firstKey) && scan.matches[1].identity ==
+                (duplicate ? ScreenIdentity::Collision : ScreenIdentity::Clone), "conflict not isolated");
+        wait([](auto& s) { return s.total == 2 && s.stopped == 2; }, "conflicting satellite not retired");
+        displays.refresh(true);
+        require(displays.poll(true).total == 2 && saved == 100, "rescan relaunched conflict or changed profile");
+        *conflict = false;
+        displays.refresh(true);
+        wait([](auto& s) { return s.stopped == 3; }, "resolved satellite missed F4");
+    }
+    std::puts("Dock processes: stale receipt injection, late join, primary migration, duplicate and clone isolation passed");
     std::puts("Dock processes: rapid F4 stop latch, local detach and explicit exit passed");
     require(displays.configure(), "disable group");
     wait([](auto& s) { return s.total == 1; }, "children not reaped");
