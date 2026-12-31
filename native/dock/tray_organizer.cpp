@@ -40,6 +40,7 @@ struct TrayOrganizer::Job {
     std::atomic_bool cancelled{}, done{};
     std::vector<TrayButton> result;
     uint32_t ticket{};
+    bool invoking{};
 };
 
 TrayOrganizer::TrayOrganizer(TrayProbe read) : probe(read)
@@ -63,6 +64,13 @@ void TrayOrganizer::beforePopup(const std::vector<Row>& rows)
     for (const auto& row : rows)
         if (row.action == Action::Tray && row.value && (row.value >> 32) == generation) return;
     cancel();
+}
+
+void TrayOrganizer::menuClosed()
+{
+    // Losing focus closes the popup without a selection or Escape. Release
+    // transient names, but allow a command explicitly chosen to finish.
+    if (system || (request && (!request->invoking || request->done))) cancel();
 }
 
 Row TrayOrganizer::link(std::wstring label, uint32_t command, uint32_t id) const
@@ -134,6 +142,7 @@ bool TrayOrganizer::start(HWND owner, const TrayButton* target)
 {
     auto job = std::make_shared<Job>();
     job->ticket = generation;
+    job->invoking = target != nullptr;
     if (busy.test_and_set()) return false;
     try {
         std::thread([job, owner, read = probe, selected = target ? std::optional(*target) : std::nullopt] {
@@ -145,7 +154,7 @@ bool TrayOrganizer::start(HWND owner, const TrayButton* target)
             job->done = true;
             busy.clear();
             DWORD pid{};
-            if (!selected && !job->cancelled && GetWindowThreadProcessId(owner, &pid) &&
+            if (!job->cancelled && GetWindowThreadProcessId(owner, &pid) &&
                 pid == GetCurrentProcessId()) PostMessageW(owner, ready, job->ticket, 0);
         }).detach();
     } catch (...) {
@@ -159,6 +168,10 @@ bool TrayOrganizer::start(HWND owner, const TrayButton* target)
 std::vector<Row> TrayOrganizer::complete(WPARAM ticket)
 {
     if (!request || request->ticket != ticket || ticket != generation || !request->done) return {};
+    if (request->invoking) {
+        request.reset();
+        return {};
+    }
     buttons = std::move(request->result);
     request.reset();
     ++generation;

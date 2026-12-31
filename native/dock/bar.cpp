@@ -169,6 +169,7 @@ bool Bar::sync(bool poll)
 {
     if (dialog || art.pressed >= 0 || IsWindowVisible(menu.window)) return false;
     if (poll) {
+        organizer.menuClosed();
         const auto now = GetTickCount64();
         if (pending && now > pending->expires) {
             if (pending->foreground == GetForegroundWindow()) notice(L"窗口列表已变化，请重试");
@@ -579,6 +580,7 @@ void Bar::perform(Row row)
     case Action::Pin: edit(0x100 + uint32_t(row.value)); break;
     case Action::Settings: settings(); break;
     case Action::Tray: {
+        menu.chosen = {};
         auto rows = organizer.select(input, row.value);
         if (!rows.empty()) popup(std::move(rows), count());
         break;

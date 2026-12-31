@@ -6,6 +6,9 @@
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#ifdef VITRA_WGC_DAMAGE
+#include <winrt/Windows.Foundation.Metadata.h>
+#endif
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <windows.graphics.capture.interop.h>
@@ -45,6 +48,11 @@ struct Reports {
     {
 #ifdef VITRA_WGC_DAMAGE
         try {
+            using winrt::Windows::Foundation::Metadata::ApiInformation;
+            constexpr auto frame = L"Windows.Graphics.Capture.Direct3D11CaptureFrame";
+            if (!ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession", L"DirtyRegionMode") ||
+                !ApiInformation::IsPropertyPresent(frame, L"DirtyRegionMode") ||
+                !ApiInformation::IsPropertyPresent(frame, L"DirtyRegions")) return;
             session.DirtyRegionMode(capture::GraphicsCaptureDirtyRegionMode::ReportOnly);
             enabled = true;
         } catch (const winrt::hresult_error&) {}

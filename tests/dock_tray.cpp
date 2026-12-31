@@ -237,9 +237,17 @@ void organize(HWND owner)
     choose(L"返回 Vitra");
     read();
     require(rows.front().text.ends_with(L"Example Two"), "refresh forgot session order");
+    const auto stale = rows.front().value;
+    tray.menuClosed();
+    require(tray.select(owner, stale).empty(), "a closed menu retained its system items");
+    rows = tray.select(owner, 0);
+    read();
     choose(L"Example Two");
     const auto run = choose(L"运行系统托盘项");
-    waitFor([] { return launches == 1; }, "explicit selection did not invoke its exact item");
+    MSG done{};
+    waitFor([&] { return PeekMessageW(&done, owner, TrayOrganizer::ready, TrayOrganizer::ready, PM_REMOVE); },
+            "no completion for explicit selection");
+    require(tray.complete(done.wParam).empty() && launches == 1, "did not invoke exact item once");
     require(tray.select(owner, run).empty(), "accepted stale tray command");
     // This is a synthetic provider. No real shell query, settings or UIA action.
     unavailable = true;
@@ -250,7 +258,7 @@ void organize(HWND owner)
     choose(L"返回 Vitra");
     waitForCancel = true;
     choose(L"读取可见系统托盘");
-    waitFor([] { return scans == 4; }, "cancellable read did not start");
+    waitFor([] { return scans == 5; }, "cancellable read did not start");
     tray.beforePopup({Row{L"Other menu", Action::Apps}});
     waitFor([] { return cancelled.load(); }, "replacing tray menu did not cancel the query");
     vg_register_tray_policy(nullptr);

@@ -37,6 +37,7 @@ public:
     std::vector<Row> select(HWND owner, uint64_t command);
     std::vector<Row> complete(WPARAM ticket);
     void beforePopup(const std::vector<Row>& rows);
+    void menuClosed();
     void cancel();
 
 private:
