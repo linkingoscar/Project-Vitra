@@ -1,5 +1,6 @@
 # Local research checkouts and working drafts
 /references/
+/.worktrees/
 /*-PRD-*.md
 /*-Architecture-*.md
 
