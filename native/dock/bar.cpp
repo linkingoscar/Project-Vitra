@@ -316,6 +316,7 @@ bool Bar::show()
 
 void Bar::hide(bool keepIcons)
 {
+    organizer.cancel();
     drop.cancel();
     windowsChanged();
     if (keepIcons) icons.suspend();
@@ -433,6 +434,7 @@ void Bar::page(int direction)
 
 void Bar::popup(std::vector<Row> rows, int index, std::optional<POINT> at)
 {
+    organizer.beforePopup(rows);
     pending.reset();
     listing = false;
     RECT rect{};
@@ -451,9 +453,17 @@ void Bar::popup(std::vector<Row> rows, int index, std::optional<POINT> at)
 
 void Bar::settings(std::optional<POINT> at)
 {
+    if (at) {
+        auto shortcuts = organizer.quick();
+        shortcuts.push_back({L"Dock 设置…", Action::Settings});
+        shortcuts.push_back({L"退出 Vitra Dock", Action::Quit});
+        popup(std::move(shortcuts), count(), at);
+        return;
+    }
     std::vector<Row> rows;
     if (start > 0) rows.push_back({L"上一页", Action::Previous});
     if (start + count() < int(scene.count)) rows.push_back({L"下一页", Action::More});
+    rows.push_back({L"整理托盘…", Action::Tray});
     const auto mode = host.dock->visibility.mode();
     rows.push_back({mode == VG_DOCK_AUTO ? L"✓ 自动隐藏 · 收起停采" : L"自动隐藏 · 收起停采",
                     Action::Visibility, VG_DOCK_AUTO});
@@ -567,6 +577,12 @@ void Bar::perform(Row row)
         nextScan = 0;
         break;
     case Action::Pin: edit(0x100 + uint32_t(row.value)); break;
+    case Action::Settings: settings(); break;
+    case Action::Tray: {
+        auto rows = organizer.select(input, row.value);
+        if (!rows.empty()) popup(std::move(rows), count());
+        break;
+    }
     case Action::Visibility: {
         auto& visibility = host.dock->visibility;
         visibility.select(visibility.mode() == row.value ? VG_DOCK_FLOAT : uint32_t(row.value));
@@ -673,6 +689,13 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         }
         return 0;
     }
+    if (msg == TrayOrganizer::ready) {
+        if (interactive && !dialog && !stopping && IsWindowVisible(input) && IsWindowVisible(menu.window)) {
+            auto rows = organizer.complete(w);
+            if (!rows.empty()) popup(std::move(rows), count());
+        }
+        return 0;
+    }
     if (msg == WM_SETTINGCHANGE) motionPreference();
     if ((!interactive || !IsWindowVisible(input)) && msg != WM_DESTROY) return {};
     switch (msg) {
@@ -716,6 +739,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return 0;
     case WM_DESTROY:
+        organizer.cancel();
         stopping = true;
         icons.stop();
         drop.stop();
@@ -742,16 +766,17 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     case WM_LBUTTONDOWN:
         pending.reset();
         if (GetForegroundWindow() != input) priorForeground = GetForegroundWindow();
-        art.pressed = hit(l);
+        layout::setPressed(art, hit(l), reduced);
         if (art.pressed < 0 || art.pressed >= count() || art.tiles[art.pressed].count < 2)
             SetFocus(input);
         SetCapture(input);
         target(art.pressed, -1, GET_X_LPARAM(l));
+        scheduleMotion();
         draw();
         return 0;
     case WM_LBUTTONUP: {
         const int from = art.pressed, to = hit(l);
-        art.pressed = -1;
+        layout::setPressed(art, -1, reduced);
         if (GetCapture() == input) ReleaseCapture();
         target(to, -1, GET_X_LPARAM(l));
         scheduleMotion();
@@ -766,7 +791,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     }
     case WM_CAPTURECHANGED: case WM_CANCELMODE:
         if (art.pressed >= 0) {
-            art.pressed = -1;
+            layout::setPressed(art, -1, reduced);
             if (GetCapture() == input) ReleaseCapture();
             scheduleMotion();
             draw();
@@ -790,7 +815,10 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             choose(i, w == VK_APPS || w == VK_UP);
         return 0;
     }
-    case Menu::dismissed: target(-1, std::min(menu.anchor, count())); return 0;
+    case Menu::dismissed:
+        organizer.cancel();
+        target(-1, std::min(menu.anchor, count()));
+        return 0;
     case indexReady:
         if (indexed && listing && IsWindowVisible(menu.window)) appList();
         return 0;

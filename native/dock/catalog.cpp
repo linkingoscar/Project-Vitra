@@ -5,6 +5,7 @@
 #include "catalog.h"
 #include "app_index.h"
 #include "identity.h"
+#include "vitra_grouping.h"
 
 #include <appmodel.h>
 #include <dwmapi.h>
@@ -14,14 +15,27 @@
 #include <propsys.h>
 #include <propkey.h>
 #include <wrl/client.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cwchar>
 #include <map>
 #include <set>
 #include <string_view>
 #include <utility>
+
+static std::atomic<VgGroupingPolicy> groupingPolicy{};
+static_assert(sizeof(VgGroupPath) == 16);
+
+extern "C" void __cdecl vg_register_grouping(VgGroupingPolicy policy)
+{
+    // Installed before the Dock thread starts. Native-only users may omit
+    // registration, and no later caller can replace the process-wide policy.
+    VgGroupingPolicy empty{};
+    if (policy) groupingPolicy.compare_exchange_strong(empty, policy);
+}
 
 namespace vitra::dock {
 namespace {
@@ -167,8 +181,37 @@ struct Target {
     HWND hwnd{};
     Identity identity;
     Id app{}, token{};
+    Id hint{}, policyRevision{}, bindingGeneration{};
     std::wstring type;
 };
+
+// Lazy and confined to one inventory pass. Record only children of tracked
+// launches. No paths, command lines or handles are taken from the snapshot.
+struct Parents {
+    bool scanned{};
+    std::map<DWORD, DWORD> links;
+
+    void scan(const std::set<DWORD>& tracked)
+    {
+        scanned = true;
+        const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) return;
+        struct Close { HANDLE h; ~Close() { CloseHandle(h); } } close{snapshot};
+        PROCESSENTRY32W entry{sizeof(entry)};
+        if (Process32FirstW(snapshot, &entry)) {
+            do {
+                if (tracked.contains(entry.th32ParentProcessID))
+                    links.emplace(entry.th32ProcessID, entry.th32ParentProcessID);
+            } while (Process32NextW(snapshot, &entry));
+        }
+    }
+};
+
+VgGroupPath pathView(const std::wstring& value)
+{
+    static_assert(sizeof(wchar_t) == sizeof(uint16_t));
+    return {reinterpret_cast<const uint16_t*>(value.data()), uint32_t(value.size()), 0};
+}
 
 bool inspect(HWND hwnd, IVirtualDesktopManager* desktops, Target& target)
 {
@@ -278,7 +321,61 @@ struct Catalog::State {
     Microsoft::WRL::ComPtr<IVirtualDesktopManager> desktops;
     std::map<std::wstring, Id, Ordinal> ids;
     std::vector<Target> targets;
-    Id nextApp{256}, nextToken{1};
+    Id nextApp{256}, nextToken{1}, policyRevision{1};
+
+    bool verifiedParent(const Binding& binding, const Identity& child, Parents& parents) const
+    {
+        if (binding.started.empty()) return false;
+        const auto end = binding.pin.target.find_last_of(L'\\');
+        if (end == std::wstring::npos || child.file.size() <= end || child.file[end] != L'\\' ||
+            !same(Text(child.file).substr(0, end), Text(binding.pin.target).substr(0, end))) return false;
+        if (!parents.scanned) {
+            std::set<DWORD> tracked;
+            for (const auto& entry : pins)
+                for (const auto& process : entry.second.started) tracked.insert(process.first);
+            parents.scan(tracked);
+        }
+        const auto it = parents.links.find(child.process);
+        if (it == parents.links.end()) return false;
+        const auto launch = binding.started.find(it->second);
+        if (launch == binding.started.end() || CompareFileTime(&launch->second, &child.created) >= 0)
+            return false;
+        Identity parent;
+        parent.process = parent.owner = it->second;
+        return readProcess(parent) && parent.package.empty() &&
+               CompareFileTime(&launch->second, &parent.created) == 0 && same(parent.file, binding.pin.target);
+    }
+
+    Id groupHint(const Identity& child, Parents& parents) const
+    {
+        const auto policy = groupingPolicy.load();
+        if (!policy || pins.empty() || pins.size() > 40 || child.owner != child.process ||
+            !child.model.empty() || !child.package.empty() || identity::sharedHost(child.file)) return 0;
+        std::array<VgGroupPath, 40> paths{};
+        std::array<Id, 40> choices{};
+        uint32_t count{};
+        for (const auto& [id, binding] : pins) {
+            const auto& pin = binding.pin;
+            if (pin.target.empty()) continue;
+            // A direct path may belong to several argument or model variants.
+            // Even an ineligible pin must take part in ambiguity detection.
+            if (same(pin.target, child.file)) return 0;
+            paths[count] = pathView(pin.target);
+            if (pin.args.empty() && pin.model.empty() && !identity::sharedHost(pin.target)) {
+                choices[count] = id;
+                paths[count].verified_parent = verifiedParent(binding, child, parents);
+            }
+            ++count;
+        }
+        if (!count) return 0;
+        const auto selected = policy(pathView(child.file), paths.data(), count);
+        if (!selected || selected > count || !choices[selected - 1]) return 0;
+        const auto id = choices[selected - 1];
+        const auto& target = pins.at(id).pin.target;
+        for (const auto& entry : pins)
+            if (entry.first != id && same(target, entry.second.pin.target)) return 0;
+        return id;
+    }
 
     Id match(const Identity& info) const
     {
@@ -307,6 +404,11 @@ struct Catalog::State {
 
     bool current(const Target& target) const
     {
+        if (target.hint && target.policyRevision != policyRevision) return false;
+        if (target.bindingGeneration) {
+            const auto binding = pins.find(target.app);
+            if (binding == pins.end() || binding->second.generation != target.bindingGeneration) return false;
+        }
         Target now;
         return inspect(target.hwnd, desktops.Get(), now) && now.type == target.type &&
                now.identity.matches(target.identity);
@@ -331,7 +433,9 @@ bool Catalog::bind(std::map<Id, Launch> pins)
         state->pins.insert_or_assign(id, State::Binding{std::move(pin), state->nextToken++});
         changed = true;
     }
-    return std::erase_if(state->pins, [&](const auto& pair) { return !pins.contains(pair.first); }) || changed;
+    if (std::erase_if(state->pins, [&](const auto& pair) { return !pins.contains(pair.first); })) changed = true;
+    if (changed) ++state->policyRevision;
+    return changed;
 }
 
 Id Catalog::builtin(const Launch& pin) const
@@ -346,7 +450,8 @@ Id Catalog::builtin(const Launch& pin) const
 std::wstring Catalog::pinSource(Id app, std::wstring* model) const
 {
     for (const auto& t : state->targets) {
-        if (t.app != app || !state->current(t)) continue;
+        // A helper is a switchable window, never a replacement launch target.
+        if (t.app != app || t.hint || !state->current(t)) continue;
         if (!t.identity.package.empty()) return L"shell:AppsFolder\\" + t.identity.package;
         if (!identity::sharedHost(t.identity.file)) {
             if (model) *model = t.identity.model;
@@ -358,6 +463,7 @@ std::wstring Catalog::pinSource(Id app, std::wstring* model) const
 
 std::vector<Window> Catalog::scan(HWND priorForeground)
 {
+    Parents parents;
     std::vector<HWND> list;
     list.reserve(8192);
     EnumWindows(collect, reinterpret_cast<LPARAM>(&list));
@@ -379,13 +485,24 @@ std::vector<Window> Catalog::scan(HWND priorForeground)
         });
         const bool anonymousFrame = info.model.empty() && same(item.type, L"ApplicationFrameWindow") &&
                                     info.owner == info.process;
-        const auto pin = anonymousFrame ? 0 : state->match(info);
-        if (old != state->targets.end() && (pin == old->app || (!pin && (old->app < 16 || old->app >= 256)))) {
+        const auto direct = anonymousFrame ? 0 : state->match(info);
+        const auto builtin = direct ? 0 : state->builtins.identify(info.file, info.model, info.package, item.type);
+        item.policyRevision = state->policyRevision;
+        if (!direct && !builtin && !anonymousFrame) {
+            // A hint belongs to this exact HWND, process lifetime and binding
+            // revision. Z-order changes need no FFI or ancestry lookup.
+            item.hint = old != state->targets.end() && old->policyRevision == item.policyRevision
+                      ? old->hint : state->groupHint(info, parents);
+        }
+        const auto pin = direct ? direct : item.hint;
+        if (pin) item.bindingGeneration = state->pins.at(pin).generation;
+        if (old != state->targets.end() && item.bindingGeneration == old->bindingGeneration &&
+            (pin == old->app || (!pin && (old->app < 16 || old->app >= 256)))) {
             item.token = old->token;
             item.app = old->app;
         } else {
             item.token = state->nextToken++;
-            item.app = pin ? pin : state->builtins.identify(info.file, info.model, info.package, item.type);
+            item.app = pin ? pin : builtin;
             if (!item.app && info.model.empty() && (identity::sharedHost(info.file) || anonymousFrame)) {
                 // Keep anonymous hosts stable only for the lifetime of this target.
                 item.app = state->nextApp++;
@@ -433,6 +550,7 @@ bool Catalog::launch(Id app)
         FILETIME birth{};
         if (!startLaunch(binding.pin, &pid, &birth)) return false;
         binding.remember(pid, birth);
+        ++state->policyRevision;
         return true;
     }
     if (!app || app >= state->builtins.path.size()) return false;

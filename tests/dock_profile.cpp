@@ -73,6 +73,7 @@ int exercise()
         std::fputs("Cached icon did not replace the fallback tile\n", stderr);
         return 1;
     }
+    art.tiles.front().icon = cache.find(sources.front().app);
     std::puts("Dock profile warm decodes=0");
     art.hovered = -1;
     int settling = 0, skipped = 0;
@@ -82,6 +83,24 @@ int exercise()
     }
     if (layout::advance(art, 1.25f, std::nullopt, 16, false) || art.motionChanged || !skipped) return 1;
     std::printf("Dock profile wave settled frames=%d redundant paints avoided=%d\n", settling, skipped);
+    // Drive V through hover, press, release and leave. Include a quiet tail
+    // to catch springs that never stop requesting frames or touching pixels.
+    int paints = 0;
+    for (int i = 0; i < frames; ++i) {
+        if (i == 0) art.hovered = apps;
+        if (i == 12) layout::setPressed(art, apps, false);
+        if (i == 16) layout::setPressed(art, -1, false);
+        if (i == 24) art.hovered = -1;
+        const auto moving = layout::advance(art, 1.25f, std::nullopt, 16, false);
+        if (i >= 48 && (moving || art.motionChanged)) return 1;
+        if (!art.motionChanged) continue;
+        std::fill(pixels.begin(), pixels.end(), 0u);
+        paintArt(pixels.data(), width, height, 1.25f, art);
+        ++paints;
+    }
+    if (paints < 4 || decodes != apps || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) > handles + 1)
+        return 1;
+    std::printf("Dock profile menu and press paints=%d idle paints=0\n", paints);
     std::sort(times.begin(), times.end());
     std::printf("Dock profile hover frames=%d p50_us=%.1f p95_us=%.1f dynamic_draws=%d\n",
                 frames, times[frames/2], times[(frames * 95 - 1) / 100], frames * apps);

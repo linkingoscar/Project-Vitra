@@ -8,6 +8,7 @@
 #include "identity.h"
 #include "icons.h"
 #include "dock_fixture_model.h"
+#include "vitra_grouping.h"
 
 #include <objbase.h>
 #include <dwmapi.h>
@@ -115,6 +116,57 @@ void waitFor(Predicate ready, const char* message)
     }
 }
 
+// Deliberately permissive for our own executable. Native identity and pin
+// protections must hold even with a policy that asks for the wrong group.
+uint32_t __cdecl groupingStub(VgGroupPath child, const VgGroupPath* pins, uint32_t count)
+{
+    const auto path = [](VgGroupPath p) {
+        return std::wstring_view(reinterpret_cast<const wchar_t*>(p.data), p.length);
+    };
+    if (!count || !path(child).ends_with(L"\\vitra_dock_catalog.exe")) return 0;
+    if (path(pins[0]).ends_with(L"\\InvalidLauncher.exe")) return count + 1;
+    return path(pins[0]).ends_with(L"\\FixtureLauncher.exe") ? 1u : 0u;
+}
+
+void grouping(Catalog& catalog, const Window& running, const Launch& program)
+{
+    auto launcher = program;
+    const auto dir = std::filesystem::path(program.target).parent_path();
+    launcher.source = launcher.target = (dir / L"FixtureLauncher.exe").native();
+    const auto lookup = [&] {
+        const auto current = catalog.scan();
+        const auto item = std::ranges::find(current, running.title, &Window::title);
+        require(item != current.end(), "grouping lost the controlled window");
+        for (const auto& w : current) {
+            if (w.title == name(GetCurrentProcessId(), L'C') || w.title == name(GetCurrentProcessId(), L'D') ||
+                w.title == name(GetCurrentProcessId(), L'F') || w.title == name(GetCurrentProcessId(), L'G'))
+                require(w.app != 16, "grouping overrode an explicit app ID or hosted frame");
+        }
+        return *item;
+    };
+    vg_register_grouping(groupingStub);
+    require(catalog.bind({{16, launcher}}), "missing fixture launcher binding");
+    const auto grouped = lookup();
+    const auto icons = catalog.iconSources(16);
+    require(grouped.app == 16 && grouped.token != running.token && lookup().token == grouped.token &&
+            icons.size() > 1 && icons.front().file == launcher.target && catalog.pinSource(16).empty(),
+            "grouping changed the launch source, lost icons or invalidated a stable token");
+    require(catalog.bind({{16, launcher}, {17, program}}) && !catalog.activate(grouped.token) && lookup().app == 17 &&
+            !catalog.activate(grouped.token), "direct pin did not supersede the helper hint");
+    auto profile = launcher;
+    profile.args = L"--profile separate";
+    require(catalog.bind({{16, launcher}, {17, profile}}) && lookup().app >= 256,
+            "conflicting launch variants were merged");
+    require(catalog.bind({{16, profile}}) && lookup().app >= 256, "argument pin absorbed a helper");
+    profile = launcher;
+    profile.model = L"Vitra.Explicit";
+    require(catalog.bind({{16, profile}}) && lookup().app >= 256, "model pin absorbed a helper");
+    launcher.source = launcher.target = (dir / L"InvalidLauncher.exe").native();
+    require(catalog.bind({{16, launcher}}) && lookup().app >= 256, "out-of-range hint accepted");
+    require(catalog.bind({}), "grouping fixture cleanup");
+    std::puts("Dock grouping: identities, direct pins, ambiguous profiles and launch sources passed");
+}
+
 void pinning(Catalog& catalog, const Window& running)
 {
     namespace fs = std::filesystem;
@@ -125,6 +177,7 @@ void pinning(Catalog& catalog, const Window& running)
     const auto pin = resolveLaunch(source);
     require(n && n < ARRAYSIZE(module) && pin && fs::equivalent(source, module) &&
             !catalog.builtin(*pin) && pin->args.empty(), "wrong launch source for running process");
+    grouping(catalog, running, *pin);
     require(catalog.bind({{16, *pin}}) && !catalog.bind({{16, *pin}}), "repeat bind changed a pin");
     const auto fixed = catalog.scan();
     const auto mapped = std::ranges::find(fixed, running.title, &Window::title);

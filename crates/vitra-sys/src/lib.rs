@@ -5,8 +5,11 @@ use std::mem::{forget, size_of};
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
+mod damage;
 #[path = "../../../abi/vitra_glass.rs"]
 mod ffi;
+mod grouping;
+mod tray_policy;
 mod visibility;
 pub use visibility::*;
 
@@ -47,6 +50,7 @@ fn check(code: i32) -> Result<(), i32> {
 
 impl Host {
     pub fn create() -> Result<Self, i32> {
+        damage::register();
         let mut raw = ptr::null_mut();
         // SAFETY: the output slot is local, writable and initially null.
         check(unsafe { ffi::vg_create(VG_ABI_VERSION, &mut raw) })?;
@@ -65,6 +69,9 @@ impl Host {
             return Err(VG_INVALID);
         }
         let scene = dock_scene(0, items, false)?;
+        damage::register();
+        grouping::register();
+        tray_policy::register();
         let mut raw = ptr::null_mut();
         // SAFETY: native startup copies the bounded slices before spawning the UI thread.
         check(unsafe {

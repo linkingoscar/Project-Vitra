@@ -20,6 +20,7 @@ public:
 
     HANDLE event() const noexcept { return ready.get(); }
     bool lost() const noexcept { return closed.load(); }
+    unsigned takeArrivals() noexcept { return arrivals.exchange(0); }
     void fail() noexcept { closed.store(true); }
     void retire() noexcept { active.store(false); }
 
@@ -28,6 +29,7 @@ public:
         return [signal, ended](auto&&, auto&&) noexcept {
             if (!signal->active.load()) return;
             if (ended) signal->fail();
+            else ++signal->arrivals;
             SetEvent(signal->event());
         };
     }
@@ -35,6 +37,7 @@ public:
 private:
     winrt::handle ready;
     std::atomic<bool> active{true}, closed{false};
+    std::atomic<unsigned> arrivals{};
 };
 
 } // namespace vitra

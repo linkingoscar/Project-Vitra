@@ -304,15 +304,19 @@ RECT tileRect(int index, int width, int height, float scale, const Art& art)
     double size = layout::iconSize;
     const auto row = art.row.tiles();
     if (index == count) {
-        size = 36 + 8 * art.menuZoom;
-        cy -= 6 * art.menuZoom * scale;
+        size = 36 + 8 * art.menuZoom.value;
+        cy -= 6 * art.menuZoom.value * scale;
     } else if (row.size() == art.tiles.size()) {
         const auto& tile = row[index];
         size = tile.size;
         cx = (tile.left + size * .5) * scale;
         cy = height + (tile.top + size * .5 - layout::body) * scale;
     }
-    const auto extent = std::max(1L, std::lround(size * scale * (art.pressed == index ? 0.91f : 1.f)));
+    // Keep the hit target and wave intact. The press follows the moving tile
+    // in the reorder preview, then rebounds on its own slot after a click.
+    const int button = art.pressed >= 0 ? art.pressed : art.released;
+    if (index == button) size *= 1.f - .09f * art.pressDepth.value;
+    const auto extent = std::max(1L, std::lround(size * scale));
     const auto left = std::lround(cx - extent*0.5f), top = std::lround(cy - extent*0.5f);
     return {left, top, left + extent, top + extent};
 }

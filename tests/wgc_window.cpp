@@ -76,7 +76,10 @@ void capture(HWND owned, HANDLE cancel)
         DWORD signaled = WaitForMultipleObjects(2, signals, FALSE, 250);
         if (signaled == WAIT_TIMEOUT) continue;
         if (signaled != WAIT_OBJECT_0 + 1) throw winrt::hresult_error(E_ABORT);
-        if (!source.take([&](ID3D11Texture2D* frame) { cache.copy(gpu, frame); })) continue;
+        if (!source.take([&](ID3D11Texture2D* frame, const VgDamage&) {
+            cache.copy(gpu, frame);
+            return true;
+        })) continue;
 
         // Read one pixel from the owned snapshot after the WGC frame has closed.
         constexpr D3D11_BOX center{width / 2, height / 2, 0, width / 2 + 1, height / 2 + 1, 1};

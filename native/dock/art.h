@@ -3,6 +3,7 @@
 #include <windows.h>
 #include "hover_motion.h"
 #include "icon_image.h"
+#include "lume_dock_spring.h"
 
 #include <array>
 #include <cstdint>
@@ -22,8 +23,8 @@ struct Tile {
 struct Art {
     std::vector<Tile> tiles;
     motion::HoverRow row;
-    float menuZoom{};
-    int hovered{-1}, focused{-1}, pressed{-1};
+    lume::platform::windows::DockSpring menuZoom, pressDepth;
+    int hovered{-1}, focused{-1}, pressed{-1}, released{-1};
     bool live{}, frost{};
     std::wstring message;
 
@@ -39,7 +40,9 @@ struct Art {
     void resetMotion()
     {
         row.reset();
-        menuZoom = 0;
+        menuZoom = {};
+        pressDepth = {};
+        released = -1;
         previous.count = -1;
         motionChanged = true;
     }

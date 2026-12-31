@@ -1,8 +1,8 @@
 //! Optional grouping hints for validated local executable paths.
 // Adapted 2026-12-31 from MacDock e625164, src/dock/groups.rs and
 // src/launcher/history.rs. Copyright (c) 2026 Jayson Christopher Lim (MIT).
-// Vitra omits process enumeration, history and PID caches. A path hint can
-// never authorize launching an app or override an AUMID / explicit pin.
+// The native catalog alone verifies process ancestry. This path policy cannot
+// authorize launching an app or override an AUMID / explicit pin.
 
 fn eq_ic(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
@@ -107,6 +107,7 @@ fn candidate(path: &str) -> bool {
     }
     let path = path.to_ascii_lowercase();
     path.ends_with(".exe") && !path.ends_with("\\.exe")
+        && !shared_host(path.rsplit('\\').next().unwrap_or_default())
         && !maintenance_executable(&path) && non_transient_path(&path)
 }
 
@@ -205,14 +206,9 @@ fn private(dir: &str) -> bool {
     true
 }
 
-/// Additional filter only after parentage and process lifetimes are verified.
-pub fn related(parent: &str, child: &str) -> bool {
-    let Some((dir, file)) = parent.rsplit_once('\\') else { return false };
-    if !private(dir) {
-        return false;
-    }
-    if matches!(
-        file.to_ascii_lowercase().as_str(),
+fn shared_host(file: &str) -> bool {
+    matches!(
+        file,
         "explorer.exe"
             | "cmd.exe"
             | "powershell.exe"
@@ -229,7 +225,19 @@ pub fn related(parent: &str, child: &str) -> bool {
             | "node.exe"
             | "java.exe"
             | "javaw.exe"
-    ) {
+            | "applicationframehost.exe"
+            | "svchost.exe"
+            | "cscript.exe"
+            | "wscript.exe"
+            | "mshta.exe"
+            | "mmc.exe"
+    )
+}
+
+/// Additional filter only after parentage and process lifetimes are verified.
+pub fn related(parent: &str, child: &str) -> bool {
+    let Some((dir, _)) = parent.rsplit_once('\\') else { return false };
+    if !private(dir) {
         return false;
     }
     child.get(..dir.len()).is_some_and(|s| eq_ic(dir, s))
@@ -239,9 +247,43 @@ pub fn related(parent: &str, child: &str) -> bool {
         && candidate(child)
 }
 
+/// A known parent can own a sibling helper even when it is not a launcher.
+/// A competing launcher, a direct pin or two profiles always veto this hint.
+pub fn group_index(child: &str, programs: &[&str], verified_parent: Option<usize>) -> Option<usize> {
+    if launcher(child) {
+        return None;
+    }
+    if let Some(index) = verified_parent {
+        let parent = *programs.get(index)?;
+        if related(parent, child) {
+            let conflict = programs.iter().enumerate().any(|(i, &other)| {
+                i != index && (eq_ic(other, child) || eq_ic(other, parent) || installed(other, child))
+            });
+            return (!conflict).then_some(index);
+        }
+    }
+    launcher_index(child, programs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_parent_requires_a_private_uncontested_installation() {
+        let child = r"C:\Acme\bin\Worker.exe";
+        let parent = r"C:\Acme\Editor.exe";
+        let launcher = r"C:\Acme\Launcher.exe";
+        assert_eq!(group_index(child, &[parent], None), None);
+        assert_eq!(group_index(child, &[parent], Some(0)), Some(0));
+        for conflict in [parent, child, launcher] {
+            assert_eq!(group_index(child, &[parent, conflict], Some(0)), None);
+        }
+        for host in [r"C:\Acme\bin\Chrome.exe", r"C:\Acme\bin\OtherLauncher.exe"] {
+            assert_eq!(group_index(host, &[launcher], None), None);
+            assert_eq!(group_index(host, &[parent], Some(0)), None);
+        }
+    }
 
     #[test]
     fn install_boundaries() {
