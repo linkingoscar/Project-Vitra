@@ -142,6 +142,10 @@ std::vector<Window> Bar::scan()
         if (length && IS_HIGH_SURROGATE(window.label[length - 1])) --length;
         std::memcpy(item.label, window.label.data(), length * sizeof(wchar_t));
     }
+    if (!pins.empty()) {
+        const auto& first = pins.begin()->second;
+        observeInventory(input, next, first.target.c_str(), first.model.c_str());
+    }
     if (last.count == next.count &&
         !std::memcmp(last.windows, next.windows, next.count * sizeof(VgDockWindow))) return windows;
     next.revision = last.revision + 1;

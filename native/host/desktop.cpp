@@ -803,6 +803,9 @@ int run(HINSTANCE instance, VgHost& host)
     host.attach(panel.input);
     panel.publish();
     panel.dispatch();
+    // Existing windows may predate hook registration. Seed the controller
+    // before the first periodic fallback, including a solid-only startup.
+    if (panel.bar && !panel.blocked()) panel.refresh();
     MSG msg{};
     int result{};
     while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {

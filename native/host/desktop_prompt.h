@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <string>
+struct VgDockInventory;
 
 namespace vitra {
 // Production asks the user. The test host links a scripted answer with its synthetic source.
@@ -13,4 +14,5 @@ bool confirmPin(HWND input, const std::wstring& review);
 bool dockPointer(HWND input, POINT& point);
 // No-op in the product. The synthetic build signals when a test tile is ready.
 void observeDock(HWND input, uint64_t firstApp, uint32_t windows, bool active, uint64_t cycleToken);
+void observeInventory(HWND input, const VgDockInventory& snapshot, const wchar_t* target, const wchar_t* model);
 } // namespace vitra
