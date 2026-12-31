@@ -3,6 +3,7 @@
 #include "launcher.h"
 #include "visuals.h"
 #include "vitra_preferences.h"
+#include "e13/l/listing.h"
 
 #include <filesystem>
 #include <fstream>
@@ -156,6 +157,78 @@ struct Owner {
     }
 };
 
+#if defined(VITRA_L_STACKS)
+// Exercise only a temporary root and owned HWNDs. No file is ever activated.
+void streaming(Launcher& panel, const fs::path& root)
+{
+    const auto hwnd = panel.handle();
+    const auto search = GetDlgItem(hwnd, 101);
+    const auto child = root / L"child";
+    struct Generated {
+        fs::path directory;
+        ~Generated()
+        {
+            std::error_code ec;
+            for (int i = 1; i <= 1000; ++i)
+                fs::remove(directory / (L"项目" + std::to_wstring(i) + L".txt"), ec);
+        }
+    } cleanup{child};
+    for (int i = 1; i <= 1000; ++i)
+        require(bool(std::ofstream(child / (L"项目" + std::to_wstring(i) + L".txt")) << i), "stack fixture");
+
+    const auto wait = [&](const wchar_t* expected) {
+        const auto deadline = GetTickCount64() + 6000;
+        do {
+            MSG msg{};
+            while (PeekMessageW(&msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE)) DispatchMessageW(&msg);
+            wchar_t label[260]{};
+            GetDlgItemTextW(hwnd, 110, label, ARRAYSIZE(label));
+            if (IsWindowVisible(GetDlgItem(hwnd, 110)) && std::wstring_view(label) == expected) return;
+            Sleep(2);
+        } while (GetTickCount64() < deadline);
+        throw std::runtime_error("async stack selection or timeout");
+    };
+    const auto press = [&](WPARAM key) { SendMessageW(search, WM_KEYDOWN, key, 0); };
+    const auto open = [&] {
+        require(panel.show(Launcher::Page::Folders, 1.f, {}, false), "open stacks");
+        press(VK_RETURN);
+        SetWindowTextW(search, L"child");
+        wait(L"child");
+        press(VK_RETURN);
+        const auto deadline = GetTickCount64() + 6000;
+        while (GetWindowTextLengthW(search) && GetTickCount64() < deadline) {
+            MSG msg{};
+            while (PeekMessageW(&msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE)) DispatchMessageW(&msg);
+            Sleep(2);
+        }
+        require(!GetWindowTextLengthW(search), "parent identity check and descent");
+    };
+
+    open();
+    press(VK_ESCAPE);
+    require(!panel.visible(), "cancel while reading");
+    open();
+    SetWindowTextW(search, L"项目1000.txt");
+    wait(L"项目1000.txt");
+    require(GetFocus() == search, "typing focus changed during publication");
+    SetWindowTextW(search, L"项目513.txt");
+    wait(L"项目513.txt");
+    SetWindowTextW(search, L"");
+    UpdateWindow(hwnd);
+    press(VK_NEXT);
+    require(IsWindowEnabled(GetDlgItem(hwnd, 105)) != FALSE, "next stack page");
+    press(VK_PRIOR);
+    require(!IsWindowEnabled(GetDlgItem(hwnd, 105)), "return to first page");
+    SendDlgItemMessageW(hwnd, 104, BM_CLICK, 0, 0);
+    SendDlgItemMessageW(hwnd, 103, BM_CLICK, 0, 0);
+    SetWindowTextW(search, L"child");
+    wait(L"child");
+    press(VK_ESCAPE);
+    require(!panel.visible() && fs::exists(child / L"项目1000.txt"), "back or dismiss deleted an item");
+    std::puts("L3: real S2 reader, close/reopen, 513/1000, filter, keyboard paging and return passed");
+}
+#endif
+
 void controls(const fs::path& root)
 {
     Owner owner;
@@ -190,6 +263,10 @@ void controls(const fs::path& root)
     require(panel.visible() && !owner.result, "stack click browses without launching");
     SendMessageW(search, WM_KEYDOWN, VK_ESCAPE, 0);
     require(!panel.visible(), "escape dismisses panel");
+#if defined(VITRA_L_STACKS)
+    streaming(panel, root);
+    require(!owner.result, "browsing sent a launch request");
+#endif
     require(panel.show(Launcher::Page::Recent, 1.f, apps, false), "show history");
     SendDlgItemMessageW(panel.handle(), 103, BM_CLICK, 0, 0);
     require(panel.remember(apps[0].source), "record after explicit opt-in");
@@ -236,6 +313,7 @@ int main()
     int exitCode = 0;
     try {
         Fixture fixture;
+        listing_fixture::run();
         models(fixture.root);
         pictures(fixture.root);
         controls(fixture.root);

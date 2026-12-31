@@ -3,6 +3,11 @@
 #include "app_index.h"
 #include "icon_pack.h"
 
+#if __has_include("shell_tools/directory.h") && __has_include("shell_tools/stack_layout.h")
+#define VITRA_L_STACKS 1
+#include "launcher/stack_panel.h"
+#endif
+
 #include <filesystem>
 #include <span>
 #include <utility>
@@ -53,7 +58,7 @@ public:
     bool show(Page page, float scale, std::vector<AppEntry> entries, bool loading);
     void update(std::vector<AppEntry> entries);
     void close(bool refocus = false);
-    void stop() { icons.stop(); }
+    void stop();
     bool choosePack();
     const IconPack& pack() const { return pictures; }
     bool remember(const std::wstring& source);
@@ -69,6 +74,11 @@ private:
     std::optional<AppEntry> choice;
     Page page{};
     launcher::Grid grid{1, 1};
+#if defined(VITRA_L_STACKS)
+    launcher::Grid defaultGrid{1, 1};
+    launcher::StackPanel stackPanel;
+    void readStack();
+#endif
     std::vector<AppEntry> catalog, items;
     std::vector<size_t> results;
     std::vector<std::wstring> trail;
@@ -89,6 +99,7 @@ private:
     void draw(const DRAWITEMSTRUCT& item) const;
     void paint(HDC dc) const;
     void choose(int index);
+    void enterStack(const AppEntry& item, bool folder);
     void pageBy(int delta);
     bool key(HWND child, WPARAM w, LPARAM l);
     static LRESULT CALLBACK childProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
