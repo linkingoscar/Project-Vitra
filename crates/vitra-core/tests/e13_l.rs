@@ -1,9 +1,42 @@
 #![forbid(unsafe_code)]
 
+#[path = "../src/launcher/answer.rs"]
+mod answer;
 #[path = "../src/launcher/search.rs"]
 mod search;
 
 use search::{search, Candidate, Local, Reason};
+
+#[test]
+fn strict_answers_reuse_the_original_without_launching_or_copying() {
+    use answer::{answer, Answer::*};
+    for (text, value) in [
+        ("=2^3^2", "512"), ("200 × 10%", "20"), ("(2+3) ÷ 2", "2.5"),
+        ("3^-2 + 1", "1.1111111111"), ("6 / -2 + 5", "2"), ("2^(-1+3)", "4"),
+    ] {
+        assert_eq!(answer(text), Some(Calculation(value.into())), "{text}");
+    }
+    for (text, value) in [
+        ("1 小时转分钟", "60 分钟"), ("32 °F TO °C", "0 °c"),
+        ("1 GiB to MiB", "1024 mib"), ("1 gb to mb", "1000 mb"),
+    ] {
+        assert_eq!(answer(text), Some(Conversion(value.into())), "{text}");
+    }
+    for text in [
+        "1/(1/0)", "1/10^999", "1^10^999", "(1/0)^0", "1 ÷ (0 ÷ 0)", "1/0",
+        "((1+2)", "2+3)", "==2+3", "PowerShell 7", "C++", "计算器", "42", "1 h to kg",
+        "3 小时转米", "1m to ms", "2+2\0", "1e999 km to m",
+    ] {
+        assert_eq!(answer(text), None, "{text}");
+    }
+    for text in [
+        format!("{}2+3", "-".repeat(25)), format!("{}1", "1^".repeat(25)),
+        format!("{}2+3{}", "(".repeat(25), ")".repeat(25)),
+        format!("{}1+1", " ".repeat(126)),
+    ] {
+        assert_eq!(answer(&text), None);
+    }
+}
 
 fn ranked(labels: &[&str], text: &str) -> Vec<(usize, Reason)> {
     let apps: Vec<_> = labels.iter().map(|&label| Candidate { label, local: None }).collect();
