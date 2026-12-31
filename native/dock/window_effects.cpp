@@ -3,6 +3,9 @@
 // registration, sizing and lifetime). MIT, see third-party/atrium-dock/LICENSE.
 // Copyright (c) 2026 wynter-yaxley and Atrium Desktop contributors.
 #include "window_effects.h"
+#include "windows/flight.h"
+#include "windows/preview.h"
+#include "preview_snapshot.h"
 #include "layout.h"
 #include "visuals.h"
 #include "lume_dock_spring.h"
@@ -12,10 +15,18 @@
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
+#include <utility>
+#include <unordered_set>
 
 namespace vitra::dock {
 namespace {
 using lume::platform::windows::AnimationSeconds;
+
+bool clientAnimations()
+{
+    BOOL enabled{};
+    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && enabled;
+}
 
 float smooth(float t)
 {
@@ -23,13 +34,19 @@ float smooth(float t)
     return t * t * (3 - 2 * t);
 }
 
+bool currentWindow(HWND input, const IconSource& source)
+{
+    const auto h = source.hwnd;
+    DWORD pid{};
+    return h && h != input && source.pid && source.token && GetWindowThreadProcessId(h, &pid) &&
+           pid == source.pid && GetAncestor(h, GA_ROOT) == h && IsWindowVisible(h);
+}
+
 bool usable(HWND input, const IconSource& source)
 {
     const auto h = source.hwnd;
-    DWORD pid{}, affinity{}, cloaked{};
-    return h && h != input && source.pid && source.token && GetWindowThreadProcessId(h, &pid) &&
-           pid == source.pid && GetAncestor(h, GA_ROOT) == h && IsWindowVisible(h) &&
-           (!GetWindowDisplayAffinity(h, &affinity) || affinity == WDA_NONE) &&
+    DWORD affinity{}, cloaked{};
+    return currentWindow(input, source) && (!GetWindowDisplayAffinity(h, &affinity) || affinity == WDA_NONE) &&
            SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && !cloaked;
 }
 
@@ -77,7 +94,7 @@ bool update(HTHUMBNAIL thumb, RECT rect, const RECT* crop = nullptr)
 // neither pay for 48 thumbnails nor split a pixel between multiple rows.
 int genie::sliceCount(RECT source, unsigned edge)
 {
-    if (IsRectEmpty(&source)) return 0;
+    if (!bounded(source) || edge > 3) return 0;
     const int span = layout::vertical(edge) ? source.right - source.left : source.bottom - source.top;
     return std::min(span, std::clamp(1 + (span - 1) / 36, 12, rows));
 }
@@ -87,7 +104,9 @@ int genie::sliceCount(RECT source, unsigned edge)
 genie::Strips genie::strips(RECT window, RECT tile, unsigned edge, float progress, int slices)
 {
     Strips result{};
-    if (IsRectEmpty(&window) || IsRectEmpty(&tile) || !std::isfinite(progress) || progress >= 1 ||
+    RECT extent{};
+    if (edge > 3 || IsRectEmpty(&window) || IsRectEmpty(&tile) || !UnionRect(&extent, &window, &tile) ||
+        !bounded(extent) || !std::isfinite(progress) || progress >= 1 ||
         slices < 1 || slices > rows) return result;
     const atrium::EdgeFrame frame(layout::barEdge(edge), window);
     const auto icon = frame.FromArea(tile);
@@ -149,28 +168,52 @@ HRGN genie::silhouette(const Strips& strips, unsigned edge)
 }
 
 struct WindowEffects::State {
+    struct Item {
+        IconSource source{};
+        std::wstring caption;
+    };
     struct Card {
         IconSource source{};
-        SIZE pixels{};
-        RECT box{}, crop{};
-        wchar_t title[128]{};
+        RECT box{}, picture{}, crop{};
+        std::wstring title;
+        bool unavailable{};
     };
     HWND input{}, popup{};
-    RECT tile{}, area{}, from{};
+    RECT tile{}, area{}, from{}, anchor{};
+    HMONITOR display{};
+    genie::Flight motion;
+    bool landed{}, shown{};
     unsigned edge{};
     bool flight{}, dismissed{}, entering{}, tracking{}, rendered{};
-    int count{}, slices{}, hot{-1}, pressed{-1}, chosen{-1}, pad{}, label{};
+    bool keyboard{}, confirmMove{};
+    int count{}, slices{}, hot{-1}, pressed{-1}, pad{}, label{};
+    static constexpr int back = -2, next = -3;
+    std::vector<Item> items;
+    LPARAM session{};
+    preview::Layout page;
+    preview::Cursor cursor;
+    preview::Selection selection;
     HFONT font{};
-    double start{}, leftAt{}, lastCheck{}, flyingSince{}, lastRefresh{}, lastRender{}, selectionUntil{};
+    double start{}, leftAt{}, lastCheck{}, lastRefresh{};
     BYTE opacity{255};
-    std::array<Card, 4> cards{};
+    std::array<Card, preview::capacity> cards{};
     std::array<HTHUMBNAIL, genie::rows> thumbs{};
     genie::Strips crops{}, previous{};
+
+    void release(int i)
+    {
+        if (thumbs[i]) DwmUnregisterThumbnail(std::exchange(thumbs[i], nullptr));
+    }
+
+    void clearThumbs()
+    {
+        for (int i = 0; i < (flight ? genie::rows : preview::capacity); ++i) release(i);
+    }
 
     ~State()
     {
         if (popup) ShowWindow(popup, SW_HIDE);
-        for (auto h : thumbs) if (h) DwmUnregisterThumbnail(h);
+        clearThumbs();
         if (popup) DestroyWindow(popup);
         if (font) DeleteObject(font);
     }
@@ -200,9 +243,10 @@ struct WindowEffects::State {
     bool show()
     {
         start = lastRefresh = AnimationSeconds();
-        return excluded(popup) && IsWindowVisible(input) &&
-               SetWindowPos(popup, HWND_TOPMOST, area.left, area.top, area.right - area.left,
-                            area.bottom - area.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        shown = excluded(popup) && IsWindowVisible(input) &&
+                SetWindowPos(popup, HWND_TOPMOST, area.left, area.top, area.right - area.left,
+                             area.bottom - area.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        return shown && !dismissed;
     }
 
     bool fade(BYTE value)
@@ -213,87 +257,76 @@ struct WindowEffects::State {
         return true;
     }
 
-    bool fit(int index)
+    void refresh(int i, bool initial)
     {
-        auto& card = cards[index];
-        const auto& box = card.box;
-        const LONG width = box.right - box.left, height = box.bottom - box.top - label;
-        const LONG cx = card.crop.right - card.crop.left, cy = card.crop.bottom - card.crop.top;
-        const double ratio = std::min(double(width - 2 * pad) / cx, double(height - 2 * pad) / cy);
-        const LONG w = std::max(1L, std::lround(cx * ratio)), ht = std::max(1L, std::lround(cy * ratio));
-        const LONG x = box.left + (width - w) / 2, y = box.top + (height - ht) / 2;
-        return update(thumbs[index], {x, y, x + w, y + ht}, &card.crop);
+        auto& card = cards[i];
+        const auto& source = card.source;
+        // Avoid synchronous WM_GETTEXT callbacks into our own UI. Catalog
+        // captions also cover title-only entries and transient empty strings.
+        if (source.pid != GetCurrentProcessId()) {
+            wchar_t title[256]{};
+            if (GetWindowTextW(source.hwnd, title, ARRAYSIZE(title)) && card.title != title) {
+                card.title = title;
+                InvalidateRect(popup, &card.box, FALSE);
+            }
+        }
+        if (!thumbs[i]) return;
+        SIZE size{};
+        if (SUCCEEDED(DwmQueryThumbnailSourceSize(thumbs[i], &size)) && size.cx > 0 && size.cy > 0) {
+            const RECT crop = visibleCrop(source.hwnd, size);
+            if (!initial && EqualRect(&card.crop, &crop)) return;
+            card.crop = crop;
+            if (update(thumbs[i], preview::fitBox(card.picture, crop), &crop)) return;
+        }
+        release(i);
+        InvalidateRect(popup, &card.box, FALSE);
     }
 
-    bool previews(const std::vector<IconSource>& sources, float dpi, bool reduced)
+    void bindPage()
+    {
+        // Seelen's visible set is scoped to a page. A release from the prior
+        // page must never complete a press on this one, even at the same x/y.
+        pressed = -1;
+        clearThumbs();
+        count = cursor.count();
+        hot = cursor.focused();
+        preview::Visible visible;
+        for (int i = 0; i < count; ++i) {
+            const auto& item = items[cursor.first() + i];
+            auto& card = cards[i];
+            card = {};
+            card.source = item.source;
+            card.title = item.caption.empty() ? L"窗口" : item.caption;
+            card.box = page.card(i, count);
+            const auto& box = card.box;
+            const RECT clip{box.left + pad, box.top + pad, box.right - pad, box.bottom - label - pad};
+            const auto& source = card.source;
+            card.unavailable = !currentWindow(input, source);
+            if (card.unavailable) continue;
+            if (usable(input, source)) {
+                card.picture = visible.take(source.hwnd, box, page.viewport, clip);
+                if (!IsRectEmpty(&card.picture) && FAILED(DwmRegisterThumbnail(popup, source.hwnd, &thumbs[i])))
+                    thumbs[i] = nullptr;
+            }
+            refresh(i, true);
+        }
+        InvalidateRect(popup, nullptr, FALSE);
+    }
+
+    bool previews(float dpi, bool reduced, size_t focus = 0)
     {
         MONITORINFO info{sizeof(info)};
         RECT panel{};
-        if (!GetWindowRect(input, &panel) ||
+        if (items.empty() || !GetWindowRect(input, &panel) ||
             !GetMonitorInfoW(MonitorFromRect(&tile, MONITOR_DEFAULTTONEAREST), &info)) return false;
-        const bool side = layout::vertical(edge);
-        const auto direction = layout::popupEdge(edge);
-        pad = std::max(3L, std::lround(8 * dpi));
-        label = std::lround(24 * dpi);
-        const auto space = lume_dock::SpaceInsideDock(info.rcWork, panel, direction, pad);
-        const LONG spanX = space.right - space.left, spanY = space.bottom - space.top;
-        const LONG minH = std::max(5L * pad, std::lround(56 * dpi));
-        if (spanX < minH + 4 * pad || spanY < minH + 4 * pad + label) return false;
-        const int room = side ? (spanY - pad) / (minH + label + 3 * pad) : (spanX - pad) / (minH + 3 * pad);
-        for (const auto& source : sources) {
-            if (count >= room || count == int(cards.size())) break;
-            if (!usable(input, source) || std::any_of(cards.begin(), cards.begin() + count,
-                [&](const Card& c) { return c.source.hwnd == source.hwnd; })) continue;
-            auto& h = thumbs[count];
-            if (FAILED(DwmRegisterThumbnail(popup, source.hwnd, &h))) continue;
-            auto& card = cards[count];
-            auto& size = card.pixels;
-            if (FAILED(DwmQueryThumbnailSourceSize(h, &size)) || size.cx <= 0 || size.cy <= 0) {
-                DwmUnregisterThumbnail(h);
-                h = nullptr;
-                continue;
-            }
-            card.source = source;
-            card.crop = visibleCrop(source.hwnd, size);
-            // Across processes GetWindowText reads the caption without
-            // sending a blocking WM_GETTEXT to the remote UI thread.
-            if (source.pid != GetCurrentProcessId())
-                GetWindowTextW(source.hwnd, card.title, ARRAYSIZE(card.title));
-            ++count;
-        }
-        if (!count) return false;
-        // Atrium WindowPreview::Layout. Preserve a common picture height and
-        // shrink the whole row before dropping cards on a narrow workspace.
-        LONG imageH = std::min(std::lround(112 * dpi),
-            (spanY - pad) / (side ? count : 1) - label - 3 * pad);
-        std::array<LONG, 4> widths{};
-        LONG widest{};
-        for (;;) {
-            LONG total = pad;
-            widest = 0;
-            for (int i = 0; i < count; ++i) {
-                const auto& crop = cards[i].crop;
-                const double aspect = double(crop.right - crop.left) / (crop.bottom - crop.top);
-                widths[i] = std::lround(imageH * std::clamp(aspect, 1., 2.)) + 2 * pad;
-                widest = std::max(widest, widths[i]);
-                total += widths[i] + pad;
-            }
-            if (side || total <= spanX || imageH <= minH) break;
-            imageH = std::max(minH, imageH - std::max(1, pad / 2));
-        }
-        const LONG height = imageH + 2 * pad + label;
-        LONG cursor = pad;
-        for (int i = 0; i < count; ++i) {
-            const auto cap = (spanX - pad) / (side ? 1 : count) - pad;
-            const LONG width = std::min(side ? widest : widths[i], cap);
-            const LONG x = side ? pad : cursor, y = side ? cursor : pad;
-            cards[i].box = {x, y, x + width, y + height};
-            cursor += (side ? height : width) + pad;
-            if (!fit(i)) return false;
-        }
-        const auto w = cards[count - 1].box.right + pad, h = cards[count - 1].box.bottom + pad;
-        const auto origin = lume_dock::DockPopupOrigin(space, tile, direction, w, h);
-        area = {origin.x, origin.y, origin.x + w, origin.y + h};
+        page = preview::arrange(info.rcWork, panel, tile, layout::popupEdge(edge), dpi, items.size());
+        if (!page.slots) return false;
+        pad = page.pad;
+        label = page.label;
+        area = page.area;
+        cursor = {items.size(), page.slots, focus};
+        bindPage();
+        const LONG w = area.right - area.left, h = area.bottom - area.top;
         font = CreateFontW(-std::lround(13 * dpi), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
         auto region = CreateRoundRectRgn(0, 0, w + 1, h + 1, 4 * pad, 4 * pad);
@@ -306,9 +339,11 @@ struct WindowEffects::State {
     {
         cards[0].source = source;
         count = 1;
+        anchor = tile;
+        display = MonitorFromRect(&anchor, MONITOR_DEFAULTTONULL);
         if (!GetWindowRect(source.hwnd, &from) || IsRectEmpty(&from) ||
-            MonitorFromWindow(source.hwnd, MONITOR_DEFAULTTONULL) != MonitorFromRect(&tile, MONITOR_DEFAULTTONEAREST) ||
-            !UnionRect(&area, &from, &tile) || area.right - area.left > 16384 || area.bottom - area.top > 16384)
+            !display || MonitorFromWindow(source.hwnd, MONITOR_DEFAULTTONULL) != display ||
+            !UnionRect(&area, &from, &tile) || !genie::bounded(area))
             return false;
         if (FAILED(DwmRegisterThumbnail(popup, source.hwnd, &thumbs.front()))) return false;
         SIZE size{};
@@ -319,7 +354,7 @@ struct WindowEffects::State {
         if (slices < 12) return false;
         for (int i = 1; i < slices; ++i)
             if (FAILED(DwmRegisterThumbnail(popup, source.hwnd, &thumbs[i]))) return false;
-        crops = genie::strips(sourceBox, tile, edge, 0, slices);
+        crops = genie::strips(sourceBox, sourceBox, edge, 0, slices);
         OffsetRect(&from, -area.left, -area.top);
         OffsetRect(&tile, -area.left, -area.top);
         return render(0) && show();
@@ -338,6 +373,12 @@ struct WindowEffects::State {
             changed = true;
         }
         if (changed) {
+            // A rounded tail can have no pixels before the clock reaches 1.
+            // Keep the hidden strips reversible through that interval.
+            if (std::all_of(strips.begin(), strips.end(), [](const RECT& r) { return IsRectEmpty(&r); })) {
+                previous = strips;
+                return fade(0);
+            }
             auto mask = genie::silhouette(strips, edge);
             if (!mask) return false;
             if (!SetWindowRgn(popup, mask, FALSE)) { DeleteObject(mask); return false; }
@@ -353,36 +394,77 @@ struct WindowEffects::State {
         return popup && IsWindowVisible(input) && !IsIconic(input) && IsWindowVisible(popup);
     }
 
-    bool selectionPending(double now) const
+    bool select(int index)
     {
-        return chosen >= 0 && now < selectionUntil;
+        if (dismissed || !visible() || !excluded(popup) || index < 0 || index >= count) return false;
+        const auto& card = cards[index];
+        if (card.unavailable || !currentWindow(input, card.source)) return false;
+        dismissed = true;
+        entering = false;
+        const auto token = WPARAM(card.source.token);
+        if (!PostMessageW(input, selected, token, session)) return false;
+        selection = {token, session, AnimationSeconds() + .250};
+        return true;
     }
 
-    bool advance()
+    bool key(WPARAM value, bool fromKeyboard)
+    {
+        const bool choose = value == VK_RETURN || value == VK_SPACE;
+        const auto first = cursor.first();
+        if (!choose && !cursor.move(value)) return false;
+        keyboard = fromKeyboard;
+        pressed = -1;
+        leftAt = 0;
+        if (choose) {
+            if (!confirmMove) select(hot);
+        } else {
+            if (confirmMove) InvalidateRect(popup, nullptr, FALSE);
+            confirmMove = false;
+            if (cursor.first() != first) bindPage();
+            else hover(cursor.focused());
+        }
+        return true;
+    }
+
+    bool sameDisplay() const
+    {
+        return display && display == MonitorFromRect(&anchor, MONITOR_DEFAULTTONULL) &&
+               display == MonitorFromWindow(input, MONITOR_DEFAULTTONULL) &&
+               display == MonitorFromWindow(cards[0].source.hwnd, MONITOR_DEFAULTTONULL);
+    }
+
+    bool advance(double now)
     {
         if (!visible()) return false;
-        const double now = AnimationSeconds();
-        // An already queued frame or watchdog may run before the posted click.
-        // Keep that single selection briefly, still validating every surface.
-        if (dismissed && !selectionPending(now)) return false;
+        // A watchdog may run before the posted click. Keep it briefly and
+        // revalidate the identity, even if the source has no live image.
+        if (dismissed && (!selection.pending(now) || !currentWindow(input, cards[hot].source))) return false;
         if (flight || dismissed || !lastCheck || now - lastCheck >= .064) {
             lastCheck = now;
             if (!excluded(popup)) return false;
-            for (int i = 0; i < count; ++i)
-                if (!usable(input, cards[i].source)) return false;
+            if (flight) {
+                if (!usable(input, cards[0].source) || !sameDisplay() || theme::colors().contrast) return false;
+            } else {
+                for (int i = 0; i < count; ++i) {
+                    auto& card = cards[i];
+                    if (card.unavailable) continue;
+                    if (!currentWindow(input, card.source)) card.unavailable = true;
+                    else if (!thumbs[i] || usable(input, card.source)) continue;
+                    release(i);
+                    InvalidateRect(popup, &card.box, FALSE);
+                }
+            }
         }
         if (dismissed) return true;
         if (flight) {
-            // An app can veto SC_MINIMIZE or restore itself. Never hold a
-            // cover over it indefinitely or issue the command a second time.
-            if (!IsIconic(cards[0].source.hwnd)) return !flyingSince && now - start < .180;
-            if (now - start >= .65 || theme::colors().contrast) return false;
-            if (!flyingSince) flyingSince = now;
-            // A fallback timer can coincide with the display's frame message.
-            // Always measure from the original QPC timestamp, never count ticks.
-            if (now - lastRender < .002) return true;
-            lastRender = now;
-            return render(float((now - flyingSince) / genie::flightSeconds));
+            // Check cancellation even on coincident watchdog and frame ticks.
+            switch (motion.advance(now, IsIconic(cards[0].source.hwnd) != FALSE)) {
+            case genie::Step::wait: return true;
+            case genie::Step::stop: return false;
+            case genie::Step::landed: landed = true; return false;
+            case genie::Step::draw: break;
+            }
+            return render(motion.position());
         }
         if (entering) {
             const auto t = theme::colors().contrast ? 1.f : float((now - start) / .115);
@@ -393,44 +475,30 @@ struct WindowEffects::State {
         // metadata refresh only, independent of display refresh rate.
         if (now - lastRefresh >= .5) {
             lastRefresh = now;
-            for (int i = 0; i < count; ++i) {
-                auto& card = cards[i];
-                SIZE size{};
-                if (FAILED(DwmQueryThumbnailSourceSize(thumbs[i], &size)) || size.cx <= 0 || size.cy <= 0)
-                    return false;
-                const auto crop = visibleCrop(card.source.hwnd, size);
-                if (!EqualRect(&card.crop, &crop)) {
-                    card.crop = crop;
-                    if (!fit(i)) return false;
-                }
-                if (card.source.pid == GetCurrentProcessId()) continue;
-                wchar_t title[128]{};
-                GetWindowTextW(card.source.hwnd, title, ARRAYSIZE(title));
-                if (lstrcmpW(card.title, title) != 0) {
-                    wcscpy_s(card.title, title);
-                    InvalidateRect(popup, &card.box, FALSE);
-                }
-            }
+            for (int i = 0; i < count; ++i)
+                if (!cards[i].unavailable) refresh(i, false);
         }
+        if (keyboard) return true;
         POINT p{};
         if (now - start >= 30 || !GetCursorPos(&p)) return false;
         if (PtInRect(&tile, p) || PtInRect(&area, p)) leftAt = 0;
         else if (!leftAt) leftAt = now;
         else if (now - leftAt > .28) return false;
-        hover(hit({p.x - area.left, p.y - area.top}));
         return true;
     }
 
     void hover(int index)
     {
-        if (hot == index) return;
-        if (hot >= 0) InvalidateRect(popup, &cards[hot].box, FALSE);
+        if (index < 0 || hot == index) return;
+        cursor.index = cursor.first() + index;
         hot = index;
-        if (hot >= 0) InvalidateRect(popup, &cards[hot].box, FALSE);
+        InvalidateRect(popup, nullptr, FALSE);
     }
 
     int hit(POINT p) const
     {
+        if (cursor.before() && PtInRect(&page.back, p)) return back;
+        if (cursor.after() && PtInRect(&page.next, p)) return next;
         for (int i = 0; i < count; ++i) if (PtInRect(&cards[i].box, p)) return i;
         return -1;
     }
@@ -471,8 +539,33 @@ struct WindowEffects::State {
             }
             SetTextColor(dc, i != hot ? c.text : c.contrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : c.accent);
             RECT text{card.box.left + pad, card.box.bottom - label - pad, card.box.right - pad, card.box.bottom - pad};
-            DrawTextW(dc, card.title[0] ? card.title : L"窗口", -1, &text,
+            if (!thumbs[i]) {
+                RECT status{text.left, card.box.top + pad, text.right, text.top};
+                DrawTextW(dc, card.unavailable ? L"窗口不可用" : L"仅标题", -1, &status,
+                          DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            }
+            const bool warn = confirmMove && hot == i && page.slots == cursor.total;
+            DrawTextW(dc, warn ? (L"请重选 · " + card.title).c_str() : card.title.c_str(), -1, &text,
                       DT_NOPREFIX | DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            if (hot == i) {
+                RECT ring = card.box;
+                InflateRect(&ring, -2, -2);
+                DrawFocusRect(dc, &ring);
+            }
+        }
+        if (page.slots < cursor.total) {
+            const auto caption = [&](RECT r, const wchar_t* value, bool enabled) {
+                SetTextColor(dc, enabled ? c.text : c.muted);
+                DrawTextW(dc, value, -1, &r, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            };
+            wchar_t counter[96]{};
+            if (page.counter.right - page.counter.left >= 7 * label)
+                swprintf_s(counter, L"第 %zu / %zu 个窗口    第 %zu / %zu 页", cursor.index + 1,
+                           cursor.total, cursor.first() / page.slots + 1, (cursor.total - 1) / page.slots + 1);
+            else swprintf_s(counter, L"%zu/%zu", cursor.index + 1, cursor.total);
+            caption(page.back, L"◀", cursor.before());
+            caption(page.counter, confirmMove ? L"窗口已变化，请重新选择" : counter, true);
+            caption(page.next, L"▶", cursor.after());
         }
         RestoreDC(dc, saved);
     }
@@ -482,7 +575,15 @@ struct WindowEffects::State {
         auto* s = reinterpret_cast<State*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!s) return DefWindowProcW(hwnd, msg, w, l);
         if (msg == WM_NCDESTROY) s->popup = nullptr;
-        if (msg == WM_CLOSE) { s->chosen = -1; s->dismissed = true; return 0; }
+        // The initial move from (0,0) to a scaled secondary monitor can
+        // change DPI before the popup has even been shown.
+        if (msg == WM_CLOSE || msg == WM_DISPLAYCHANGE || (msg == WM_DPICHANGED && s->shown)) {
+            s->selection = {};
+            s->dismissed = true;
+            ShowWindow(hwnd, SW_HIDE);
+            s->clearThumbs();
+            return 0;
+        }
         if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         if (msg == WM_NCHITTEST && s->flight) return HTTRANSPARENT;
         if (msg == WM_ERASEBKGND) return TRUE;
@@ -498,33 +599,36 @@ struct WindowEffects::State {
             EndPaint(hwnd, &ps);
             return 0;
         }
-        if (!s->flight && msg == WM_MOUSEMOVE) {
+        if (!s->flight && !s->dismissed && msg == WM_MOUSEMOVE) {
             if (!s->tracking) {
                 TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
                 s->tracking = TrackMouseEvent(&track) != FALSE;
             }
+            s->keyboard = false;
             s->hover(s->hit({GET_X_LPARAM(l), GET_Y_LPARAM(l)}));
             return 0;
         }
         if (!s->flight && (msg == WM_CANCELMODE || msg == WM_MOUSELEAVE || msg == WM_CAPTURECHANGED)) {
             s->tracking = false;
             s->pressed = -1;
-            s->hover(-1);
+            if (msg == WM_CANCELMODE) s->selection = {};
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (!s->flight && !s->dismissed && msg == WM_MOUSEWHEEL) {
+            s->key(GET_WHEEL_DELTA_WPARAM(w) > 0 ? VK_PRIOR : VK_NEXT, false);
             return 0;
         }
         if (!s->flight && !s->dismissed && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)) {
             const int i = s->hit({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+            s->keyboard = false;
             s->hover(i);
             if (i >= 0) InvalidateRect(hwnd, &s->cards[i].box, FALSE);
             if (msg == WM_LBUTTONDOWN) s->pressed = i;
             else {
-                if (i >= 0 && i == s->pressed && usable(s->input, s->cards[i].source)) {
-                    s->dismissed = true;
-                    s->entering = false;
-                    if (PostMessageW(s->input, selected, WPARAM(s->cards[i].source.token), 0)) {
-                        s->chosen = i;
-                        s->selectionUntil = AnimationSeconds() + .250;
-                    }
+                if (i == s->pressed) {
+                    if (i == back || i == next) s->key(i == back ? VK_PRIOR : VK_NEXT, false);
+                    else if (i >= 0) s->select(i);
                 }
                 s->pressed = -1;
             }
@@ -534,22 +638,45 @@ struct WindowEffects::State {
     }
 };
 
-WindowEffects::WindowEffects() = default;
+WindowEffects::WindowEffects() : WindowEffects(AnimationSeconds, clientAnimations) {}
+WindowEffects::WindowEffects(double (*clock)(), bool (*enabled)())
+    : motionTime(clock ? clock : AnimationSeconds), motionEnabled(enabled ? enabled : clientAnimations) {}
 WindowEffects::~WindowEffects() = default;
 void WindowEffects::close() { state.reset(); }
 bool WindowEffects::animating() const { return state && (state->flight || state->entering); }
 bool WindowEffects::previewing() const { return state && !state->flight; }
 
+size_t WindowEffects::livePreviews() const
+{
+    if (!previewing()) return 0;
+    return std::count_if(state->thumbs.begin(), state->thumbs.begin() + state->count,
+                         [](HTHUMBNAIL h) { return h != nullptr; });
+}
+
 bool WindowEffects::consumeSelection(WPARAM token)
 {
-    // A posted message alone is not authority to activate a window. Consume
-    // only the click still attached to this exact thumbnail and Catalog ID.
-    if (!state || !state->selectionPending(AnimationSeconds()) ||
-        !state->visible() || !excluded(state->popup)) return false;
-    const auto& source = state->cards[state->chosen].source;
-    if (source.token != token || !usable(state->input, source)) return false;
+    return consumeSelection(token, 0);
+}
+
+bool WindowEffects::consumeSelection(WPARAM token, LPARAM session)
+{
+    if (!previewing() || !state->visible() || !excluded(state->popup)) return false;
+    const auto& source = state->cards[state->hot].source;
+    if (source.token != token || !currentWindow(state->input, source) ||
+        !state->selection.consume(token, session, AnimationSeconds())) return false;
     close();
     return true;
+}
+
+bool WindowEffects::previewKey(WPARAM key)
+{
+    if (!previewing()) return false;
+    if (key == VK_ESCAPE) {
+        close();
+        return true;
+    }
+    if (state->dismissed) return key == VK_RETURN || key == VK_SPACE;
+    return state->key(key, true);
 }
 
 bool WindowEffects::preview(HWND input, const std::vector<IconSource>& sources, RECT tile, unsigned edge,
@@ -559,33 +686,117 @@ bool WindowEffects::preview(HWND input, const std::vector<IconSource>& sources, 
     if (sources.empty() || !IsWindowVisible(input) || IsRectEmpty(&tile) ||
         !std::isfinite(dpi) || dpi <= 0 || dpi > 8) return false;
     auto next = std::make_unique<State>();
-    if (!next->create(input, tile, edge, false) || !next->previews(sources, dpi, reduced)) return false;
+    std::unordered_set<HWND> seen;
+    for (const auto& source : sources) {
+        if (currentWindow(input, source) && seen.insert(source.hwnd).second)
+            next->items.push_back({source, {}});
+    }
+    if (next->items.empty() || !next->create(input, tile, edge, false) || !next->previews(dpi, reduced))
+        return false;
+    state = std::move(next);
+    return true;
+}
+
+bool WindowEffects::preview(HWND input, const PreviewSnapshot& snapshot, RECT tile, unsigned edge,
+                            float dpi, bool reduced)
+{
+    if (snapshot.session <= lastSession) return false;
+    lastSession = snapshot.session;
+    auto next = std::make_unique<State>();
+    IconSource prior{};
+    bool needsMove{};
+    if (previewing() && !state->dismissed && state->input == input && state->session &&
+        state->cards[state->hot].source.app == snapshot.app) {
+        prior = state->cards[state->hot].source;
+        needsMove = state->confirmMove;
+        next->keyboard = state->keyboard;
+    }
+    close();
+    if (!snapshot.app || snapshot.targets.empty() || !IsWindowVisible(input) || IsRectEmpty(&tile) ||
+        !std::isfinite(dpi) || dpi <= 0 || dpi > 8 || edge > 3) return false;
+    next->session = LPARAM(snapshot.session);
+    next->items.reserve(snapshot.targets.size());
+    size_t focus = 0;
+    next->confirmMove = prior.token != 0;
+    uint64_t previous{};
+    for (const auto& target : snapshot.targets) {
+        const auto& window = target.window;
+        // I supplies the native snapshot in strictly increasing token order.
+        if (window.app != snapshot.app || window.token <= previous) return false;
+        previous = window.token;
+        const auto& src = target.source;
+        if (src && (src->app != window.app || src->token != window.token)) return false;
+        if (window.token == prior.token && src && src->hwnd == prior.hwnd && src->pid == prior.pid) {
+            focus = next->items.size();
+            next->confirmMove = needsMove;
+        }
+        next->items.push_back({{window.app, window.token, src ? src->hwnd : nullptr, src ? src->pid : 0},
+                               window.title.empty() ? window.label : window.title});
+    }
+    if (!next->create(input, tile, edge, false) || !next->previews(dpi, reduced, focus)) return false;
     state = std::move(next);
     return true;
 }
 
 bool WindowEffects::minimize(HWND input, IconSource source, RECT tile, unsigned edge, float dpi)
 {
+    // A repeated click while SC_MINIMIZE is still queued must not post it twice.
+    if (flightSession() && input == state->input && genie::sameTarget(state->cards[0].source, source) &&
+        state->visible() && currentWindow(input, source) && !IsIconic(source.hwnd) && state->motion.awaitingMinimize())
+        return true;
     close();
     const auto valid = [&] {
         return IsWindowVisible(input) && usable(input, source) && !IsIconic(source.hwnd) &&
                IsWindowEnabled(source.hwnd) && (GetWindowLongPtrW(source.hwnd, GWL_STYLE) & WS_MINIMIZEBOX);
     };
     if (!valid()) return false;
-    BOOL animate{};
-    if (dpi > 0 && std::isfinite(dpi) && !IsRectEmpty(&tile) && !theme::colors().contrast &&
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0) && animate) {
+    if (dpi > 0 && dpi <= 8 && edge <= 3 && genie::bounded(tile) && !theme::colors().contrast && motionEnabled()) {
         auto next = std::make_unique<State>();
-        if (next->create(input, tile, edge, true) && next->prepare(source)) state = std::move(next);
+        if (next->create(input, tile, edge, true) && next->prepare(source)) {
+            next->motion.begin(motionTime());
+            ++flightSerial;
+            state = std::move(next);
+        }
     }
     if (valid() && PostMessageW(source.hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0)) return true;
     close();
     return false;
 }
 
-void WindowEffects::tick()
+uint64_t WindowEffects::flightSession() const
 {
-    if (state && !state->advance()) close();
+    return state && state->flight && !state->dismissed ? flightSerial : 0;
 }
+
+bool WindowEffects::turnBack(uint64_t session, const IconSource& current, RECT tile, unsigned edge)
+{
+    // A delayed request cannot interrupt a newer flight, even for the same HWND.
+    if (!session || session != flightSession() || !genie::sameTarget(state->cards[0].source, current))
+        return false;
+    if (!state->visible() || !excluded(state->popup) || !usable(state->input, current) ||
+        !IsWindowEnabled(current.hwnd) || !state->sameDisplay() || theme::colors().contrast ||
+        !EqualRect(&tile, &state->anchor) || edge != state->edge) {
+        close();
+        return false;
+    }
+    state->motion.turnBack(motionTime());
+    return true;
+}
+
+std::optional<WindowEffects::Restore> WindowEffects::tickMotion()
+{
+    if (!state || state->advance(state->flight ? motionTime() : AnimationSeconds())) return {};
+    std::optional<Restore> ready;
+    if (state->landed && flightSession()) {
+        const auto& source = state->cards[0].source;
+        if (IsWindowEnabled(source.hwnd))
+            ready = Restore{flightSerial, source.app, source.token, source.hwnd, source.pid};
+    }
+    // Only the owner can activate. No callback survives teardown or F4.
+    close();
+    return ready;
+}
+
+void WindowEffects::tick() { tickMotion(); }
 
 } // namespace vitra::dock
