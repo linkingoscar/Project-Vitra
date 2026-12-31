@@ -533,28 +533,44 @@ HWND reviewDialog(const PROCESS_INFORMATION& child, HWND panel, bool second,
     HWND dialog{};
     unsigned stage{};
     const auto shown = [&] {
-        dialog = GetWindow(panel, GW_ENABLEDPOPUP);
-        if (!dialog || dialog == panel || !IsWindowVisible(dialog))
-            dialog = visible(child.dwProcessId, L"#32770");
-        if (!dialog || dialog == panel || !IsWindowVisible(dialog)) return false;
-        stage = 1;
+        // Other owned windows (notably the icon layer) may precede the
+        // modal in Z order. Check every candidate on the panel's UI thread.
+        struct Search { HWND owner, found; unsigned& seen; } search{panel, nullptr, stage};
+        EnumThreadWindows(GetWindowThreadProcessId(panel, nullptr), [](HWND window, LPARAM data) -> BOOL {
+            auto& s = *reinterpret_cast<Search*>(data);
+            wchar_t type[64]{};
+            GetClassNameW(window, type, ARRAYSIZE(type));
+            if (std::wstring_view(type) != L"#32770" && GetClassLongPtrW(window, GCW_ATOM) != 32770) return TRUE;
+            s.seen |= 1;
+            if (!IsWindowVisible(window)) return TRUE;
+            s.seen |= 2;
+            if (GetWindow(window, GW_OWNER) != s.owner) return TRUE;
+            s.seen |= 4;
+            wchar_t title[128]{};
+            GetWindowTextW(window, title, ARRAYSIZE(title));
+            if (std::wstring_view(title) != L"琉境 · 修复启动绑定") return TRUE;
+            s.seen |= 8;
+            if (!GetDlgItem(window, IDYES) || !GetDlgItem(window, IDNO)) return TRUE;
+            s.found = window;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&search));
+        dialog = search.found;
         DWORD pid{};
-        GetWindowThreadProcessId(dialog, &pid);
-        if (pid != child.dwProcessId || GetWindow(dialog, GW_OWNER) != panel) return false;
-        stage = 2;
-        wchar_t type[24]{};
-        GetClassNameW(dialog, type, ARRAYSIZE(type));
-        if (std::wstring_view(type) != L"#32770" ||
-            !GetDlgItem(dialog, IDYES) || !GetDlgItem(dialog, IDNO)) return false;
-        stage = 3;
-        wchar_t title[128]{};
-        GetWindowTextW(dialog, title, ARRAYSIZE(title));
-        return std::wstring_view(title) == L"琉境 · 修复启动绑定";
+        return dialog && GetWindowThreadProcessId(dialog, &pid) && pid == child.dwProcessId;
     };
     try { waitFor(child.hProcess, shown, "missing repair review"); }
     catch (...) {
         std::fprintf(stderr, "Dock repair: step=%zu popup=%u second=%d\n",
                      size_t(GetPropW(panel, L"TestBindingStep")), stage, int(second));
+        EnumThreadWindows(GetWindowThreadProcessId(panel, nullptr), [](HWND window, LPARAM data) -> BOOL {
+            if (IsWindowVisible(window))
+                std::fprintf(stderr, "Fixture window: atom=%u owner=%d enabled=%d yes=%d no=%d\n",
+                    unsigned(GetClassLongPtrW(window, GCW_ATOM)),
+                    int(GetWindow(window, GW_OWNER) == reinterpret_cast<HWND>(data)),
+                    int(IsWindowEnabled(window)), int(GetDlgItem(window, IDYES) != nullptr),
+                    int(GetDlgItem(window, IDNO) != nullptr));
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(panel));
         throw;
     }
     DWORD_PTR button{};
