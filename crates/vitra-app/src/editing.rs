@@ -25,7 +25,7 @@ impl From<DockStyle> for sys::VgDockStyle {
     fn from(s: DockStyle) -> Self {
         Self {
             alignment: s.alignment, icon_dip: s.icon_dip, spacing: s.spacing,
-            margin: s.margin, intensity: s.intensity, visibility: s.visibility,
+            margin: s.margin, intensity: s.intensity, visibility: s.visibility, theme: s.theme,
         }
     }
 }
@@ -34,7 +34,7 @@ impl From<sys::VgDockStyle> for DockStyle {
     fn from(s: sys::VgDockStyle) -> Self {
         Self {
             alignment: s.alignment, icon_dip: s.icon_dip, spacing: s.spacing,
-            margin: s.margin, intensity: s.intensity, visibility: s.visibility,
+            margin: s.margin, intensity: s.intensity, visibility: s.visibility, theme: s.theme,
         }
     }
 }
@@ -49,6 +49,21 @@ fn edited(mut profiles: Profiles, preset: Preset, values: sys::VgCmd) -> Option<
     material.radius = values.radius;
     profiles.set(preset, material);
     profiles.valid().then_some(profiles)
+}
+
+fn draft(
+    mut next: Profiles, mode: Mode, reason: u32, preset: Preset, values: sys::VgCmd, style: sys::VgDockStyle,
+) -> Option<Profiles> {
+    if reason == sys::VG_EDIT_VISIBILITY {
+        // The menu owns one field. A delayed shortcut cannot replace a newer
+        // theme, layout or optical selection with its older UI snapshot.
+        next.dock.as_mut()?.visibility = style.visibility;
+    } else {
+        if let Some(dock) = &mut next.dock { *dock = style.into(); }
+        if mode == Mode::Live { return edited(next, preset, values); }
+    }
+    // Solid Dock edits must not replace saved optics or select a preset.
+    next.valid().then_some(next)
 }
 
 impl Editor {
@@ -95,21 +110,10 @@ impl Editor {
         let Some(mut request) = controller.settings_command(event.epoch, original, dock) else {
             return host.material_finish(event.seq, false);
         };
-        let draft = || {
-            let mut next = self.saved;
-            if let Some(dock) = &mut next.dock {
-                *dock = style.into();
-            }
-            if mode == Mode::Live && event.reason != sys::VG_EDIT_VISIBILITY {
-                edited(next, original, values)
-            } else {
-                // Solid Dock edits must not replace saved optics or select a preset.
-                next.valid().then_some(next)
-            }
-        };
+        let proposal = || draft(self.saved, mode, event.reason, original, values, style);
         let next = match event.reason {
             sys::VG_EDIT_PREVIEW => {
-                let Some(next) = draft() else { return Ok(()) };
+                let Some(next) = proposal() else { return Ok(()) };
                 let mut cmd = encode(request, &next)?;
                 cmd.op = sys::VG_PREVIEW;
                 return match host.submit_settings(cmd, next.dock.map(Into::into)) {
@@ -118,7 +122,7 @@ impl Editor {
                 };
             }
             sys::VG_EDIT_CANCEL => None,
-            sys::VG_EDIT_APPLY | sys::VG_EDIT_VISIBILITY => draft(),
+            sys::VG_EDIT_APPLY | sys::VG_EDIT_VISIBILITY => proposal(),
             sys::VG_EDIT_UNDO => match self.undo {
                 Some((previous, displayed)) => {
                     request.preset = displayed.unwrap_or(original);
@@ -189,6 +193,24 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_roundtrips_without_shortcuts_or_solid_edits_changing_optics() {
+        let mut saved = Profiles::defaults(true);
+        saved.selected = Preset::Frost;
+        let mut style = DockStyle { theme: 1, icon_dip: 61, ..DockStyle::default() };
+        let input = sys::VgCmd { blur: f32::NAN, ..sys::VgCmd::default() };
+        let next = draft(saved, Mode::Paused, sys::VG_EDIT_APPLY, Preset::Clear, input, style.into()).unwrap();
+        saved.dock = Some(style);
+        assert_eq!(next, saved);
+        let shortcut = DockStyle { visibility: sys::DOCK_AUTO, ..DockStyle::default() };
+        let toggled = draft(next, Mode::Live, sys::VG_EDIT_VISIBILITY, Preset::Clear, input, shortcut.into()).unwrap();
+        style.visibility = sys::DOCK_AUTO;
+        saved.dock = Some(style);
+        assert_eq!(toggled, saved);
+        style.theme = 3;
+        assert!(draft(saved, Mode::Solid, sys::VG_EDIT_APPLY, Preset::Frost, input, style.into()).is_none());
+    }
 
     #[test]
     fn solid_settings_are_dock_only_and_never_resume_capture() {

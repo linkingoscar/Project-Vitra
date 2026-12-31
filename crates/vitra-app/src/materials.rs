@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use vitra_core::{Material, Preset};
 
 const OPTICS_VERSION: u32 = 1;
-const DOCK_VERSION: u32 = 2;
+const LAYOUT_VERSION: u32 = 2;
+const DOCK_VERSION: u32 = 3;
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +25,9 @@ pub(crate) struct DockStyle {
     pub margin: u32,
     pub intensity: u32,
     pub visibility: u32,
+    // Missing only in v2. The envelope check below requires this field in v3.
+    #[serde(default)]
+    pub theme: u32,
 }
 
 impl Default for DockStyle {
@@ -35,6 +39,7 @@ impl Default for DockStyle {
             margin: 12,
             intensity: 100,
             visibility: vitra_sys::DOCK_FLOAT,
+            theme: 0,
         }
     }
 }
@@ -46,6 +51,7 @@ impl DockStyle {
             && (8..=28).contains(&self.spacing)
             && (4..=48).contains(&self.margin)
             && self.intensity <= 100
+            && self.theme <= 2
             && matches!(self.visibility, vitra_sys::DOCK_FLOAT | vitra_sys::DOCK_AUTO | vitra_sys::DOCK_AVOID)
     }
 }
@@ -137,7 +143,8 @@ fn decode(text: &str, dock: bool) -> io::Result<Profiles> {
     // envelope first so that fallback never authorizes a downgrade on save.
     if let Some(version) = value.get("version") {
         let version = version.as_u64();
-        if version != Some(OPTICS_VERSION.into()) && !(dock && version == Some(DOCK_VERSION.into())) {
+        let supported_layout = dock && (version == Some(LAYOUT_VERSION.into()) || version == Some(DOCK_VERSION.into()));
+        if version != Some(OPTICS_VERSION.into()) && !supported_layout {
             return Err(ErrorKind::Unsupported.into());
         }
     }
@@ -149,7 +156,8 @@ fn decode(text: &str, dock: bool) -> io::Result<Profiles> {
     let profiles = &value["profiles"];
     if !profiles["clear"].is_object() || !profiles["frost"].is_object()
         || !profiles["selected"].is_string() || !config.profiles.valid()
-        || (config.version == DOCK_VERSION && !profiles["dock"].is_object())
+        || (config.version >= LAYOUT_VERSION && !profiles["dock"].is_object())
+        || (config.version == DOCK_VERSION) != profiles["dock"].get("theme").is_some()
         || (config.version == OPTICS_VERSION && profiles.get("dock").is_some())
     {
         return Err(ErrorKind::InvalidData.into());
@@ -225,7 +233,7 @@ fn snapshot(path: &Path, dock: bool, writing: bool) -> io::Result<(Profiles, boo
     let mut profiles = saved.unwrap_or_else(|| Profiles::defaults(dock));
     if dock && !safe_start && saved.is_none_or(|p| p.dock.is_none()) {
         // Only v1 and first launch consult the old standalone visibility file.
-        // A v2 backup is authoritative even if the legacy file still exists.
+        // A v2 or v3 backup takes precedence over any legacy file.
         profiles.dock = Some(DockStyle {
             visibility: read_mode(directory).unwrap_or(vitra_sys::DOCK_FLOAT),
             ..DockStyle::default()
@@ -333,8 +341,8 @@ mod tests {
     fn dock_schema_is_bounded_and_does_not_extend_glass_profiles() {
         let mut settings = Profiles::defaults(true);
         for style in [
-            DockStyle { alignment: 1, icon_dip: 32, spacing: 8, margin: 4, intensity: 0, visibility: 0 },
-            DockStyle { alignment: 2, icon_dip: 64, spacing: 28, margin: 48, intensity: 100, visibility: 2 },
+            DockStyle { alignment: 1, icon_dip: 32, spacing: 8, margin: 4, intensity: 0, visibility: 0, theme: 1 },
+            DockStyle { alignment: 2, icon_dip: 64, spacing: 28, margin: 48, intensity: 100, visibility: 2, theme: 2 },
         ] {
             settings.dock = Some(style);
             let text = String::from_utf8(encode_config(&settings).unwrap()).unwrap();
@@ -347,7 +355,7 @@ mod tests {
         for (key, invalid) in [
             ("alignment", 3), ("icon_dip", 31), ("icon_dip", 65), ("spacing", 7),
             ("spacing", 29), ("margin", 3), ("margin", 49), ("intensity", 101),
-            ("visibility", 3), ("unknown", 1),
+            ("visibility", 3), ("theme", 3), ("unknown", 1),
         ] {
             let mut value = source.clone();
             value["profiles"]["dock"][key] = invalid.into();
@@ -359,10 +367,61 @@ mod tests {
             assert!(decode(&value.to_string(), true).is_err());
         }
         assert!(decode(&text.replace("\"margin\":", "\"margin\":12,\"margin\":"), true).is_err());
-        assert!(decode(&text.replace("\"version\": 2", "\"version\": 1"), true).is_err());
+        assert!(decode(&text.replace("\"version\": 3", "\"version\": 1"), true).is_err());
+        assert!(decode(&text.replace("\"version\": 3", "\"version\": 2"), true).is_err());
         let glass = String::from_utf8(encode_config(&Profiles::defaults(false)).unwrap()).unwrap();
         assert!(glass.contains("\"version\": 1") && !glass.contains("\"dock\""));
         assert!(decode(&glass.replace("\"version\": 1", "\"version\": 2"), true).is_err());
+    }
+
+    #[test]
+    fn v2_recovers_layout_from_backup_and_only_migrates_on_commit() {
+        let dir = folder("v2");
+        let path = dir.join("dock-materials.json");
+        let backup = path.with_extension("json.bak");
+        let mut expected = Profiles::defaults(true);
+        let style = DockStyle { alignment: 1, icon_dip: 50, visibility: vitra_sys::DOCK_AUTO, ..DockStyle::default() };
+        expected.dock = Some(style);
+        let mut value: serde_json::Value = serde_json::from_slice(&encode_config(&expected).unwrap()).unwrap();
+        value["profiles"]["dock"].as_object_mut().unwrap().remove("theme");
+        assert!(decode(&value.to_string(), true).is_err()); // v3 requires a theme.
+        value["version"] = LAYOUT_VERSION.into();
+        let bytes = value.to_string();
+        fs::write(&path, "{").unwrap();
+        fs::write(&backup, &bytes).unwrap();
+        fs::write(dir.join("dock-visibility.txt"), "maximized\n").unwrap();
+        let load = || Store::load(Some(dir.clone()), true);
+        let (store, current) = load();
+        assert!(!store.safe_start);
+        assert_eq!(current, expected);
+        let mut next = current;
+        next.dock.as_mut().unwrap().theme = 2;
+        drop(store.stage(&current, &next).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), bytes);
+        store.stage(&current, &next).unwrap().commit().unwrap();
+        assert_eq!(load().1, next);
+        assert_eq!(checked_read(&backup, true).unwrap(), Some(expected));
+        assert_eq!(fs::read(&path).unwrap(), encode_config(&next).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_temporary_files_are_never_promoted_or_overwritten_on_pid_reuse() {
+        let dir = folder("abandoned");
+        let (store, initial) = Store::load(Some(dir.clone()), true);
+        let path = store.path.as_ref().unwrap();
+        let pending = dir.join(format!("dock-materials.json.{}.tmp", std::process::id()));
+        let abandoned = b"not committed";
+        fs::write(&pending, abandoned).unwrap();
+        let mut next = initial;
+        next.dock.as_mut().unwrap().theme = 1;
+        let draft = store.stage(&initial, &next).unwrap();
+        assert_eq!(Store::load(Some(dir.clone()), true).1, initial);
+        draft.commit().unwrap();
+        assert_eq!(checked_read(path, true).unwrap(), Some(next));
+        assert_eq!(fs::read(&pending).unwrap(), abandoned);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -492,7 +551,7 @@ mod tests {
         let mut next = initial;
         next.clear.edge = 5.0;
         let draft = store.stage(&initial, &next).unwrap();
-        let future = r#"{"version":3,"new_profiles":[]}"#;
+        let future = r#"{"version":4,"new_profiles":[]}"#;
         fs::write(path, future).unwrap();
         assert!(draft.commit().is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), future);

@@ -64,47 +64,51 @@ void visibilityProtocol()
     VgHost host;
     for (auto* missing : {static_cast<VgHost*>(nullptr), &host}) {
         require(vg_dock_activity(missing) == VG_DOCK_BLOCKED &&
-                vg_dock_visibility_init(missing, VG_DOCK_AUTO) == VG_INVALID &&
-                vg_dock_visibility_reply(missing, VG_DOCK_BLOCKED, 1, 0) == VG_INVALID,
+                vg_dock_visibility_reply(missing, VG_DOCK_BLOCKED, 1) == VG_INVALID,
                 "visibility accepted a missing or non-Dock host");
     }
     host.dock = std::make_unique<VgHost::Dock>();
     auto& ui = host.dock->visibility;
     require(vg_dock_activity(&host) == VG_DOCK_BLOCKED && ui.mode() == VG_DOCK_FLOAT,
             "Dock did not start blocked in floating mode");
-    require(vg_dock_visibility_init(&host, VG_DOCK_MODE) == VG_INVALID &&
+    auto selectMode = [&](uint32_t mode) {
+        VgDockStyle selected = VG_DOCK_STYLE_DEFAULT;
+        selected.visibility = mode;
+        return vg_dock_style(&host, &selected);
+    };
+    require(selectMode(VG_DOCK_MODE) == VG_INVALID &&
             vg_dock_activity(&host) == VG_DOCK_BLOCKED, "invalid visibility mode changed state");
-    require(vg_dock_visibility_init(&host, VG_DOCK_FLOAT) == VG_OK && !ui.activity(0) &&
-            vg_dock_visibility_reply(&host, vg_dock_activity(&host), 1, 0) == VG_OK &&
+    require(selectMode(VG_DOCK_FLOAT) == VG_OK && !ui.activity(0) &&
+            vg_dock_visibility_reply(&host, vg_dock_activity(&host), 1) == VG_OK &&
             !ui.activity(0), "floating Dock retracted");
 
-    require(vg_dock_visibility_init(&host, VG_DOCK_AUTO) == VG_OK && ui.mode() == VG_DOCK_AUTO &&
+    require(selectMode(VG_DOCK_AUTO) == VG_OK && ui.mode() == VG_DOCK_AUTO &&
             !ui.activity(0), "mode change reused a previous retract request");
     const auto away = vg_dock_activity(&host);
-    require(vg_dock_visibility_reply(&host, away, 2, 0) == VG_INVALID &&
-            vg_dock_visibility_reply(&host, away, 1, 2) == VG_INVALID && !ui.activity(0),
+    require(vg_dock_visibility_reply(&host, away, 2) == VG_INVALID &&
+            !ui.activity(0),
             "invalid visibility reply changed state");
-    require(vg_dock_visibility_reply(&host, away, 1, 0) == VG_OK && ui.activity(0),
+    require(vg_dock_visibility_reply(&host, away, 1) == VG_OK && ui.activity(0),
             "current auto-hide reply did not retract");
     require(!ui.activity(VG_DOCK_NEAR), "pointer entry did not reveal immediately");
     const auto nearSample = vg_dock_activity(&host);
     require((nearSample & VG_DOCK_NEAR) &&
-            vg_dock_visibility_reply(&host, nearSample, 1, 0) == VG_OK && !ui.activity(VG_DOCK_NEAR),
+            vg_dock_visibility_reply(&host, nearSample, 1) == VG_OK && !ui.activity(VG_DOCK_NEAR),
             "retract reply hid the Dock during interaction");
     // Returning to identical activity flags still starts a fresh delay.
     require(!ui.activity(0) && vg_dock_activity(&host) != away &&
-            vg_dock_visibility_reply(&host, away, 1, 0) == VG_EXPIRED && !ui.activity(0),
+            vg_dock_visibility_reply(&host, away, 1) == VG_EXPIRED && !ui.activity(0),
             "stale reply retracted the Dock after pointer exit");
 
-    require(vg_dock_visibility_init(&host, VG_DOCK_AVOID) == VG_OK && ui.mode() == VG_DOCK_AVOID &&
+    require(selectMode(VG_DOCK_AVOID) == VG_OK && ui.mode() == VG_DOCK_AVOID &&
             !ui.activity(VG_DOCK_MAXIMIZED), "maximized-window mode did not await a reply");
     const auto maximized = vg_dock_activity(&host);
     require((maximized & VG_DOCK_MAXIMIZED) &&
-            vg_dock_visibility_reply(&host, maximized, 1, 0) == VG_OK && ui.activity(VG_DOCK_MAXIMIZED) &&
-            vg_dock_visibility_reply(&host, maximized, 0, 0) == VG_OK && !ui.activity(VG_DOCK_MAXIMIZED),
+            vg_dock_visibility_reply(&host, maximized, 1) == VG_OK && ui.activity(VG_DOCK_MAXIMIZED) &&
+            vg_dock_visibility_reply(&host, maximized, 0) == VG_OK && !ui.activity(VG_DOCK_MAXIMIZED),
             "maximized-window decision did not follow current reply");
     require(!ui.activity(VG_DOCK_BLOCKED) &&
-            vg_dock_visibility_reply(&host, vg_dock_activity(&host), 1, 0) == VG_OK &&
+            vg_dock_visibility_reply(&host, vg_dock_activity(&host), 1) == VG_OK &&
             !ui.activity(VG_DOCK_BLOCKED), "blocked Dock accepted retraction");
     std::puts("Dock visibility ABI: modes, interaction and generation checks passed");
     VgEvent event{sizeof(VgEvent)};
@@ -130,6 +134,7 @@ void settingsProtocol()
     host.dock = std::make_unique<VgHost::Dock>();
     require(vg_dock_style(&host, &style) == VG_OK && host.takeStyle()->icon_dip == 44 && !host.takeStyle(),
             "invalid startup style delivery");
+    style.theme = 2;
     style.visibility = VG_DOCK_AUTO;
     host.publish(1, VG_SOLID, VG_MANUAL);
     VgEvent event{sizeof(VgEvent)};
@@ -137,7 +142,7 @@ void settingsProtocol()
             host.poll(0, event) == VG_OK && event.kind == VG_MATERIAL, "solid Dock could not edit layout");
     VgCmd out{sizeof(VgCmd)};
     VgDockStyle input{};
-    require(vg_settings_read(&host, event.seq, &out, &input) == VG_OK && input.visibility == VG_DOCK_AUTO &&
+    require(vg_settings_read(&host, event.seq, &out, &input) == VG_OK && input.visibility == VG_DOCK_AUTO && input.theme == 2 &&
             host.dock->visibility.mode() == VG_DOCK_FLOAT, "preview changed the saved visibility");
     cmd.op = VG_SYNC;
     cmd.flags = VG_ALLOW | VG_RESUME;
@@ -146,7 +151,8 @@ void settingsProtocol()
     cmd.flags = 0;
     for (auto bad : {VgDockStyle{3, 44, 18, 12, 100, 0}, VgDockStyle{0, 65, 18, 12, 100, 0},
                      VgDockStyle{0, 44, 7, 12, 100, 0}, VgDockStyle{0, 44, 18, 49, 100, 0},
-                     VgDockStyle{0, 44, 18, 12, 101, 0}, VgDockStyle{0, 44, 18, 12, 100, 3}}) {
+                     VgDockStyle{0, 44, 18, 12, 101, 0}, VgDockStyle{0, 44, 18, 12, 100, 3},
+                     VgDockStyle{0, 44, 18, 12, 100, 0, 3}}) {
         require(vg_settings_submit(&host, &cmd, &bad) == VG_INVALID &&
                 vg_dock_style(&host, &bad) == VG_INVALID, "invalid style crossed ABI");
     }
@@ -389,6 +395,16 @@ void exercise(VgHost* host)
     const auto stillHidden = next(host);
     require(stillHidden.seq == blocked && stillHidden.kind == VG_REJECTED && prompts() == 2,
             "retry bypassed presentation mode");
+    const auto staleResume = submit(command(VG_SYNC, VG_ALLOW | VG_RESUME));
+    const auto refused = next(host);
+    require(refused.seq == staleResume && refused.kind == VG_REJECTED && prompts() == 2 &&
+            (refused.blockers & VG_PRESENTATION), "SYNC bypassed the presentation latch");
+    SendMessageW(panel, WM_KEYDOWN, VK_F4, 0);
+    VgEvent left{};
+    do { left = next(host, false); } while (left.epoch <= epoch);
+    require(!(left.blockers & VG_PRESENTATION) && (left.blockers & VG_MANUAL) && prompts() == 2,
+            "ending presentation resumed capture");
+    epoch = left.epoch;
     const auto ask = submit(command(VG_SYNC, VG_ALLOW | VG_RESUME));
     const auto denied = next(host);
     require(denied.seq == ask && denied.kind == VG_REJECTED && denied.reason == VG_DENIED &&

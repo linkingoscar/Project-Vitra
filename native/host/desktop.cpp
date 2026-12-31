@@ -4,6 +4,8 @@
 #include "desktop_session.h"
 #include "host.h"
 #include "material_editor.h"
+#include "theme.h"
+#include "lume_dock.h"
 #include "bar.h"
 #include "window_events.h"
 
@@ -103,6 +105,7 @@ struct Panel {
     int drag{HTTRANSPARENT};
     bool registered{}, closing{}, prompting{}, locked{}, disconnected{}, asleep{}, full{}, live{};
     bool manual{}, hidden{}, demo{}, tucked{}, revealing{};
+    bool captureFault{};
     ULONGLONG keepVisibleUntil{GetTickCount64() + 2000};
     const wchar_t* status = L"纯色 · 采集已关闭";
 
@@ -137,6 +140,25 @@ struct Panel {
         return g.hit(p);
     }
 
+    DesktopView renderView() const
+    {
+        // The render thread receives resolved values. Never write theme
+        // overrides back into Rust's user material or read UI colors there.
+        auto next = view;
+        if (bar) next.params.tint_rgb = theme::glassTint(next.params.tint_rgb);
+        return next;
+    }
+
+    bool updateTheme(bool systemChange = false)
+    {
+        const auto mode = bar ? shownStyle.theme : 2u;
+        if (!systemChange && theme::mode() == mode) return false;
+        theme::select(mode);
+        if (editor.visible()) editor.refreshTheme();
+        InvalidateRect(input, nullptr, FALSE);
+        return true;
+    }
+
     bool place()
     {
         auto& g = view.geometry;
@@ -158,7 +180,7 @@ struct Panel {
         if (visual && !SetWindowPos(visual, nullptr, r.left + screen.left, r.top + screen.top, width(r), height(r), flags))
             return false;
         if (bar && IsWindowVisible(input) && !blocked() && !bar->show()) return false;
-        if (session && !session->cancelled()) session->submit(view);
+        if (session && !session->cancelled()) session->submit(renderView());
         if (!live && resized) InvalidateRect(input, nullptr, FALSE);
         return true;
     }
@@ -213,7 +235,9 @@ struct Panel {
         ++epoch;
         manual = true;
         restarting.reset();
+        if (demo && !closing) reason = L"演示模式 · 按 F4 退出";
         status = reason;
+        captureFault = FAILED(hr) && !demo;
         if (session) session->cancel();
         finishing = 0;
         editor.close();
@@ -229,7 +253,8 @@ struct Panel {
             beforeEdit.reset();
         }
         shownStyle = savedStyle;
-        if (bar && (bar->setStyle(savedStyle) || restoreShape) && !closing) layout();
+        const bool restyle = !closing && updateTheme();
+        if (bar && (bar->setStyle(savedStyle) || restoreShape || restyle) && !closing) layout();
         if (!bar && restoreShape && !closing) {
             view.geometry.radiusDip = view.params.radius;
             current = {};
@@ -264,6 +289,16 @@ struct Panel {
             host.intent(material == Material::Clear ? VG_WANT_CLEAR : VG_WANT_FROST);
     }
 
+    void presentation(bool enabled)
+    {
+        demo = enabled;
+        if (bar) bar->presentation(demo);
+        // Revoke locally first. The epoch and VG_PRESENTATION blocker invalidate
+        // queued work, including any consent response from a nested dialog.
+        pause(enabled ? L"演示模式 · 按 F4 退出" : L"已退出演示 · 按 F5 重试玻璃");
+        if (!restricted() && tucked) revealDock();
+    }
+
     void setMaterial(const VgCmd& cmd, bool relayout = false)
     {
         view.params = cmd;
@@ -276,7 +311,7 @@ struct Panel {
             current = {};
             if (!place()) pause(L"显示设置不可用", VG_DEVICE, E_FAIL);
         } else if (session && !session->cancelled()) {
-            session->submit(view);
+            session->submit(renderView());
         }
     }
 
@@ -328,6 +363,8 @@ struct Panel {
         if (!editor.open(input, initial, *defaults, bar ? &savedStyle : nullptr, live)) {
             if (bar) bar->notice(L"无法安全显示琉境设置");
             else MessageBeep(MB_ICONWARNING);
+        } else if (captureFault && !live) {
+            editor.setStatus(status);
         }
     }
 
@@ -342,6 +379,12 @@ struct Panel {
         if (generation != epoch || closing || host.closing()) return;
         if (!consent || blocked() || dock::primaryFullscreen(input, monitor) || IsIconic(input) || !IsWindowVisible(input)) {
             pause(L"纯色 · 采集已关闭", VG_DENIED);
+            return;
+        }
+        // Re-read monitor bounds, DPI and work area before a user-requested
+        // recovery. Never reuse the previous frame, GPU or source.
+        if (!layout()) {
+            pause(L"无法定位主显示器 · 按 F5 重试", VG_DEVICE, E_FAIL);
             return;
         }
         openSource(cmd);
@@ -367,8 +410,10 @@ struct Panel {
                 return;
             }
             manual = false;
+            captureFault = false;
             setMaterial(cmd);
-            session = std::make_unique<DesktopSession>(input, visual, monitor, size, view, epoch, cancellation);
+            if (manual) { restoreAffinity(); return; }
+            session = std::make_unique<DesktopSession>(input, visual, monitor, size, renderView(), epoch, cancellation);
             status = L"等待桌面首帧";
             SetWindowTextW(input, bar ? L"Vitra Dock · 等待首帧" : L"Vitra Glass · 等待首帧");
             InvalidateRect(input, nullptr, FALSE);
@@ -387,15 +432,34 @@ struct Panel {
             SendMessageW(input, WM_CLOSE, 0, 0);
             return;
         }
+        // Consume the receipt first so that any saved style it acknowledges
+        // is already published before the UI reads the style queue.
+        const auto result = host.takeMaterialResult();
         if (bar) {
             if (auto style = host.takeStyle()) {
                 shownStyle = savedStyle = *style;
-                if (bar->setStyle(savedStyle) && !blocked()) layout();
+                const bool changed = updateTheme();
+                if ((bar->setStyle(savedStyle) || changed) && !blocked()) layout();
                 if (!session) observeStyle(input, shownStyle.icon_dip);
             }
         }
-        if (const auto result = host.takeMaterialResult()) {
+        if (result) {
             const auto action = std::exchange(finishing, 0u);
+            if (!*result && beforeEdit) {
+                // Also cover a terminal rejection before the compensating
+                // command could enter the queue. Never re-arm a stopped source.
+                shownStyle = savedStyle;
+                const bool recolor = updateTheme();
+                const bool reshape = bar && bar->setStyle(savedStyle);
+                if (live && session && !session->cancelled() && beforeEdit->size) {
+                    auto original = *beforeEdit;
+                    original.seq = view.params.seq;
+                    setMaterial(original, recolor || reshape);
+                } else if (bar && !blocked() && (recolor || reshape)) {
+                    layout();
+                    observeStyle(input, shownStyle.icon_dip);
+                }
+            }
             beforeEdit.reset();
             if (*result && bar) observeSavedVisibility(input, savedStyle.visibility);
             if (action == VG_EDIT_VISIBILITY && bar) {
@@ -421,14 +485,17 @@ struct Panel {
             quiescing = cmd.seq;
             if (cmd.op == VG_SYNC) {
                 hidden = (cmd.flags & VG_HIDE) != 0;
-                demo = (cmd.flags & VG_DEMO) != 0;
+                if (cmd.flags & VG_DEMO) {
+                    demo = true;
+                    if (bar) bar->presentation(true);
+                }
             }
             pause(L"纯色 · 已停止采集");
             if (!blocked()) ShowWindow(input, SW_SHOWNOACTIVATE);
             return;
         }
-        if (cmd.op == VG_SYNC && (cmd.flags & VG_RESUME) && !session && !suspended() && !full && !tucked) {
-            demo = hidden = false;
+        if (cmd.op == VG_SYNC && (cmd.flags & VG_RESUME) && !demo && !session && !suspended() && !full && !tucked) {
+            hidden = false;
             if (!IsWindowVisible(input)) ShowWindow(input, SW_SHOWNOACTIVATE);
         }
         if (blocked() || demo || prompting || (session && session->cancelled())) {
@@ -468,12 +535,14 @@ struct Panel {
         bool relayout = false;
         if (bar && style) {
             shownStyle = *style;
-            relayout = bar->setStyle(*style, cmd.op == VG_PREVIEW);
+            const bool recolor = updateTheme();
+            relayout = bar->setStyle(*style, cmd.op == VG_PREVIEW) || recolor;
         }
         if (bar && !live && !session && style) {
             // No capture privileges or glass preset changes in solid mode.
             if (relayout && !layout()) {
                 shownStyle = savedStyle;
+                updateTheme();
                 bar->setStyle(savedStyle);
                 if (!layout()) pause(L"显示设置不可用", VG_DEVICE, E_FAIL);
                 host.complete(cmd.seq, VG_REJECTED, VG_DEVICE, E_FAIL);
@@ -503,7 +572,7 @@ struct Panel {
             if (FAILED(error) && !closing) {
                 pause(error == DXGI_ERROR_ACCESS_LOST ? L"桌面采集已中断" :
                       error == E_ACCESSDENIED ? L"系统拒绝采集" :
-                      error == E_NOTIMPL ? L"系统不支持采集" : L"采集或图形设备不可用", VG_DEVICE, error);
+                      error == E_NOTIMPL ? L"系统不支持采集" : L"采集或图形设备不可用 · 按 F5 重试", VG_DEVICE, error);
             } else if (live || awaiting) {
                 pause(L"采集已暂停");
             }
@@ -599,7 +668,7 @@ struct Panel {
             auto paintBuffer = BeginBufferedPaint(target, &rect, BPBF_COMPATIBLEBITMAP, nullptr, &buffer);
             auto dc = paintBuffer ? buffer : target;
             if (bar) {
-                SetDCBrushColor(dc, RGB(26, 38, 63));
+                SetDCBrushColor(dc, theme::colors().panel);
                 FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
             } else {
                 paintDesktopSolid(dc, current.cx, current.cy, view.geometry.scale,
@@ -660,7 +729,7 @@ struct Panel {
         revealing = true;
         ShowWindow(input, SW_SHOWNOACTIVATE);
         revealing = false;
-        bar->status(false, false, L"纯色 · 从 V 菜单重新开启玻璃");
+        bar->status(false, false, demo ? L"演示模式 · 按 F4 退出" : L"纯色 · 从 V 菜单重新开启玻璃");
         bar->show();
         publish();
         return IsWindowVisible(input) != FALSE;
@@ -674,7 +743,6 @@ struct Panel {
             host.activity(VG_DOCK_BLOCKED);
             return;
         }
-        if (!tucked && state.saveFailed.exchange(false)) bar->notice(L"隐藏设置仅本次有效");
         const auto mode = state.mode();
         if (mode == VG_DOCK_FLOAT) {
             if (tucked) revealDock();
@@ -692,7 +760,14 @@ struct Panel {
         zone.bottom = g.area.bottom;
         if (tucked) zone.top = zone.bottom - std::max(1L, std::lround(20 * g.scale));
         POINT p{};
-        const bool nearby = !dockPointer(input, p) || PtInRect(&zone, relative(p)) ||
+        const bool known = dockPointer(input, p);
+        const auto local = relative(p);
+        const lume_dock::Screen display{{0, 0, width(screen), height(screen)}, g.area};
+        // Lume's work-area edge also reveals a left/right-aligned Dock
+        // outside its footprint. Never consume the taskbar's own pixels.
+        const bool edge = tucked && known &&
+            lume_dock::DockSummonEdge::AtEdge(local, display, lume_dock::Edge::Bottom);
+        const bool nearby = demo || !known || edge || PtInRect(&zone, local) ||
             GetTickCount64() < keepVisibleUntil || bar->interacting() || editor.visible() || finishing;
         const bool retract = host.activity((nearby ? VG_DOCK_NEAR : 0) |
                                             (maximized ? VG_DOCK_MAXIMIZED : 0));
@@ -713,7 +788,7 @@ struct Panel {
             if (events.consume(std::exchange(refreshPending, 0)) && bar) bar->windowsChanged();
         }
         if (!closing && !prompting && !suspended())
-            restrict(full, dock::primaryFullscreen(input, monitor));
+            restrict(full, scriptedFullscreen(input) || dock::primaryFullscreen(input, monitor));
         reconcile();
         updateVisibility();
         if (bar && !blocked() && !prompting && IsWindowVisible(input) && !IsIconic(input) &&
@@ -730,6 +805,13 @@ struct Panel {
 
     LRESULT handle(UINT msg, WPARAM w, LPARAM l)
     {
+        if (msg == WM_KEYDOWN && (w == VK_F4 || w == VK_F5)) {
+            if (closing || (l & (1LL << 30))) return 0;
+            if (w == VK_F4) presentation(!demo);
+            else if (!live && !session && !demo) request(view.material);
+            else if (bar && demo) bar->notice(L"请先按 F4 退出演示模式");
+            return 0;
+        }
         if (msg == MaterialEditor::changed) {
             if (editor.visible() && w >= VG_EDIT_PREVIEW && w <= VG_EDIT_CANCEL) edit(uint32_t(w));
             return 0;
@@ -853,7 +935,12 @@ struct Panel {
             if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) restrict(asleep, false);
             listen();
             return TRUE;
+        case WM_SYSCOLORCHANGE:
         case WM_SETTINGCHANGE:
+            if (monitor && !closing && updateTheme(true) && !blocked()) {
+                if (bar && IsWindowVisible(input)) bar->show();
+                if (bar && live && session && !session->cancelled()) session->submit(renderView());
+            }
             if (w != SPI_SETWORKAREA) break;
             [[fallthrough]];
         case WM_DPICHANGED:
@@ -897,6 +984,7 @@ LRESULT CALLBACK inputProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 
 int run(HINSTANCE instance, VgHost& host)
 {
+    theme::select(host.dock ? 0u : 2u);
     WNDCLASSW wc{};
     wc.hInstance = instance;
     wc.lpfnWndProc = visualProc;

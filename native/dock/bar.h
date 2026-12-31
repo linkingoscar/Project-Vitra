@@ -33,6 +33,9 @@ public:
     bool interacting() const;
     void notice(const wchar_t* text);
     void status(bool live, bool frost, const wchar_t* message = nullptr);
+    // pause() publishes status after cancelling and hiding the capture.
+    // Never wait on Explorer before the local stop.
+    void presentation(bool active) { presenting = active; }
     bool protect(DWORD affinity);
     bool excluded() const;
     bool sync(bool poll);
@@ -78,7 +81,7 @@ private:
     atrium::TaskbarVolumeWheel pageWheel;
     std::optional<double> pointerX;
     UINT scanInterval{1000};
-    bool animating{}, reduced{}, clockFailed{};
+    bool animating{}, reduced{}, clockFailed{}, tracking{}, presenting{};
     int count() const { return int(art.tiles.size()); }
     int hit(LPARAM l) const;
     bool pinned(uint64_t app) const;

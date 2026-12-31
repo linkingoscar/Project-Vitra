@@ -20,6 +20,13 @@
         "copy": "native/modules/atrium/taskbar_volume_gesture.h"
       },
       {
+        "source": "native/core/ui/popup_theme.cpp",
+        "blob": "593c55ef4ecb2ec9ba0ca9163d1e73e05448960c",
+        "adapted": [
+          "native/dock/theme.h"
+        ]
+      },
+      {
         "source": "native/core/ui/touch_gestures.h",
         "blob": "89dd6fc257306f224f38108947eaee161a26de7a",
         "copy": "native/modules/atrium/touch_gestures.h"
@@ -112,6 +119,7 @@
         "source": "src/config/storage.rs",
         "blob": "509b9f626895239916e47f2c857803794e7f1d43",
         "adapted": [
+          "crates/vitra-app/src/dock.rs",
           "crates/vitra-app/src/materials.rs"
         ]
       },
@@ -167,6 +175,13 @@
         "blob": "2c89eeb7bb249a60ebab614b5e8a56886dc54442",
         "adapted": [
           "crates/vitra-core/src/positioning.rs"
+        ]
+      },
+      {
+        "source": "libs/core/src/system_state/ui_colors.ts",
+        "blob": "e3d3095fa02c6731aee7caef5862c5828c15b269",
+        "adapted": [
+          "native/dock/theme.h"
         ]
       },
       {
@@ -241,6 +256,13 @@
         "blob": "8503033fe80846462b62d17e7b440e06bf7a362b",
         "adapted": [
           "native/host/material_editor.cpp"
+        ]
+      },
+      {
+        "source": "native-rebuild/platform/windows/widget_ui/windows_theme.h",
+        "blob": "27b09310d8eeb3a0c00615e23ca7bda9128542ae",
+        "adapted": [
+          "native/dock/theme.h"
         ]
       },
       {

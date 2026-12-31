@@ -25,7 +25,8 @@ NOTIFYICONDATAW Tray::data() const
     info.hWnd = window;
     info.uID = id;
     info.uFlags = NIF_TIP | NIF_SHOWTIP;
-    const auto* state = mode == Mode::Solid ? L"纯色" : mode == Mode::Frost ? L"磨砂玻璃" : L"清透玻璃";
+    const auto* state = mode == Mode::Presentation ? L"演示模式 · 纯色" : mode == Mode::Solid ? L"纯色" :
+                        mode == Mode::Frost ? L"磨砂玻璃" : L"清透玻璃";
     swprintf_s(info.szTip, L"Vitra Dock · %ls\n左键聚焦，右键打开菜单", state);
     return info;
 }
@@ -78,9 +79,9 @@ void Tray::install()
     version4 = notify(NIM_SETVERSION, info);
 }
 
-void Tray::status(bool live, bool frost)
+void Tray::status(bool live, bool frost, bool presenting)
 {
-    const auto next = !live ? Mode::Solid : frost ? Mode::Frost : Mode::Clear;
+    const auto next = presenting ? Mode::Presentation : !live ? Mode::Solid : frost ? Mode::Frost : Mode::Clear;
     if (mode == next) return;
     mode = next;
     if (!window || waiting) return;

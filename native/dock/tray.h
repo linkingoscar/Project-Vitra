@@ -25,13 +25,13 @@ public:
     Tray& operator=(const Tray&) = delete;
 
     void start(HWND owner);
-    void status(bool live, bool frost);
+    void status(bool live, bool frost, bool presenting = false);
     void stop();
     std::optional<Event> handle(UINT msg, WPARAM w, LPARAM l);
 
 private:
     static constexpr UINT id = 1;
-    enum class Mode { Solid, Clear, Frost };
+    enum class Mode { Solid, Clear, Frost, Presentation };
     Notify notify;
     HWND window{};
     UINT taskbarCreated{}, retryMs{1000};

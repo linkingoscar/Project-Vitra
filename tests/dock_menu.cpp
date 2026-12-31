@@ -1,9 +1,11 @@
 // Interact only with a private menu and a dummy owner. No real launch targets.
 #include "menu.h"
+#include "visuals.h"
 
 #include <cstdio>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace {
 using namespace vitra::dock;
@@ -84,12 +86,49 @@ void scrolling()
     require(list.current == 1, "a complete wheel notch was lost");
 }
 
-unsigned selected{}, dismissed{};
+unsigned selected{}, dismissed{}, presentation{};
 LRESULT CALLBACK ownerProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 {
     if (msg == Menu::selected) { ++selected; return 0; }
     if (msg == Menu::dismissed) { ++dismissed; return 0; }
+    if (msg == WM_KEYDOWN && w == VK_F4) { ++presentation; return 0; }
     return DefWindowProcW(hwnd, msg, w, l);
+}
+
+void themePixels(HWND window)
+{
+    namespace theme = vitra::theme;
+    require(theme::resolve(2, false).panel == theme::resolve(0, true).panel &&
+            theme::resolve(2, true).panel == theme::resolve(1, false).panel,
+            "system setting overrode explicit mode or could not follow Explorer");
+    RECT r{};
+    GetClientRect(window, &r);
+    // Ask only our dummy command list to paint into a private 32-bit DIB.
+    HDC dc = CreateCompatibleDC(nullptr);
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), r.right, -r.bottom, 1, 32, BI_RGB};
+    void* pixels{};
+    HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    auto previous = SelectObject(dc, bitmap);
+    const auto sample = [&](uint32_t mode) {
+        theme::select(mode);
+        SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), 0);
+        return std::pair{GetPixel(dc, 170, 26), GetPixel(dc, 170, 62)};
+    };
+    const auto day = sample(0);
+    const auto night = sample(1);
+    const auto restored = sample(0);
+    SelectObject(dc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    require(day == restored && day.first != CLR_INVALID && day.second != CLR_INVALID &&
+            day.first != day.second && night.first != night.second, "missing selection or failure to restore palette");
+    if (!theme::colors().contrast) {
+        require(day.first == theme::resolve(0, false).selection && night.first == theme::resolve(1, false).selection &&
+                theme::luminance(day.second) > 200 && theme::luminance(night.second) < 70,
+                "popup did not render both illumination modes");
+    }
+    std::puts("Dock theme: light, dark, system mapping, popup pixels and rollback passed");
 }
 
 void interaction()
@@ -116,6 +155,12 @@ void interaction()
         UpdateWindow(menu.window);
     };
     const auto key = [&](WPARAM code) { SendMessageW(menu.window, WM_KEYDOWN, code, 0); };
+    menu.show({{L"琉境设置…     F2", Action::MaterialEditor}, {L"演示模式     F4", Action::Presentation},
+               {L"退出", Action::Quit}}, 400, 540, {0, 0, 800, 600}, 1);
+    themePixels(menu.window);
+    key(VK_F4);
+    require(presentation == 1 && dismissed == 1 && !selected && !IsWindowVisible(menu.window) &&
+            GetCapture() != menu.window, "menu swallowed the presentation shortcut");
     show();
     key(VK_END);
     key(VK_PRIOR);
@@ -139,7 +184,7 @@ void interaction()
     require(selected == 3 && menu.chosen.value == 2040, "scrolled pointer hit");
     show();
     key(VK_ESCAPE);
-    require(dismissed == 1 && selected == 3 && !IsWindowVisible(menu.window) &&
+    require(dismissed == 2 && selected == 3 && !IsWindowVisible(menu.window) &&
             GetCapture() != menu.window, "Escape did not dismiss the menu and release capture");
 }
 } // namespace
@@ -147,9 +192,13 @@ void interaction()
 int main()
 {
     try {
+        Gdiplus::GdiplusStartupInput options;
+        ULONG_PTR token{};
+        require(Gdiplus::GdiplusStartup(&token, &options, nullptr) == Gdiplus::Ok, "GDI+ unavailable");
         placement();
         scrolling();
         interaction();
+        Gdiplus::GdiplusShutdown(token);
         std::puts("Dock menu: work area, wheel, reduced motion, type-ahead, focus and hit testing passed");
         return 0;
     } catch (const std::exception& e) {

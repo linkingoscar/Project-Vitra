@@ -72,7 +72,7 @@ impl AutoHide {
         activity.near_or_interacting = sample & sys::DOCK_NEAR != 0;
         self.deadline = if retract { None } else { self.policy.deadline(requested, &activity, DELAY) };
         if self.reply != Some((sample, retract)) {
-            host.reply_visibility(sample, retract, false)?;
+            host.reply_visibility(sample, retract)?;
             self.reply = Some((sample, retract));
         }
         Ok(())

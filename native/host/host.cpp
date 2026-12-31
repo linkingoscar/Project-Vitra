@@ -9,12 +9,12 @@
 namespace {
 std::atomic_flag inUse{};
 
-static_assert(sizeof(VgDockStyle) == 24);
+static_assert(sizeof(VgDockStyle) == 28 && offsetof(VgDockStyle, theme) == 24);
 bool validStyle(const VgDockStyle& s)
 {
     return s.alignment <= 2 && s.icon_dip >= 32 && s.icon_dip <= 64 &&
            s.spacing >= 8 && s.spacing <= 28 && s.margin >= 4 && s.margin <= 48 &&
-           s.intensity <= 100 && s.visibility <= VG_DOCK_AVOID;
+           s.intensity <= 100 && s.visibility <= VG_DOCK_AVOID && s.theme <= 2;
 }
 
 bool valid(const VgCmd& cmd)

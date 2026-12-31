@@ -132,8 +132,9 @@ void chart(Graphics& g)
 
 void menu(Graphics& g, const Art& art)
 {
-    box(g, {1, 1, 46, 46}, 23, ink(0x324568, 247), ink(0x101b36, 250));
-    edge(g, {1, 1, 46, 46}, 23, ink(0xe9ffff, 152), 1.3f);
+    const auto& c = theme::colors();
+    box(g, {1, 1, 46, 46}, 23, ink(c.dim ? 0x414f88 : 0x324568, 247), ink(0x101b36, 250));
+    edge(g, {1, 1, 46, 46}, 23, brush(c.dim ? c.accent : c.card, 194), 1.3f);
     const Point left[]{{9, 14}, {17, 14}, {26, 30}, {24, 37}};
     const Point right[]{{30, 11}, {39, 11}, {25, 37}, {20, 32}};
     LinearGradientBrush azure(PointF(11, 13), PointF(25, 37), ink(0x91ffff), ink(0x3a88ee));
@@ -165,8 +166,9 @@ void paintTile(Graphics& g, const Art& art, int index, RECT r, int height, float
     g.ScaleTransform(size / 48, size / 48);
     const float radius = system ? 24.f : 13.f;
     if (art.focused == index) {
-        edge(g, {-3, -3, 54, 54}, radius, ink(0x11264e, 185), 4.7f);
-        edge(g, {-3, -3, 54, 54}, radius, ink(0xe1fcff), 2.2f);
+        const auto& c = theme::colors();
+        edge(g, {-3, -3, 54, 54}, radius, brush(c.dim ? c.card : c.text, 211), 4.7f);
+        edge(g, {-3, -3, 54, 54}, radius, brush(c.dim ? c.text : c.card), 2.2f);
     }
     // Tight, feathered underprint keeps the glyphs legible on light glass.
     for (int i = 0; i < 4; ++i) {
@@ -194,15 +196,16 @@ void paintTile(Graphics& g, const Art& art, int index, RECT r, int height, float
     g.Restore(saved);
     if (!tile || (!tile->count && !tile->active)) return;
     const float bottom = height - 9 * scale;
+    const auto& c = theme::colors();
     if (tile->active) {
-        line(g, cx - 6*scale, bottom, cx + 6*scale, bottom, 5.8f*scale, ink(0x081b3e, 159));
-        line(g, cx - 6*scale, bottom, cx + 6*scale, bottom, 3.3f*scale, ink(0x78f6ff));
+        line(g, cx - 6*scale, bottom, cx + 6*scale, bottom, 5.8f*scale, brush(c.card, 218));
+        line(g, cx - 6*scale, bottom, cx + 6*scale, bottom, 3.3f*scale, brush(c.accent));
     } else {
         const bool multi = tile->count > 1;
         for (int i = 0; i < (multi ? 2 : 1); ++i) {
             const float dot = cx + (multi ? (i ? 3.6f : -3.6f)*scale : 0);
-            disc(g, dot, bottom, 3*scale, ink(0x0a1b3e, 125));
-            disc(g, dot, bottom, 1.9f*scale, ink(0xffffff, 244));
+            disc(g, dot, bottom, 3*scale, brush(c.panel, 204));
+            disc(g, dot, bottom, 1.9f*scale, brush(c.text, 244));
         }
     }
 }
@@ -234,11 +237,12 @@ void bubble(Graphics& g, int width, int height, float scale, const Art& art)
     const float x = std::clamp(anchor - w*0.5f, margin, std::max(margin, width - w - margin));
     const float y = height - (art.metrics.body() + (notice ? 52 : 55)) * scale;
     const float h = 31 * scale;
-    box(g, {x, y+2*scale, w, h}, 11*scale, ink(0x09142d, 50), ink(0x09142d, 73));
+    const auto& c = theme::colors();
+    if (!c.contrast) box(g, {x, y+2*scale, w, h}, 11*scale, ink(0x09142d, 50), ink(0x09142d, 73));
     const RectF bounds(x, y, w, h);
-    box(g, bounds, 11*scale, ink(0xffffff, 247), palette::brush(palette::mist, 239));
-    edge(g, bounds, 11*scale, palette::brush(palette::outline, 214), scale);
-    const SolidBrush text(palette::brush(palette::text));
+    box(g, bounds, 11*scale, brush(c.card, c.contrast ? 255 : 247), brush(c.panel, c.contrast ? 255 : 238));
+    edge(g, bounds, 11*scale, brush(c.outline, c.contrast ? 255 : 216), scale);
+    const SolidBrush text(brush(c.text));
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     g.DrawString(label, -1, &font, RectF(x+6*scale, y, w-12*scale, h), &format, &text);
 }
@@ -306,8 +310,9 @@ void paintArt(void* pixels, int width, int height, float scale, const Art& art)
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
     const float x = width - layout::dividerInset * scale, y = height - art.metrics.baseline() * scale;
-    line(g, x, y-19*scale, x, y+19*scale, 2*scale, ink(0x0a1838, 89));
-    line(g, x+scale, y-19*scale, x+scale, y+19*scale, scale, ink(0xffffff, 158));
+    const auto& c = theme::colors();
+    line(g, x, y-19*scale, x, y+19*scale, 2*scale, brush(c.text, 106));
+    line(g, x+scale, y-19*scale, x+scale, y+19*scale, scale, brush(c.panel, 178));
     for (int i = 0; i <= int(art.tiles.size()); ++i)
         paintTile(g, art, i, tileRect(i, width, height, scale, art), height, scale);
     bubble(g, width, height, scale, art);

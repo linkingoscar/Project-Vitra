@@ -2,7 +2,7 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
-pub const VG_ABI_VERSION: u32 = 0x0001_0000;
+pub const VG_ABI_VERSION: u32 = 0x0002_0000;
 
 pub const VG_SYNC: u32 = 1;
 pub const VG_PREVIEW: u32 = 2;
@@ -46,8 +46,10 @@ pub struct VgDockStyle {
     pub margin: u32,
     pub intensity: u32,
     pub visibility: u32,
+    pub theme: u32,
 }
-const _: () = assert!(std::mem::size_of::<VgDockStyle>() == 24);
+const _: () = assert!(std::mem::size_of::<VgDockStyle>() == 28);
+const _: () = assert!(std::mem::offset_of!(VgDockStyle, theme) == 24);
 
 pub const VG_DOCK_VERSION: u32 = 0x0003_0000;
 pub const VG_DOCK_ROLLBACK: u32 = 1;
@@ -188,6 +190,7 @@ pub struct VgDockScene {
 }
 
 unsafe extern "C" {
+    pub fn vg_confirm_recovery(dock: u32) -> u32;
     pub fn vg_create(abi: u32, out: *mut *mut VgHost) -> i32;
     pub fn vg_create_dock(abi: u32, initial: *const VgDockScene, out: *mut *mut VgHost) -> i32;
     pub fn vg_create_dock_with_pins(
@@ -211,7 +214,7 @@ unsafe extern "C" {
 }
 
 const _: () = {
-    assert!(VG_ABI_VERSION == 0x0001_0000);
+    assert!(VG_ABI_VERSION == 0x0002_0000);
     assert!(size_of::<VgCmd>() == 72);
     assert!(align_of::<VgCmd>() == 8);
     assert!(offset_of!(VgCmd, size) == 0);

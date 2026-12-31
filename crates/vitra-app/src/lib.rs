@@ -3,6 +3,7 @@
 mod dock;
 mod editing;
 mod materials;
+mod startup;
 
 use materials::Profiles;
 use std::process::ExitCode;
@@ -51,7 +52,9 @@ fn mode(event: sys::VgEvent) -> Mode {
     }
 }
 
-fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Result<(), i32> {
+fn drive(
+    host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>, mut startup: startup::Startup,
+) -> Result<(), i32> {
     let mut editor = editing::Editor::open(host, dock.is_some())?;
     let mut controller = Controller::with_preset(solid || editor.safe_start(), editor.saved.selected);
     let mut visibility = editor.saved.dock.map(|s| dock::autohide::AutoHide::start(s.visibility));
@@ -83,6 +86,7 @@ fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Res
                     }
                 }
                 sys::VG_STATE => {
+                    startup.ready();
                     controller.state(event.epoch, mode(event));
                     editor.state(event.epoch, mode(event));
                 }
@@ -125,14 +129,18 @@ fn drive(host: &mut sys::Host, solid: bool, mut dock: Option<dock::Dock>) -> Res
 }
 
 fn run(with_dock: bool) -> Result<(), i32> {
+    let flag = |name: &str| std::env::args_os().skip(1).any(|arg| arg == name);
+    let Some(startup) = startup::Startup::begin(with_dock, flag("--safe-mode")) else {
+        return Ok(());
+    };
     let dock = with_dock.then(dock::Dock::load);
-    let solid = std::env::args_os().skip(1).any(|arg| arg == "--solid")
+    let solid = startup.solid || flag("--solid")
         || dock.as_ref().is_some_and(|d| d.safe_start);
     let mut host = match &dock {
         Some(model) => model.start()?,
         None => sys::Host::create()?,
     };
-    let result = drive(&mut host, solid, dock);
+    let result = drive(&mut host, solid, dock, startup);
     loop {
         match host.close(2_000) {
             Ok(()) => return result,

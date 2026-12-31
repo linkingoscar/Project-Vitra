@@ -1,5 +1,6 @@
 #include "menu.h"
 #include "visuals.h"
+#include <uxtheme.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -7,6 +8,19 @@
 namespace vitra::dock {
 namespace {
 constexpr UINT_PTR glide = 44;
+
+size_t shortcutOffset(const Row& row)
+{
+    // Do not interpret application or window titles as keyboard bindings.
+    switch (row.action) {
+    case Action::Clear: case Action::Frost: case Action::Pause:
+    case Action::MaterialEditor: case Action::UndoMaterial:
+    case Action::Presentation: case Action::RetryGlass:
+        return row.text.rfind(L"     ");
+    default:
+        return std::wstring::npos;
+    }
+}
 }
 
 bool Menu::create(HWND parent)
@@ -36,9 +50,6 @@ void Menu::show(std::vector<Row> items, int x, int bottom, RECT work, float dpi)
     const auto& bounds = box.bounds;
     const int height = bounds.bottom - bounds.top;
     const int width = bounds.right - bounds.left;
-    HIGHCONTRASTW contrast{sizeof(contrast)};
-    highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
-                   (contrast.dwFlags & HCF_HIGHCONTRASTON);
     BOOL enabled{};
     reduced = !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || !enabled;
     if (font) DeleteObject(font);
@@ -111,25 +122,26 @@ void Menu::type(wchar_t key)
     if (!find(list.current + 1)) prefix.clear();
 }
 
-void Menu::paint()
+void Menu::paint(HDC dc, RECT r) const
 {
-    PAINTSTRUCT ps{};
-    HDC dc = BeginPaint(window, &ps);
-    RECT r{};
-    GetClientRect(window, &r);
     const int saved = SaveDC(dc);
     if (font) SelectObject(dc, font);
     SelectObject(dc, GetStockObject(DC_BRUSH));
     SelectObject(dc, GetStockObject(NULL_PEN));
     SetBkMode(dc, TRANSPARENT);
-    namespace palette = vitra::visuals::palette;
-    SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_MENU) : palette::mist);
+    const auto& c = theme::colors();
+    const bool highContrast = c.contrast;
+    SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_MENU) : c.panel);
     FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    if (!highContrast) {
-        SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCPenColor(dc, palette::outline);
-        RoundRect(dc, 0, 0, r.right, r.bottom, 4 * pad, 4 * pad);
-        SelectObject(dc, GetStockObject(NULL_PEN));
+    if (!highContrast && pad > 0 && r.right > 1 && r.bottom > 1) {
+        using namespace visuals;
+        Graphics g(dc);
+        g.SetPageUnit(UnitPixel);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        const RectF panel(.5f, .5f, float(r.right - 1), float(r.bottom - 1));
+        box(g, panel, 2.f * pad, brush(c.card), brush(c.panel));
+        edge(g, panel, 2.f * pad, brush(c.outline), 1.f);
+        line(g, 2.f * pad, 2.f, r.right - 2.f * pad, 2.f, 1.f, ink(0xffffff, c.dim ? 36 : 211));
     }
     IntersectClipRect(dc, 0, pad, r.right, r.bottom - pad);
     const int offset = list.offset();
@@ -139,24 +151,41 @@ void Menu::paint()
         const int top = pad + i * list.line - offset;
         RECT text{pad * 2, top, r.right - pad * 2, top + list.line};
         if (i == list.current) {
-            SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_HIGHLIGHT) : palette::selection);
+            SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_HIGHLIGHT) :
+                                  pressed == i ? c.press : c.selection);
             RoundRect(dc, pad, text.top, r.right - pad, text.bottom, 2 * pad, 2 * pad);
+            if (!highContrast) {
+                SetDCBrushColor(dc, c.accent);
+                RoundRect(dc, pad + 1, top + list.line / 4, pad + 1 + std::max(2, pad / 3),
+                          top + list.line * 3 / 4, pad / 2, pad / 2);
+            }
         }
-        const auto ink = row.action == Action::Quit ? palette::destructive :
-                         i == list.current || row.action == Action::MaterialEditor ? palette::accent : palette::text;
+        const auto ink = row.action == Action::Quit ? c.destructive :
+                         i == list.current || row.action == Action::MaterialEditor ? c.accent : c.text;
         SetTextColor(dc, highContrast ? GetSysColor(i == list.current ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT) : ink);
-        DrawTextW(dc, row.text.c_str(), -1, &text,
-                  DT_END_ELLIPSIS | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        constexpr UINT flags = DT_END_ELLIPSIS | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        const auto suffix = text.right - text.left > list.line * 4 ? shortcutOffset(row) : std::wstring::npos;
+        if (suffix != std::wstring::npos) {
+            RECT key{text.right - list.line, text.top, text.right, text.bottom};
+            text.right = key.left - pad;
+            if (!highContrast) {
+                SetDCBrushColor(dc, i == list.current ? c.card : c.panel);
+                RoundRect(dc, key.left, key.top + pad, key.right, key.bottom - pad, pad, pad);
+                SetTextColor(dc, i == list.current ? c.accent : c.secondary);
+            }
+            DrawTextW(dc, row.text.c_str() + suffix + 5, -1, &key, flags | DT_CENTER);
+            if (!highContrast) SetTextColor(dc, ink);
+        }
+        DrawTextW(dc, row.text.c_str(), suffix == std::wstring::npos ? -1 : int(suffix), &text, flags);
     }
     if (list.scroll.Scrolls()) {
         const int height = list.shown * list.line;
         const int thumb = std::clamp(height * list.shown / list.count, std::min(height, 2 * pad), height);
         const int y = pad + MulDiv(offset, height - thumb, int(list.scroll.Max()));
-        SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_MENUTEXT) : palette::accent);
+        SetDCBrushColor(dc, highContrast ? GetSysColor(COLOR_MENUTEXT) : c.accent);
         Rectangle(dc, r.right - pad + 1, y, r.right - pad / 2, y + thumb);
     }
     RestoreDC(dc, saved);
-    EndPaint(window, &ps);
 }
 
 LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
@@ -174,7 +203,26 @@ LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         m.window = nullptr;
         return 0;
     }
-    if (msg == WM_PAINT) { m.paint(); return 0; }
+    if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
+        RECT area{};
+        GetClientRect(hwnd, &area);
+        if (msg == WM_PRINTCLIENT) {
+            // Keep application and window titles on the owning UI thread.
+            if (w && InSendMessageEx(nullptr) == ISMEX_NOSEND) m.paint(reinterpret_cast<HDC>(w), area);
+            return 0;
+        }
+        PAINTSTRUCT ps{};
+        const auto target = BeginPaint(hwnd, &ps);
+        HDC buffer{};
+        const auto paint = BeginBufferedPaint(target, &area, BPBF_COMPATIBLEBITMAP, nullptr, &buffer);
+        m.paint(paint ? buffer : target, area);
+        if (paint) EndBufferedPaint(paint, TRUE);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_SETTINGCHANGE || msg == WM_SYSCOLORCHANGE) {
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
     if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_CLOSE) { m.close(true); return 0; }
     if (m.rows.empty()) return DefWindowProcW(hwnd, msg, w, l);
@@ -191,6 +239,13 @@ LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         const int i = m.list.current;
         if (w == VK_TAB || (w >= VK_PRIOR && w <= VK_DOWN)) m.prefix.clear();
         switch (w) {
+        case VK_F2: case VK_F3: case VK_F4: case VK_F5:
+            if (!(l & (1LL << 30))) {
+                m.close(true);
+                SendMessageW(m.owner, dismissed, 0, 0);
+                SendMessageW(m.owner, WM_KEYDOWN, w, l);
+            }
+            break;
         case VK_ESCAPE:
             m.close(true);
             SendMessageW(m.owner, dismissed, 0, 0);
@@ -236,7 +291,10 @@ LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
                 m.list.current = next;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            if (msg == WM_LBUTTONDOWN) m.pressed = next;
+            if (msg == WM_LBUTTONDOWN) {
+                m.pressed = next;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             if (msg == WM_LBUTTONUP) {
                 const int pressed = m.pressed;
                 m.pressed = -1;
@@ -246,7 +304,10 @@ LRESULT CALLBACK Menu::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             m.close();
         } else {
             m.pointerY = -1;
-            if (msg == WM_LBUTTONUP) m.pressed = -1;
+            if (msg == WM_LBUTTONUP && m.pressed >= 0) {
+                m.pressed = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
         }
         return 0;
     }

@@ -11,6 +11,9 @@ std::wstring pickProgram(HWND input);
 bool confirmPin(HWND input, const std::wstring& review);
 // Synthetic tests can exercise edge reveal without moving the system cursor.
 bool dockPointer(HWND input, POINT& point);
+bool scriptedDockMotion(HWND input);
+bool scriptedFullscreen(HWND input);
+void observeDockFrame(HWND input, bool dragging);
 void observeMaterial(HWND input, float transparency);
 void observeStyle(HWND input, uint32_t iconDip);
 void observeSavedVisibility(HWND input, uint32_t mode);

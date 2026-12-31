@@ -254,10 +254,21 @@ impl Staged {
     }
 
     pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<Self> {
-        let mut name = path.as_os_str().to_owned();
-        name.push(format!(".{}.tmp", std::process::id()));
-        let temp = PathBuf::from(name);
-        let mut file = File::create_new(&temp)?;
+        // MacDock e625164 src/config/storage.rs (MIT): a serial suffix prevents a
+        // reused PID after a crash from blocking the next transaction. Never
+        // read, truncate or remove the old file, even if it looks like ours.
+        let pid = std::process::id();
+        let mut suffix = 0;
+        let (temp, mut file) = loop {
+            let mut name = path.as_os_str().to_owned();
+            name.push(if suffix == 0 { format!(".{pid}.tmp") } else { format!(".{pid}.{suffix}.tmp") });
+            let temp = PathBuf::from(name);
+            match File::create_new(&temp) {
+                Ok(file) => break (temp, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && suffix < 32 => suffix += 1,
+                Err(e) => return Err(e),
+            }
+        };
         let staged = Self(temp);
         let result = (|| {
             file.write_all(bytes)?;

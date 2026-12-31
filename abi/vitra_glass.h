@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#define VG_ABI_VERSION 0x00010000u
+#define VG_ABI_VERSION 0x00020000u
 
 /* Commands, SYNC flags, presets, events, states, blockers, reasons, return codes. */
 /* ALLOW | RESUME requests interactive consent. It never bypasses the native prompt. */
@@ -44,8 +44,9 @@
    The optional extension keeps the size and offsets of VgCmd unchanged. */
 typedef struct VgDockStyle {
     uint32_t alignment, icon_dip, spacing, margin, intensity, visibility;
+    uint32_t theme; /* 0 light, 1 dark, 2 follow system */
 } VgDockStyle;
-#define VG_DOCK_STYLE_DEFAULT {0u, 44u, 18u, 12u, 100u, 0u}
+#define VG_DOCK_STYLE_DEFAULT {0u, 44u, 18u, 12u, 100u, 0u, 0u}
 
 /* 1..8 builtins, 16..55 explicit local bindings, >=256 session-only windows.
    Pin records are copied separately, never embedded in frame snapshots. */
@@ -146,6 +147,7 @@ typedef struct VgEvent {
 extern "C" {
 #endif
 
+uint32_t __cdecl vg_confirm_recovery(uint32_t dock);
 int32_t __cdecl vg_create(uint32_t abi, VgHost **out);
 int32_t __cdecl vg_create_dock(uint32_t abi, const VgDockScene *initial, VgHost **out);
 int32_t __cdecl vg_create_dock_with_pins(uint32_t abi, const VgDockScene *initial,
