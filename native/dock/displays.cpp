@@ -2,6 +2,7 @@
 // native/core/shell/displays.cpp, MIT. Copyright (c) 2026 wynter-yaxley
 // and Atrium Desktop contributors.
 #include "displays.h"
+#include "display_profile.h"
 #include "profile_directory.h"
 #include "reliability/display_paths.h"
 #include "vitra_preferences.h"
@@ -140,6 +141,25 @@ struct Signals {
 
 LONG read(volatile LONG& field) { return InterlockedCompareExchange(&field, 0, 0); }
 
+// An incomplete child command line must never silently open the main
+// profile. Inspect the inherited channel before Rust can create a journal.
+bool verifiedOwner()
+{
+    const auto& s = displaySelector();
+    if (!s.valid) return false;
+    if (!s.key) return true;
+    const auto owner = reinterpret_cast<HWND>(s.owner);
+    DWORD pid{};
+    if (!GetWindowThreadProcessId(owner, &pid) || panelOf(pid) != owner ||
+        UINT_PTR(GetPropW(owner, group)) != s.group) return false;
+    auto* state = static_cast<Signals*>(MapViewOfFile(HANDLE(s.channel), FILE_MAP_READ | FILE_MAP_WRITE,
+                                                    0, 0, sizeof(Signals)));
+    if (!state) return false;
+    const bool valid = state->key == s.key && state->groupId == s.group && read(state->request) >= 0;
+    UnmapViewOfFile(state);
+    return valid;
+}
+
 HANDLE startDock(HWND parent, uint64_t key, UINT_PTR generation, HANDLE channel)
 {
     wchar_t exe[32768]{}, args[168]{};
@@ -207,7 +227,8 @@ struct Displays::Child {
     ~Child() { release(); }
 };
 
-Displays::Displays(Screens screens) : enumerate(screens ? screens : connectedDisplays) {}
+Displays::Displays(Screens screens) : profile(Profile::startup()),
+    enumerate(screens ? screens : connectedDisplays) {}
 
 namespace {
 bool sameRoute(const DisplayPath& a, const DisplayPath& b)
@@ -301,23 +322,17 @@ HMONITOR resolveScreen(const std::vector<Screen>& screens, uint64_t home, uint64
 
 bool Displays::start(HWND owner)
 {
+    if (!verifiedOwner()) return false;
     input = owner;
     if (const auto key = displayKey()) {
         wchar_t name[64]{};
         swprintf_s(name, L"Local\\VitraDock-display-%016llx", key);
         instance = CreateMutexW(nullptr, FALSE, name);
         if (!instance || GetLastError() == ERROR_ALREADY_EXISTS) return false;
-        HANDLE channel{};
-        int count{};
-        auto args = CommandLineToArgvW(GetCommandLineW(), &count);
-        for (int i = 1; args && i < count; ++i)
-            if (std::wstring_view(args[i]).starts_with(L"--owner="))
-                parent = reinterpret_cast<HWND>(wcstoull(args[i] + 8, nullptr, 10));
-            else if (std::wstring_view(args[i]).starts_with(L"--group="))
-                generation = wcstoull(args[i] + 8, nullptr, 10);
-            else if (std::wstring_view(args[i]).starts_with(L"--channel="))
-                channel = HANDLE(wcstoull(args[i] + 10, nullptr, 10));
-        if (args) LocalFree(args);
+        const auto& selected = displaySelector();
+        parent = reinterpret_cast<HWND>(selected.owner);
+        generation = selected.group;
+        const auto channel = HANDLE(selected.channel);
         DWORD pid{};
         if (!parent || !GetWindowThreadProcessId(parent, &pid) || panelOf(pid) != parent) return false;
         ownerProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -327,7 +342,7 @@ bool Displays::start(HWND owner)
             incoming->state->groupId != generation || requested() < 0) return false;
         SetHandleInformation(channel, HANDLE_FLAG_INHERIT, 0);
     } else {
-        home = savedHome();
+        home = profile->managed ? profile->links.home : savedHome();
         if (home) {
             generation = GetTickCount64() | 1;
             if (!SetPropW(input, group, HANDLE(generation))) home = 0;
@@ -351,7 +366,7 @@ bool Displays::configure()
         generation = GetTickCount64() | 1;
         if (!SetPropW(input, group, HANDLE(generation))) return false;
     }
-    if (!saveHome(home, next)) {
+    if (!(profile->managed ? setHome(next) : saveHome(home, next))) {
         if (next) RemovePropW(input, group);
         return false;
     }
@@ -363,20 +378,24 @@ bool Displays::configure()
 
 void Displays::refresh(bool spawn)
 {
-    scan = identifyDisplays(scan.revision + 1, enumerate());
+    scan = profile->links.classify(scan.revision + 1, enumerate());
     current = scan.resolve(home, displayKey());
     if (parent) {
+        route();
+        if (quarantine) current = nullptr;
         // A satellite may notice a short disconnect on its own, after the
         // coordinator has already seen the monitor come back. Its ordinary
         // WM_CLOSE still exits with code zero. Remember why it had to exit.
         if (!current && incoming) InterlockedExchange(&incoming->state->detached, 1);
         return;
     }
-    const bool groupResolved = home && current;
+    const bool resolved = home && current;
     // Keep the local panel accessible on a single primary even if a clone
     // prevents selecting profiles. No children or preference writes here.
     if (!current)
         if (const auto primary = primaryOf(scan)) current = primary->screen.handle;
+    route();
+    const bool groupResolved = resolved && !quarantine;
     spawnAllowed = spawn && groupResolved;
     for (auto& [key, child] : running) {
         const auto other = scan.resolve(0, key);
@@ -579,3 +598,11 @@ Displays::~Displays()
     if (ownerProcess) CloseHandle(ownerProcess);
 }
 } // namespace vitra::dock
+
+extern "C" int32_t __cdecl vg_prepare_displays(void)
+{
+    try {
+        if (!vitra::dock::verifiedOwner()) return -1;
+        return vitra::dock::profiles::prepare(vitra::dock::connectedDisplays());
+    } catch (...) { return -1; }
+}

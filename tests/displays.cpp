@@ -1,9 +1,11 @@
 #include "displays.h"
+#include "display_profile.h"
 #include "profile_directory.h"
 #include "reliability/display_paths.h"
 #include "vitra_preferences.h"
 #include <array>
 #include <cstring>
+#include <fstream>
 #include <cstdio>
 #include <stdexcept>
 
@@ -104,6 +106,116 @@ void identities()
     now[1].key = 100;
     require(!resolveScreen(now, 100, 0) && !resolveScreen(now, 0, 100), "duplicate key selected");
     std::puts("Dock identities: LUID, source bounds, identical models, profile isolation and interface drift passed");
+}
+
+std::vector<Screen> live;
+std::vector<uint8_t> mapBytes;
+bool mapBusy{};
+int32_t __cdecl writeMap(uint32_t kind, const uint8_t* before, uint32_t n, const uint8_t* after, uint32_t m)
+{
+    if (kind != VG_DISPLAY_LINKS || mapBusy || n != mapBytes.size() ||
+        (n && memcmp(before, mapBytes.data(), n)) || !profiles::Map::decode({after, m})) return 0;
+    if (!localDirectory(profileRoot())) return 0;
+    std::ofstream file(profileRoot() / L"display-links.v1", std::ios::binary);
+    if (!file.write(reinterpret_cast<const char*>(after), m)) return 0;
+    mapBytes.assign(after, after + m);
+    return 1;
+}
+
+void scopeChecks(HWND owner)
+{
+    wchar_t exe[] = L"test", missing[] = L"--display=", shortKey[] = L"--display=1",
+            keyArg[] = L"--display=0000000000000064", parent[] = L"--owner=1",
+            generation[] = L"--group=2", channel[] = L"--channel=3";
+    LPWSTR args[]{exe, keyArg, parent, generation, channel, keyArg};
+    require(!parseDisplaySelector(2, args).valid && !parseDisplaySelector(6, args).valid &&
+            parseDisplaySelector(5, args).valid && parseDisplaySelector(5, args).key == 100,
+            "incomplete selector borrowed the main profile");
+    args[1] = missing;
+    require(!parseDisplaySelector(5, args).valid, "empty display selector");
+    args[1] = shortKey;
+    require(!parseDisplaySelector(5, args).valid, "short display selector");
+    namespace fs = std::filesystem;
+    const auto root = fs::current_path() / (L"preflight-" + std::to_wstring(GetCurrentProcessId()));
+    require(fs::create_directory(root) && SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()),
+            "isolate scope fixture");
+    vg_register_preferences(writeMap);
+    const auto a = reinterpret_cast<HMONITOR>(UINT_PTR{1});
+    const auto b = reinterpret_cast<HMONITOR>(UINT_PTR{2});
+    live = {{a, 100, true, L"One", {}, {}, 144, {path(1, 100)}},
+            {b, 200, false, L"Two", {}, {}, 96, {path(2, 200)}}};
+    auto conflict = live;
+    conflict[1].key = 100;
+    uint64_t key = 7;
+    require(profiles::prepare(conflict) == 0 && vg_profile_scope(&key) < 0 &&
+            profileDirectory().empty() && fs::is_empty(root), "ambiguous startup touched disk");
+    require(profiles::prepare(live) == 1 && vg_profile_scope(&key) == 1 && key == 0 &&
+            fs::is_empty(root), "preflight created a directory");
+    const auto enumerate = +[] { return live; };
+    {
+        Displays panel(enumerate);
+        require(panel.start(owner) && !panel.isolated() && panel.configure(), "scope setup");
+        const auto original = mapBytes;
+        const auto first = panel.identityEpoch();
+        panel.refresh(false);
+        require(first == panel.identityEpoch(), "stable scan revoked a reveal grant");
+        live[0].paths[0].target += 2; // distinct route, same monitor and profile
+        panel.refresh(false);
+        require(panel.screen() == a && panel.identityEpoch() != first && !panel.isolated(),
+                "same handle route change unnoticed");
+        live[0].paths[0].model++;
+        panel.refresh(false);
+        require(panel.screen() == a && panel.isolated() && !panel.configure() &&
+                vg_profile_scope(&key) < 0 && profileDirectory().empty(), "reused port wrote old profile");
+        const auto request = panel.rebinding();
+        require(request && request->from == 100 && request->to == 100, "missing rebind prompt");
+        panel.refresh(false);
+        require(!panel.commitBinding(*request) && mapBytes == original, "stale confirmation committed");
+        panel.present(true);
+        require(!panel.rebinding(), "rebound during presentation");
+        panel.present(false);
+        const auto confirmed = panel.rebinding();
+        mapBusy = true;
+        require(confirmed && !panel.commitBinding(*confirmed) && mapBytes == original, "lost old map on failure");
+        mapBusy = false;
+        require(panel.commitBinding(*confirmed) && mapBytes != original && panel.isolated() &&
+                vg_profile_scope(&key) < 0, "rebind transferred live authorization");
+    }
+    require(profiles::prepare(live) == 1, "confirmed history not restored");
+    {
+        Displays panel(enumerate);
+        require(panel.start(owner) && panel.enabled() && !panel.isolated(), "reopened scope");
+        const auto removed = live.front();
+        live.erase(live.begin());
+        live[0].primary = true;
+        panel.refresh(false);
+        require(panel.screen() == b && panel.isolated() && vg_profile_scope(&key) < 0,
+                "temporary fallback adopted main layout");
+        live[0].primary = false;
+        live.insert(live.begin(), removed);
+        panel.refresh(false);
+        require(!panel.isolated() && vg_profile_scope(&key) == 1, "returning home was not recognized");
+        auto changed = profiles::Map::decode(mapBytes);
+        require(changed.has_value(), "map decode");
+        ++changed->version;
+        auto updated = changed->encode();
+        require(writeMap(VG_DISPLAY_LINKS, mapBytes.data(), uint32_t(mapBytes.size()), updated.data(),
+                         uint32_t(updated.size())) && vg_profile_scope(&key) < 0, "old process scope survived");
+        panel.refresh(false);
+        require(panel.isolated() && !panel.rebinding(), "concurrent map ignored");
+    }
+    require(!profiles::Map::decode(std::span(mapBytes).subspan(1)), "damaged map accepted");
+    profiles::Map alias{1, 100, {{100, 0, 100}, {300, 0, 200}}};
+    auto first = Screen{a, 100, true, L"One", {}, {}, 96, {path(1, 100)}};
+    auto next = Screen{b, 300, false, L"Two", {}, {}, 96, {path(2, 300)}};
+    auto selected = alias.classify(1, {first, next});
+    require(alias.select(selected, 300) == 200 && !alias.select(selected, 100), "wrong satellite store");
+    next.key = next.paths.front().interfaceKey = 200;
+    selected = alias.classify(2, {first, next});
+    require(!alias.select(selected, 200), "old interface reclaimed a relocated directory");
+    require(fs::remove(profileRoot() / L"display-links.v1") && fs::remove(profileRoot()) &&
+            fs::remove(root), "scope fixture residue");
+    std::puts("Dock preflight: no early writes, same-HMONITOR loss, quarantine, CAS, F4 and rebind passed");
 }
 
 int fixture(HWND input)
@@ -318,7 +430,7 @@ int main()
         resolveScreen({{replug, 100, false}, {b, 200, true}}, 100, 0) != replug ||
         resolveScreen({}, 100, 0) || resolveScreen({}, 0, 200)) return 1;
     std::puts("Dock display profiles: primary change, unplug, no satellite retargeting and reconnect passed");
-    try { exercise(input); }
+    try { exercise(input); scopeChecks(input); }
     catch (const std::exception& e) { std::fprintf(stderr, "Dock process test: %s\n", e.what()); return 1; }
     return 0;
 }

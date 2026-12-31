@@ -3,6 +3,7 @@
 // registration, sizing and lifetime). MIT, see third-party/atrium-dock/LICENSE.
 // Copyright (c) 2026 wynter-yaxley and Atrium Desktop contributors.
 #include "window_effects.h"
+#include "desktop_prompt.h"
 #include "windows/flight.h"
 #include "windows/preview.h"
 #include "preview_snapshot.h"
@@ -750,7 +751,8 @@ bool WindowEffects::minimize(HWND input, IconSource source, RECT tile, unsigned 
                IsWindowEnabled(source.hwnd) && (GetWindowLongPtrW(source.hwnd, GWL_STYLE) & WS_MINIMIZEBOX);
     };
     if (!valid()) return false;
-    if (dpi > 0 && dpi <= 8 && edge <= 3 && genie::bounded(tile) && !theme::colors().contrast && motionEnabled()) {
+    if (dpi > 0 && dpi <= 8 && edge <= 3 && genie::bounded(tile) && !theme::colors().contrast &&
+        (motionEnabled() || scriptedDockMotion(input))) {
         auto next = std::make_unique<State>();
         if (next->create(input, tile, edge, true) && next->prepare(source)) {
             next->motion.begin(motionTime());

@@ -70,6 +70,7 @@ struct Profile {
         const auto settings = folder / L"Vitra";
         DeleteFileW((settings / L"dock-v1.txt").c_str());
         DeleteFileW((settings / L"dock-materials.json").c_str());
+        DeleteFileW((settings / L"dock-materials.json.bak").c_str());
         DeleteFileW((settings / L"dock-materials.json.lock").c_str());
         RemoveDirectoryW(settings.c_str());
         RemoveDirectoryW(folder.c_str());
@@ -147,7 +148,7 @@ void exercise(const wchar_t* executable, bool grouped)
     wc.lpszClassName = L"VitraDockCycleFixture";
     require(RegisterClassW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS, "fixture class");
     struct Fixture {
-        std::array<HWND, 3> handles{};
+        std::array<HWND, 33> handles{};
         ~Fixture() {
             for (auto hwnd : handles) if (IsWindow(hwnd)) {
                 dock_fixture::setModel(hwnd, {});
@@ -156,11 +157,11 @@ void exercise(const wchar_t* executable, bool grouped)
         }
     } group;
     auto& windows = group.handles;
-    for (int i = 0; i != 3; ++i) {
+    const auto createWindow = [&](int i) {
         auto& window = windows[i];
-        const wchar_t title[]{L'V', wchar_t(L'A' + i), 0};
+        const wchar_t title[]{L'V', wchar_t(L'A' + i % 3), 0};
         window = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW,
-            40 + i * 42, 50 + i * 36, 260, 150, nullptr, nullptr, wc.hInstance, nullptr);
+            40 + i % 8 * 42, 50 + i % 6 * 36, 260, 150, nullptr, nullptr, wc.hInstance, nullptr);
         require(window != nullptr, "fixture window");
         if (!grouped)
             require(dock_fixture::setModel(window, L"Vitra.Fixture.Cycle"), "could not mark test group");
@@ -169,7 +170,8 @@ void exercise(const wchar_t* executable, bool grouped)
         require(SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
                              SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) &&
                 IsWindowVisible(window), "fixture window hidden");
-    }
+    };
+    for (int i = 0; i != 3; ++i) createWindow(i);
     SetForegroundWindow(windows[0]);
 
     Child dock;
@@ -262,6 +264,41 @@ void exercise(const wchar_t* executable, bool grouped)
     }, "secondary click lost the window chooser");
     post(menu, WM_KEYDOWN, VK_ESCAPE, 0);
     dock.wait([&] { return !IsWindowVisible(menu); }, "chooser did not close");
+    const auto key = [&](WPARAM code) { post(panel, WM_KEYDOWN, code, 0); };
+    const auto popup = [&] { return dock.visible(L"VitraWindowEffects"); };
+    if (!grouped) {
+        // Only VitraDockSynthetic's link-time preference honors this flag.
+        // Do not change the runner's system animation or cursor settings.
+        DWORD_PTR result{};
+        require(SetPropW(panel, L"TestPerfEnabled", panel) &&
+                SendMessageTimeoutW(panel, WM_SETTINGCHANGE, SPI_SETCLIENTAREAANIMATION, 0,
+                                    SMTO_ABORTIFHUNG, 3000, &result), "test motion preference");
+        const auto minimize = [&] {
+            post(panel, WM_RBUTTONUP, 0, point);
+            dock.wait([&] { return IsWindowVisible(menu); }, "missing minimize menu");
+            // Two titles, then the first title's minimize command.
+            for (auto k : {VK_HOME, VK_DOWN, VK_DOWN, VK_RETURN}) post(menu, WM_KEYDOWN, k, 0);
+            dock.wait([&] { return IsIconic(first) || IsIconic(third); }, "menu did not minimize");
+            return IsIconic(first) ? first : third;
+        };
+        const auto minimized = minimize();
+        if (popup()) {
+            const auto startAt = GetTickCount64();
+            dock.wait([&] { return GetTickCount64() - startAt >= 80; }, "flight did not advance");
+            require(popup() != nullptr, "motion lost before reversal");
+            key(VK_HOME);
+            key(VK_RETURN);
+            dock.wait([&] { return !popup() && !IsIconic(minimized); }, "same-slot restore failed");
+            const auto stopped = minimize();
+            require(popup() != nullptr, "missing second flight");
+            key(VK_F4);
+            dock.wait([&] { return !popup(); }, "presentation left motion visible");
+            require(IsIconic(stopped), "cancelled animation restored a user window");
+            std::puts("Dock Genie: real menu, keyboard reversal, exact window restore and F4 passed");
+        } else {
+            std::puts("Dock Genie: DWM animation unavailable, system minimize only");
+        }
+    }
     if (grouped) {
         using Editor = vitra::MaterialEditor;
         HWND editor{};
@@ -282,6 +319,104 @@ void exercise(const wchar_t* executable, bool grouped)
         post(menu, WM_KEYDOWN, VK_ESCAPE, 0);
         dock.wait([&] { return !IsWindowVisible(menu); }, "primary chooser did not close");
         std::puts("Dock click policy: changed cycle to title list without capture");
+        key(VK_F2);
+        dock.wait([&] {
+            editor = dock.visible(Editor::className);
+            return editor && IsWindowVisible(GetDlgItem(editor, Editor::Thumbnails));
+        }, "missing thumbnail preference");
+        post(GetDlgItem(editor, Editor::Thumbnails), BM_CLICK, 0, 0);
+        post(GetDlgItem(editor, Editor::Apply), BM_CLICK, 0, 0);
+        dock.wait([&] { return !IsWindowVisible(editor); }, "thumbnail preference not saved");
+
+        // Wait for each boundary so the fifth and last fixture have known
+        // token order even though titles repeat and foreground order changes.
+        const auto append = [&](int from, int through) {
+            for (int i = from; i <= through; ++i) createWindow(i);
+            dock.wait([&] { return observed() == UINT_PTR(through + 1); }, "preview count did not settle");
+        };
+        append(3, 4);
+        append(5, 5);
+        const auto open = [&] {
+            key(VK_UP);
+            dock.wait([&] { return popup() || IsWindowVisible(menu); }, "missing keyboard preview");
+            return popup() != nullptr;
+        };
+        key(VK_HOME);
+        if (open()) {
+            key(VK_NEXT);
+            key(VK_ESCAPE);
+            dock.wait([&] { return !popup(); }, "Escape left stale preview");
+            require(open(), "Escape lost source icon focus");
+            for (int i = 0; i < 4; ++i) key(VK_RIGHT);
+            key(VK_RETURN);
+            dock.wait([&] { return !popup() && GetForegroundWindow() == windows[5]; }, "fifth window unreachable");
+            append(6, 31);
+            append(32, 32);
+            require(AllowSetForegroundWindow(dock.info.dwProcessId), "grant preview switch");
+            key(VK_HOME);
+            require(open(), "large preview list missing");
+            key(VK_END);
+            key(VK_SPACE);
+            dock.wait([&] { return !popup() && GetForegroundWindow() == windows[32]; }, "last window unreachable");
+            require(AllowSetForegroundWindow(dock.info.dwProcessId), "grant refresh check");
+            key(VK_HOME);
+            require(open(), "refresh preview missing");
+            key(VK_END);
+            require(SetWindowTextW(windows[32], L"Renamed"), "rename fixture");
+            const auto old = popup();
+            require(DestroyWindow(windows[32]), "retire last fixture");
+            windows[32] = nullptr;
+            dock.wait([&] { return observed() == 32 && popup() && popup() != old; }, "preview not refreshed");
+            append(32, 32);
+            key(VK_RETURN);
+            const auto before = GetTickCount64();
+            dock.wait([&] { return GetTickCount64() - before >= 300; }, "selection expiry");
+            require(popup() && GetForegroundWindow() != windows[32], "stale focus selected replacement");
+            key(VK_ESCAPE);
+            dock.wait([&] { return !popup(); }, "stale picker remained");
+            std::puts("Dock preview: 5th, 32nd, Escape, title changes and same-position replacement passed");
+        } else {
+            post(menu, WM_KEYDOWN, VK_ESCAPE, 0);
+            dock.wait([&] { return !IsWindowVisible(menu); }, "title fallback did not close");
+            std::puts("Dock preview: DWM exclusion unavailable, title menu only");
+        }
+        // Exercise the registered Rust callbacks via the actual app panel.
+        // Only enter a display answer after verifying every launch tile is hidden.
+        key(VK_F6);
+        HWND launcher{}, query{};
+        dock.wait([&] {
+            launcher = dock.visible(L"VitraDockLauncher");
+            return launcher && (query = GetDlgItem(launcher, 101)) && IsWindowVisible(query);
+        }, "F6 did not open the launcher");
+        const auto send = [](HWND target, UINT id, WPARAM w, LPARAM l) {
+            DWORD_PTR result{};
+            require(SendMessageTimeoutW(target, id, w, l, SMTO_ABORTIFHUNG, 3000, &result) != 0,
+                    "launcher message timed out");
+            return result;
+        };
+        const auto set = [&](const wchar_t* text) {
+            require(send(query, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text)) != 0, "query input failed");
+        };
+        const auto caption = [&](HWND target) {
+            wchar_t buffer[128]{};
+            send(target, WM_GETTEXT, ARRAYSIZE(buffer), reinterpret_cast<LPARAM>(buffer));
+            return std::wstring(buffer);
+        };
+        const auto firstTile = GetDlgItem(launcher, 110);
+        set(L"=1+2");
+        require(caption(launcher) == L"琉境 · 计算结果　3" && !IsWindowVisible(firstTile),
+                "arithmetic reply missing or launch tile visible");
+        send(query, WM_KEYDOWN, VK_RETURN, 0);
+        require(IsWindowVisible(launcher), "answer triggered a launch");
+        set(L"1 小时转分钟");
+        require(caption(launcher) == L"琉境 · 换算结果　60 分钟" && !IsWindowVisible(firstTile),
+                "unit conversion reply missing");
+        set(L"jsq");
+        require(caption(launcher) == L"琉境 · 启动台" && IsWindowVisible(firstTile) &&
+                caption(firstTile) == L"计算器", "Rust alias or ordinary title not restored");
+        post(query, WM_KEYDOWN, VK_ESCAPE, 0);
+        dock.wait([&] { return !IsWindowVisible(launcher); }, "launcher stuck after answer");
+        std::puts("Dock launcher: F6, Rust batch alias, display-only arithmetic and conversion passed");
     }
     require(!GetPropW(panel, L"TestConsentRequests"), "unexpected capture request");
     post(panel, WM_CLOSE, 0, 0);

@@ -5,16 +5,25 @@ use super::{create_settings_dir, local_settings_dir, profile_writer, regular_pat
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::Path;
-use vitra_sys::{VG_DISPLAYS, VG_LAUNCHER};
+use vitra_sys::{VG_DISPLAYS, VG_ICONS, VG_LAUNCHER, VG_LAYOUT};
 
 fn transact(directory: &Path, kind: u32, before: &[u8], after: &[u8]) -> io::Result<bool> {
     let valid_home = |bytes: &[u8]| bytes.is_empty() || (bytes.len() == 8 && bytes != [0; 8]);
+    let bounded = !after.is_empty() && before.len().max(after.len()) <= 96 * 1024;
     let name = match kind {
-        VG_LAUNCHER if !after.is_empty() && before.len().max(after.len()) <= 96 * 1024 => "launcher.v1",
+        VG_LAUNCHER if bounded => "launcher.v1",
+        VG_ICONS if bounded => "icons.v1",
+        VG_LAYOUT if bounded => "layout.v1",
         VG_DISPLAYS if valid_home(before) && valid_home(after) => "displays.v1",
+        vitra_sys::VG_DISPLAY_LINKS if after.len() >= 24 && after.len() % 24 == 0
+            && before.len().max(after.len()) <= 24 * 257 => "display-links.v1",
         _ => return Ok(false),
     };
-    create_settings_dir(directory)?;
+    if kind == vitra_sys::VG_DISPLAY_LINKS {
+        super::create_directory(directory)?;
+    } else {
+        create_settings_dir(directory)?;
+    }
     let path = directory.join(name);
     let _writer = profile_writer(&directory.join(format!("{name}.lock")))?;
     match regular_path(&path, false) {
@@ -30,7 +39,14 @@ fn transact(directory: &Path, kind: u32, before: &[u8], after: &[u8]) -> io::Res
         Err(e) => return Err(e),
     }
     if after.is_empty() {
-        if !before.is_empty() { fs::remove_file(path)?; }
+        if !before.is_empty() {
+            let _scope = super::scope_guard()?;
+            fs::remove_file(path)?;
+        }
+    } else if kind == vitra_sys::VG_DISPLAY_LINKS {
+        // The map writer above already owns display-links.v1.lock. This is
+        // the only transaction allowed to resolve a quarantined profile.
+        Staged::write_bytes(&path, after)?.publish(&path)?;
     } else {
         Staged::write_bytes(&path, after)?.commit(&path)?;
     }
@@ -38,6 +54,11 @@ fn transact(directory: &Path, kind: u32, before: &[u8], after: &[u8]) -> io::Res
 }
 
 pub(super) fn replace(kind: u32, before: &[u8], after: &[u8]) -> bool {
+    if kind == vitra_sys::VG_DISPLAY_LINKS {
+        return vitra_sys::display_key() == 0 && super::display_root().is_some_and(|root| {
+            transact(&root, kind, before, after).unwrap_or(false)
+        });
+    }
     if kind == VG_DISPLAYS && vitra_sys::display_key() != 0 { return false; }
     local_settings_dir().is_some_and(|directory| {
         transact(&directory, kind, before, after).unwrap_or(false)
@@ -47,6 +68,55 @@ pub(super) fn replace(kind: u32, before: &[u8], after: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebinding_uses_the_profile_commit_fence_and_retains_the_legacy_key() {
+        let root = std::env::temp_dir().join(format!("vitra-links-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let key = 99u64.to_le_bytes();
+        assert!(transact(&root, VG_DISPLAYS, b"", &key).unwrap());
+        let write = |old: &[u8], next: &[u8]| transact(&root, vitra_sys::VG_DISPLAY_LINKS, old, next);
+        let initial = [1; 48];
+        let rebound = [2; 48];
+        assert!(!write(b"", &initial[..47]).unwrap());
+        assert!(write(b"", &initial).unwrap());
+        let guard = profile_writer(&root.join("display-links.v1.lock")).unwrap();
+        assert!(write(&initial, &rebound).is_err());
+        drop(guard);
+        assert!(write(&initial, &rebound).unwrap());
+        assert!(!write(&initial, &[3; 48]).unwrap());
+        assert_eq!(fs::read(root.join("display-links.v1")).unwrap(), rebound);
+        assert_eq!(fs::read(root.join("displays.v1")).unwrap(), key);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn icon_and_layout_edits_are_atomic_and_never_rewrite_history() {
+        let root = std::env::temp_dir().join(format!("vitra-icons-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let put = |old: &[u8], new: &[u8]| transact(&root, VG_ICONS, old, new);
+        let path = root.join("icons.v1");
+        assert!(transact(&root, VG_LAUNCHER, b"", b"tracking").unwrap());
+        assert!(put(b"", b"old").unwrap());
+        let busy = profile_writer(&root.join("icons.v1.lock")).unwrap();
+        assert!(put(b"old", b"new").is_err());
+        assert!(transact(&root, VG_LAYOUT, b"", b"layout").unwrap());
+        assert!(transact(&root, VG_LAUNCHER, b"tracking", b"cleared").unwrap());
+        drop(busy);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert!(put(b"old", b"new").unwrap());
+        assert!(!put(b"old", b"bad").unwrap());
+        assert!(!put(b"", b"bad").unwrap());
+        assert!(!put(b"new", &vec![0; 96 * 1024 + 1]).unwrap());
+        assert!(!put(b"new", b"").unwrap());
+        assert!(transact(&root, VG_LAYOUT, b"layout", b"group").unwrap());
+        assert!(!transact(&root, VG_LAYOUT, b"layout", b"stale").unwrap());
+        assert!(!transact(&root, VG_LAYOUT, b"group", &vec![0; 96 * 1024 + 1]).unwrap());
+        assert_eq!(fs::read(root.join("layout.v1")).unwrap(), b"group");
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(root.join("launcher.v1")).unwrap(), b"cleared");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn native_profile_bounds_reject_changes_without_replacing_the_last_snapshot() {

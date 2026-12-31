@@ -13,7 +13,7 @@ MANIFESTS = {
     "atrium": "9e9131d8f669b7894d4a735570f784ce35ea8872ac04ce01c375040b35f393a9",
     "atrium-dock": "4c4685a9a7c74e312ad4c35800206134c616c2246f32ad627ec9948cdf2b261a",
 }
-MODULES_SHA256 = "83e53786c56310b80eb7e0a3b394b2ac1a945568fffe09ca853736c027dc84cd"
+MODULES_SHA256 = "54887a4df0822831447fe0c50a8f17b3faa530bc3e1dcb474b19549b36987600"
 
 
 def check_modules(root, expected, errors):
@@ -33,7 +33,7 @@ def check_modules(root, expected, errors):
                 else:
                     check_blob(root.parent / target, item["blob"], errors)
                 copies += 1
-            else:
+            if "adapted" in item:
                 for target in item["adapted"]:
                     path = root.parent / target
                     if not path.is_file() or path.is_symlink():

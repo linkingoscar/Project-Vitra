@@ -2,6 +2,8 @@
 #include "identity.h"
 #include "layout.h"
 #include "profile_directory.h"
+#include "launcher/layout_store.h"
+#include "launcher/search_bridge.h"
 #include "lume_dock_spring.h"
 
 #include <shellscalingapi.h>
@@ -51,6 +53,7 @@ template<size_t N> bool copyText(uint16_t (&field)[N], const std::wstring& text)
 Bar::~Bar()
 {
     stopping = true;
+    if (tool.valid()) tool.wait();
     if (indexer.joinable()) indexer.join();
     icons.stop();
     launcherPanel.stop();
@@ -83,6 +86,9 @@ bool Bar::create()
         0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
     dc = CreateCompatibleDC(nullptr);
     if (!overlay || !dc || !menu.create(input) || !launcherPanel.create(input, profileDirectory())) return false;
+    launcherPanel.setRanker(launcher::rankApps);
+    if (const auto dir = profileDirectory(); !dir.empty() && !launcherPanel.pack().readOverrides(dir))
+        notice(L"单项图标配置不可用 · 保留原文件");
     icons.start(input);
     if (!displayKey()) tray.start(input);
     shellHook = RegisterWindowMessageW(L"SHELLHOOK");
@@ -124,7 +130,7 @@ bool Bar::refreshIcons()
     const auto foreground = GetForegroundWindow();
     for (const auto& tile : art.tiles) {
         if (tile.app < 16) {
-            if (!pack.size()) continue;
+            if (!pack.size() && pack.overrides().empty()) continue;
             IconSource source{tile.app, 1, nullptr, 0};
             pack.decorate(source, tile.label);
             if (source.style == IconSource::Style::Pack) sources.push_back(std::move(source));
@@ -208,11 +214,14 @@ void Bar::bindPins()
                                 readText(data.args), readText(data.workdir), readText(data.model)});
     }
     if (catalog.bind(next)) nextScan = 0;
+    for (const auto& [id, old] : pins)
+        if (!next.contains(id) || next.at(id).source != old.source) forgetIcon(old.source);
     pins = std::move(next);
 }
 
 bool Bar::sync(bool poll)
 {
+    if (poll && tool.valid()) finishTool();
     const auto defer = [&] { return dialog || art.pressed >= 0 || IsWindowVisible(menu.window) || launcherPanel.visible(); };
     if (defer()) return false;
     if (poll) {
@@ -227,7 +236,11 @@ bool Bar::sync(bool poll)
             until = 0;
             draw();
         }
-        if (now >= nextScan) scan();
+        if (now >= nextScan) {
+            const auto opening = previewSession.session;
+            auto windows = scan();
+            if (opening && opening == previewSerial) refreshPreview(windows);
+        }
         // Shell calls during a scan can pump input. Leave the scene queued
         // if an interaction started meanwhile: layout would release capture.
         if (defer()) return false;
@@ -241,7 +254,7 @@ bool Bar::sync(bool poll)
     if (pending && next->revision == last.revision) PostMessageW(input, resumeCycle, 0, 0);
     // A focus change can change the next token without moving any tile.
     // Avoid rebuilding pins, regions and glass surfaces for these updates.
-    bool same = scene.count == next->count;
+    bool same = !host.takeBindingChange() && scene.count == next->count;
     for (uint32_t i = 0; same && i < next->count; ++i) {
         const auto& a = scene.items[i];
         const auto& b = next->items[i];
@@ -251,6 +264,13 @@ bool Bar::sync(bool poll)
             nextScan = std::min(nextScan, GetTickCount64() + 400);
         same = a.app == b.app && !((a.flags ^ b.flags) & 1) &&
                !std::memcmp(a.label, b.label, sizeof(a.label));
+    }
+    if (!same) {
+        for (uint64_t id = 1; id <= ARRAYSIZE(apps); ++id) {
+            if (pinned(id) && std::none_of(next->items, next->items + next->count, [id](const auto& i) {
+                return i.app == id && (i.flags & 1);
+            })) forgetIcon(launcher::builtin(id));
+        }
     }
     scene = *next;
     if (same) {
@@ -544,14 +564,7 @@ void Bar::advanceFrame(double now)
 {
     lastTick = now;
     if (animating) stepMotion(now);
-    if (effects.animating()) {
-        if (presenting || settingsCenter.visible() || IsWindowVisible(menu.window) || launcherPanel.visible())
-            cancelEffects();
-        else {
-            effects.tick();
-            if (!effects.active()) cancelEffects();
-        }
-    }
+    if (effects.animating()) tickEffects();
     if (fading) PostMessageW(input, visibilityFrame, 0, 0);
     if (!needsFrames()) clock.Pause();
 }
@@ -672,7 +685,9 @@ void Bar::settings(std::optional<POINT> at)
     rows.push_back({L"文件夹堆栈…", Action::Folders});
     rows.push_back({L"最近使用…", Action::Recents});
     if (!displayKey()) rows.push_back({L"多屏独立 Dock…", Action::Displays});
+    if (!displayKey()) rows.push_back({L"核对屏幕绑定…     F7", Action::RebindDisplay});
     rows.push_back({L"自定义图标包…", Action::IconPack});
+    if (launcherPanel.pack().canUndo()) rows.push_back({L"撤销上次图标修改", Action::UndoIcon});
     rows.push_back({L"撤销固定应用和排序     Ctrl+Z", Action::UndoPins});
     rows.push_back(presentationRow);
     if (!presenting && !art.live) rows.push_back(retryRow);
@@ -730,14 +745,27 @@ std::vector<AppEntry> Bar::launcherItems() const
 void Bar::openLauncher(Launcher::Page page)
 {
     if (dialog || stopping || !IsWindowVisible(input)) return;
+    cancelEffects();
     pending.reset();
     listing = false;
     menu.close();
     target(-1, -1);
     if (page != Launcher::Page::Folders) startIndex();
     const bool loading = !indexed;
-    if ((art.live && !excluded()) || !launcherPanel.show(page, dpi, launcherItems(), loading))
+    auto items = launcherItems();
+    if (page == Launcher::Page::Grid) {
+        if (loading) launcherPanel.setLayout(std::nullopt);
+        else prepareLayout(items);
+    }
+    if ((art.live && !excluded()) || !launcherPanel.show(page, dpi, std::move(items), loading))
         notice(L"暂时无法打开启动台");
+}
+
+void Bar::prepareLayout(std::span<const AppEntry> items)
+{
+    auto saved = launcher::loadLayout(profileDirectory(), items);
+    if (!saved) notice(L"布局不可用 · 已保留原文件，显示默认网格");
+    launcherPanel.setLayout(std::move(saved));
 }
 
 void Bar::recordLaunch(const std::wstring& source)
@@ -799,6 +827,15 @@ void Bar::browse()
     if (!source.empty() && !stopping && IsWindowVisible(input)) addPin(source);
 }
 
+bool Bar::packPin(uint64_t id, const Launch& app, VgDockPin& data)
+{
+    data = {};
+    data.app = id;
+    return id >= 16 && id <= 55 && copyText(data.label, app.label) && copyText(data.source, app.source) &&
+        copyText(data.target, app.target) && copyText(data.args, app.args) &&
+        copyText(data.workdir, app.workdir) && copyText(data.model, app.model);
+}
+
 void Bar::addPin(const std::wstring& source, const std::wstring& windowModel)
 {
     if (adding) { notice(L"正在保存，请稍后重试"); return; }
@@ -823,9 +860,7 @@ void Bar::addPin(const std::wstring& source, const std::wstring& windowModel)
     VgDockPin data{};
     data.app = 16;
     while (data.app <= 55 && pinned(data.app)) ++data.app;
-    if (data.app > 55 || !copyText(data.label, app->label) || !copyText(data.source, app->source) ||
-        !copyText(data.target, app->target) || !copyText(data.args, app->args) ||
-        !copyText(data.workdir, app->workdir) || !copyText(data.model, app->model)) {
+    if (!packPin(data.app, *app, data)) {
         notice(L"应用信息超出支持范围");
         return;
     }
@@ -856,7 +891,8 @@ void Bar::perform(Row row)
         nextScan = 0;
         break;
     case Action::New:
-        if (!catalog.launch(row.value)) notice(L"目标失效或已更改，请重新固定");
+        if (!catalog.launch(row.value)) notice(pins.contains(row.value) ?
+            L"无法启动 · 右键选择“检查并修复绑定”" : L"暂时无法启动应用");
         else if (row.value <= ARRAYSIZE(apps)) recordLaunch(launcher::builtin(row.value));
         else if (pins.contains(row.value)) recordLaunch(pins.at(row.value).source);
         nextScan = 0;
@@ -866,6 +902,10 @@ void Bar::perform(Row row)
     case Action::Folders: openLauncher(Launcher::Page::Folders); break;
     case Action::Recents: openLauncher(Launcher::Page::Recent); break;
     case Action::Displays: toggleDisplays(); break;
+    case Action::RebindDisplay: PostMessageW(input, WM_KEYDOWN, VK_F7, 0); break;
+    case Action::Repair: repairPin(row.value); break;
+    case Action::ChooseIcon: case Action::RestoreIcon: case Action::UndoIcon:
+        editIcon(row.value, row.action); break;
     case Action::IconPack: openIconPack(); break;
     case Action::UndoPins: undoPins(); break;
     case Action::Minimize: minimize(row.value, menu.anchor); break;
@@ -927,6 +967,8 @@ void Bar::perform(Row row)
 void Bar::choose(int index, bool context, bool retry)
 {
     pending.reset();
+    if (!context && !retry && restoreFlight(index)) return;
+    if (effects.active()) cancelEffects();
     if (index < 0 || index >= count()) { settings(); return; }
     const auto app = art.tiles[index].app;
     std::vector<Row> rows;
@@ -962,6 +1004,12 @@ void Bar::choose(int index, bool context, bool retry)
         if (!context && rows.empty()) return perform({L"", Action::New, app});
         if (context) {
             rows.push_back({L"启动应用", Action::New, app});
+            if (pins.contains(app)) rows.push_back({L"检查并修复绑定…", Action::Repair, app});
+            if (pinned(app)) {
+                rows.push_back({L"更换图标…", Action::ChooseIcon, app});
+                if (launcherPanel.pack().overrides().contains(iconKey(app)))
+                    rows.push_back({L"恢复图标包或系统图标", Action::RestoreIcon, app});
+            }
             rows.push_back({pinned(app) ? L"取消固定" : L"固定到 Dock", Action::Pin, app});
         }
     } else if (context && !rows.empty()) rows.push_back({L"固定到 Dock…", Action::Running, app});
@@ -989,41 +1037,123 @@ void Bar::cancelEffects()
 {
     ++previewSerial;
     previewSession = {};
+    flight.reset();
     KillTimer(input, previewDelay);
     KillTimer(input, effectClock);
     effects.close();
 }
 
-void Bar::previewWindows()
+bool Bar::effectsAllowed() const
 {
-    const int index = art.hovered;
-    const auto allowed = [&] {
-        return behavior == 2 && !stopping && !presenting && !dialog && tracking &&
-               index >= 0 && index < count() && art.hovered == index && art.pressed < 0 &&
-               IsWindowVisible(input) && !IsIconic(input) && !IsWindowVisible(menu.window) &&
-               !launcherPanel.visible() && !settingsCenter.visible();
-    };
-    if (!allowed()) return;
+    return !stopping && !presenting && !dialog && IsWindowVisible(input) && !IsIconic(input) &&
+           !IsWindowVisible(menu.window) && !launcherPanel.visible() && !settingsCenter.visible();
+}
+
+int Bar::previewIndex() const
+{
+    for (int i = 0; i < count(); ++i)
+        if (art.tiles[i].app == previewSession.app) return i;
+    return -1;
+}
+
+bool Bar::previewWindows(int index, bool keyboard)
+{
+    if (behavior != 2 || index < 0 || index >= count() || art.pressed >= 0 || effects.active() ||
+        (!keyboard && !tracking) || !effectsAllowed()) return false;
     const auto app = art.tiles[index].app;
     const auto serial = ++previewSerial;
     // Shell calls may pump cancellation or a newer hover. Retain captions
     // only for the group being previewed, never in the cross-language ABI.
     const auto windows = scan();
-    if (serial != previewSerial || !allowed() || art.tiles[index].app != app) return;
-    auto next = previewSnapshot(serial, app, windows, catalog.iconSources(app));
-    // E12's DWM entry point accepts only sources. Give it the full list so
-    // an unavailable thumbnail does not consume one of the four live slots.
-    std::vector<IconSource> sources;
-    for (const auto& item : next.targets)
-        if (item.source) sources.push_back(*item.source);
-    if (sources.empty() || !effects.preview(input, sources, screenTile(index), art.metrics.edge, dpi, reduced))
-        return;
-    if (serial != previewSerial || !allowed() || art.tiles[index].app != app ||
+    // A cancelled opening must not trigger the keyboard's fallback menu.
+    if (serial != previewSerial || !effectsAllowed() || art.pressed >= 0 || index >= count() ||
+        art.tiles[index].app != app || (!keyboard && (!tracking || art.hovered != index))) return true;
+    return openPreview(index, previewSnapshot(serial, app, windows, catalog.iconSources(app)), keyboard);
+}
+
+bool Bar::openPreview(int index, PreviewSnapshot snapshot, bool keyboard)
+{
+    if (!snapshot.session || snapshot.targets.empty() ||
+        !effects.preview(input, snapshot, screenTile(index), art.metrics.edge, dpi, reduced) ||
         !SetTimer(input, effectClock, 80, nullptr)) {
         cancelEffects();
-        return;
+        return false;
     }
-    previewSession = std::move(next);
+    if (snapshot.session != previewSerial || !effectsAllowed()) {
+        cancelEffects();
+        return true;
+    }
+    previewSession = std::move(snapshot);
+    if (keyboard) effects.previewKey(VK_HOME);
+    return true;
+}
+
+void Bar::refreshPreview(const std::vector<Window>& windows)
+{
+    const int index = previewIndex();
+    if (index < 0 || !effectsAllowed() || !effects.previewing()) return cancelEffects();
+    const auto app = previewSession.app;
+    auto next = previewSnapshot(previewSerial + 1, app, windows, catalog.iconSources(app));
+    // Ignore pure Z-order/foreground changes. An opening owns its click and
+    // focus until a target changes, including same-position replacement.
+    const auto& old = previewSession.targets;
+    if (std::equal(old.begin(), old.end(), next.targets.begin(), next.targets.end(),
+                   [](const PreviewTarget& a, const PreviewTarget& b) {
+        return a.window.token == b.window.token && a.window.title == b.window.title &&
+               a.source.has_value() == b.source.has_value() && (!a.source ||
+               (a.source->hwnd == b.source->hwnd && a.source->pid == b.source->pid));
+    })) return;
+    ++previewSerial;
+    openPreview(index, std::move(next), false);
+}
+
+bool Bar::sameAnchor(const MinimizeFlight& motion) const
+{
+    // The wave and the press inset animate independently of the *slot*. Its
+    // real placement is fixed until layout(), page, DPI or screen changes.
+    RECT panel{};
+    return motion.slot >= 0 && motion.slot < count() && art.tiles[motion.slot].app == motion.target.app &&
+           art.metrics.edge == motion.edge && GetWindowRect(input, &panel) && EqualRect(&panel, &motion.panel);
+}
+
+bool Bar::restoreFlight(int index)
+{
+    if (!flight || flight->slot != index) return false;
+    const auto target = flight->target;
+    const auto source = catalog.resolve(target.token);
+    if (!flight || flight->target.session != target.session) return true;
+    if (!source || source->app != target.app || source->hwnd != target.hwnd || source->pid != target.pid ||
+        !effectsAllowed() || !sameAnchor(*flight)) {
+        cancelEffects();
+        nextScan = 0;
+        return true;
+    }
+    if (effects.turnBack(target.session, *source, flight->tile, flight->edge)) {
+        flight->reversing = true;
+    } else {
+        // The user still selected this exact window, but DWM is unavailable.
+        cancelEffects();
+        perform({L"", Action::Window, target.token});
+    }
+    return true;
+}
+
+void Bar::tickEffects()
+{
+    if (!effectsAllowed() || (flight && !sameAnchor(*flight))) return cancelEffects();
+    const auto ready = effects.tickMotion();
+    if (effects.active()) return;
+    const auto intent = flight;
+    cancelEffects();
+    if (!ready || !intent || !intent->reversing || ready->session != intent->target.session ||
+        ready->app != intent->target.app || ready->token != intent->target.token ||
+        ready->hwnd != intent->target.hwnd || ready->pid != intent->target.pid) return;
+    // A COM query may dispatch F4, a topology change or a newer command.
+    const auto generation = previewSerial;
+    const auto source = catalog.resolve(ready->token);
+    if (generation == previewSerial && source && source->hwnd == ready->hwnd && source->pid == ready->pid &&
+        source->app == ready->app && effectsAllowed() && sameAnchor(*intent) && IsIconic(source->hwnd))
+        perform({L"", Action::Window, ready->token});
 }
 
 void Bar::minimize(uint64_t token, int index)
@@ -1034,9 +1164,16 @@ void Bar::minimize(uint64_t token, int index)
         return;
     }
     cancelEffects();
-    if (!presenting && !reduced && !settingsCenter.visible() &&
-        SetTimer(input, effectClock, 80, nullptr) &&
-        effects.minimize(input, *source, screenTile(index), art.metrics.edge, dpi)) return;
+    const auto tile = screenTile(index);
+    RECT panel{};
+    if (effectsAllowed() && !reduced && GetWindowRect(input, &panel) && SetTimer(input, effectClock, 80, nullptr) &&
+        effects.minimize(input, *source, tile, art.metrics.edge, dpi)) {
+        if (const auto session = effects.flightSession())
+            flight = MinimizeFlight{{session, source->app, source->token, source->hwnd, source->pid},
+                                    index, art.metrics.edge, tile, panel};
+        else cancelEffects(); // The old system path accepted the command.
+        return;
+    }
     cancelEffects();
     const auto current = catalog.resolve(token);
     if (!current || current->hwnd != source->hwnd || current->pid != source->pid ||
@@ -1047,6 +1184,10 @@ void Bar::minimize(uint64_t token, int index)
 
 std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactive)
 {
+    if (dialog && tool.valid() && (msg == WM_KEYDOWN || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST))) {
+        if (msg == WM_KEYDOWN && w == VK_ESCAPE) { cancelActions(); notice(L"已取消"); }
+        return 0;
+    }
     if (shellHook && msg == shellHook) {
         if (interactive && !stopping && (w == HSHELL_FLASH || w == HSHELL_WINDOWACTIVATED ||
                                         w == HSHELL_RUDEAPPACTIVATED || w == HSHELL_WINDOWDESTROYED)) {
@@ -1065,15 +1206,11 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         return 0;
     }
     if (msg == WM_TIMER && (w == previewDelay || w == effectClock)) {
-        if (!interactive || presenting || stopping || !IsWindowVisible(input) || launcherPanel.visible() ||
-            settingsCenter.visible() || IsWindowVisible(menu.window)) cancelEffects();
+        if (!interactive || !effectsAllowed()) cancelEffects();
         else if (w == previewDelay) {
             KillTimer(input, previewDelay);
-            previewWindows();
-        } else {
-            effects.tick();
-            if (!effects.active()) cancelEffects();
-        }
+            previewWindows(art.hovered, false);
+        } else if (effects.active()) tickEffects();
         return 0;
     }
     // Frame consumption and coalescing adapted from Lume Desktop
@@ -1120,21 +1257,22 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         }
         return 0;
     }
-    if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) clockDisplay = nullptr;
+    if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) {
+        clockDisplay = nullptr;
+        cancelEffects();
+    }
     if (msg == WM_SETTINGCHANGE) motionPreference();
     if ((!interactive || !IsWindowVisible(input)) && msg != WM_DESTROY) return {};
     switch (msg) {
     case WindowEffects::selected: {
-        // E12 posts zero in lParam and proves the pending click in the
-        // current popup. A session-aware sender must match this opening.
+        // Never accept legacy zero-session posts on the snapshot entry.
         const auto serial = previewSession.session;
-        if (!serial || (l && uint64_t(l) != serial) || serial != previewSerial ||
-            presenting || stopping || behavior != 2 || !effects.consumeSelection(w)) return 0;
+        if (!serial || uint64_t(l) != serial || serial != previewSerial ||
+            !effectsAllowed() || behavior != 2 || !effects.consumeSelection(w, l)) return 0;
         auto selected = std::exchange(previewSession, {});
         KillTimer(input, effectClock);
         const auto current = catalog.resolve(w);
-        if (serial != previewSerial || presenting || stopping || dialog || !IsWindowVisible(input) ||
-            IsWindowVisible(menu.window) || launcherPanel.visible() || settingsCenter.visible()) return 0;
+        if (serial != previewSerial || !effectsAllowed()) return 0;
         if (selected.accepts(serial, w, current)) perform({L"", Action::Window, w});
         else { nextScan = 0; notice(L"窗口已变化，请重新选择"); }
         return 0;
@@ -1224,7 +1362,8 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         [[fallthrough]];
     }
     case WM_LBUTTONDOWN:
-        cancelEffects();
+        // Only a completed click on this same slot can request a reversal.
+        if (!flight || flight->slot != hit(l)) cancelEffects();
         pending.reset();
         if (GetForegroundWindow() != input) priorForeground = GetForegroundWindow();
         layout::setPressed(art, hit(l), reduced);
@@ -1253,6 +1392,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         return 0;
     }
     case WM_CAPTURECHANGED: case WM_CANCELMODE:
+        if (msg == WM_CANCELMODE) cancelEffects();
         if (art.pressed >= 0) {
             layout::setPressed(art, -1, reduced);
             if (GetCapture() == input) ReleaseCapture();
@@ -1265,12 +1405,31 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         if (const int turns = pageWheel.Add(L"dock", GET_WHEEL_DELTA_WPARAM(w)))
             page(turns < 0 ? 1 : -1);
         return 0;
-    case WM_KILLFOCUS: target(art.hovered, -1, pointerX); break;
+    case WM_KILLFOCUS:
+        if (effects.previewing()) cancelEffects();
+        target(art.hovered, -1, pointerX);
+        break;
     case WM_KEYDOWN: {
         pending.reset();
+        const bool repeat = (l & (1LL << 30)) != 0;
+        if (effects.previewing()) {
+            const int origin = previewIndex();
+            if (repeat && (w == VK_RETURN || w == VK_SPACE || w == VK_ESCAPE)) return 0;
+            if (effects.previewKey(w)) {
+                if (w == VK_ESCAPE) {
+                    cancelEffects();
+                    target(-1, origin);
+                }
+                return 0;
+            }
+            // Tab leaves the picker and continues along the Dock. Host-level
+            // presentation and revocation keys are handled before Bar::handle.
+            if (w != VK_TAB) return 0;
+            cancelEffects();
+            target(-1, origin);
+        }
         if (w >= '1' && w <= '3') break;
         const int i = art.focused >= 0 ? art.focused : art.hovered;
-        const bool repeat = (l & (1LL << 30)) != 0;
         if (!repeat && w == VK_F6) { openLauncher(Launcher::Page::Grid); return 0; }
         if (!repeat && w == 'Z' && GetKeyState(VK_CONTROL) < 0) { undoPins(); return 0; }
         if (!repeat && w == 'F' && GetKeyState(VK_CONTROL) < 0) { openLauncher(Launcher::Page::Search); return 0; }
@@ -1278,6 +1437,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         const WPARAM previous = side ? VK_UP : VK_LEFT, next = side ? VK_DOWN : VK_RIGHT;
         const WPARAM inward = side ? (art.metrics.edge == 2 ? VK_RIGHT : VK_LEFT) :
                                       (art.metrics.edge == 1 ? VK_DOWN : VK_UP);
+        if (!repeat && w == inward && previewWindows(i, true)) return 0;
         if (w == previous || w == next || w == VK_TAB) {
             const bool back = w == previous || (w == VK_TAB && GetKeyState(VK_SHIFT) < 0);
             target(-1, i < 0 ? (back ? count() : 0) : (i + count() + (back ? 0 : 2)) % (count() + 1));
@@ -1293,7 +1453,11 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         target(-1, std::min(menu.anchor, count()));
         return 0;
     case indexReady:
-        if (indexed && launcherPanel.visible()) launcherPanel.update(launcherItems());
+        if (indexed && launcherPanel.visible()) {
+            auto items = launcherItems();
+            if (launcherPanel.needsLayout()) prepareLayout(items);
+            launcherPanel.update(std::move(items));
+        }
         if (indexed && listing && IsWindowVisible(menu.window)) appList();
         return 0;
     case Launcher::selected:

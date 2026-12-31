@@ -8,6 +8,7 @@
 #include "identity.h"
 #include "visuals.h"
 #include "secure_profile.h"
+#include "launcher/search_bridge.h"
 
 #include <commctrl.h>
 #include <shlobj.h>
@@ -324,7 +325,8 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
     if (old) DeleteObject(old);
     SendMessageW(search, EM_SETLIMITTEXT, 128, 0);
     SendMessageW(search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(
-        page == Page::Folders ? L"筛选当前文件夹" : L"输入应用名称"));
+        page == Page::Folders ? L"筛选当前文件夹" : page == Page::Recent ? L"筛选应用" :
+        L"搜索应用，也可以输入 =2+3 或 1 小时转分钟"));
     SetWindowTextW(search, L"");
     SetWindowTextW(window, page == Page::Grid ? L"琉境 · 启动台" : page == Page::Search ? L"琉境 · 搜索应用" :
                           page == Page::Folders ? L"琉境 · 文件夹堆栈" : L"琉境 · 最近使用");
@@ -376,6 +378,8 @@ void Launcher::close(bool refocus)
     for (int i = 0; i < maxTiles; ++i) SetDlgItemTextW(window, firstTile + i, L"");
     refreshing = false;
     results.clear();
+    if (!answerText.empty()) SetWindowTextW(window, L"琉境 · 启动台");
+    answerText.clear();
     serial += items.size() + 1;
     items.clear();
     trail.clear();
@@ -533,6 +537,25 @@ void Launcher::filterItems()
         reselect = false;
     }
     const bool apps = page == Page::Grid || page == Page::Search;
+    // A calculation never becomes an AppEntry. There is no default launch
+    // target behind the answer, even while a catalog refresh is pending.
+    if (apps && !committed.empty()) {
+        const auto value = launcher::answer(committed);
+        if (value || committed.front() == L'=') {
+            const auto heading = !value ? L"请检查算式" :
+                value->kind == launcher::AnswerKind::Calculation ? L"计算结果" : L"换算结果";
+            answerText = value ? value->text : L"请输入完整且有效的算式";
+            const auto caption = std::wstring(L"琉境 · ") + heading + L"　" + answerText;
+            SetWindowTextW(window, caption.c_str());
+            results.clear();
+            display(0);
+            return;
+        }
+    }
+    if (!answerText.empty()) {
+        answerText.clear();
+        SetWindowTextW(window, page == Page::Search ? L"琉境 · 搜索应用" : L"琉境 · 启动台");
+    }
     results = launcher::matches(items, committed, apps ? ranker : nullptr, serial, ++querySerial);
     display(0);
 }
@@ -636,7 +659,7 @@ void Launcher::paint(HDC dc) const
     const auto heading = page == Page::Grid ? L"启动台" : page == Page::Search ? L"搜索应用" :
                          page == Page::Folders ? L"文件夹堆栈" : L"最近使用";
     text(heading, {px(24), px(12), px(115), px(47)}, c.accent);
-    std::wstring info = message;
+    std::wstring info = answerText.empty() ? message : L"仅显示结果 · 不会启动应用";
     if (reselect) info = L"原应用已失效，请用方向键重新选择";
     if (info.empty()) {
         if (arranging()) {
@@ -659,7 +682,7 @@ void Launcher::paint(HDC dc) const
     }
     text(info, {px(119), px(12), width - px(87), px(47)}, message.empty() ? c.secondary : c.destructive);
     if (results.empty()) {
-        std::wstring empty = L"没有匹配项";
+        std::wstring empty = answerText.empty() ? L"没有匹配项" : answerText;
         if (!GetWindowTextLengthW(search)) {
             if (page == Page::Folders) empty = trail.empty() ? L"添加本地文件夹，快速浏览其中的内容" : L"没有可显示的项目";
             else if (page == Page::Recent) empty = library.tracking ? L"还没有可用的记录" : L"最近使用已关闭。开启后仅在本机加密保存。";
@@ -891,7 +914,7 @@ void Launcher::pageBy(int delta)
 
 bool Launcher::setLayout(std::optional<launcher::Layout> value)
 {
-    if (visible()) return false;
+    if (visible() && !needsLayout()) return false;
     organization = std::move(value);
     return true;
 }

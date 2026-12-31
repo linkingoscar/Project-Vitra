@@ -8,7 +8,8 @@ namespace vitra {
 // Production asks the user. The test host links a scripted answer with its synthetic source.
 enum class CaptureGrant { Denied, Once, Reveal, Session };
 CaptureGrant confirmCapture(HWND input);
-std::wstring pickProgram(HWND input);
+std::wstring pickProgram(HWND input, bool icon = false);
+bool confirmIcon(HWND input, HICON image, const std::wstring& name, const std::wstring& path);
 bool confirmPin(HWND input, const std::wstring& review);
 // Synthetic tests can exercise edge reveal without moving the system cursor.
 bool dockPointer(HWND input, POINT& point);

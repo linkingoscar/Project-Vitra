@@ -37,12 +37,13 @@
       {
         "source": "native/core/render/genie_mesh.h",
         "copy": "native/modules/atrium/genie_mesh.h",
+        "adapted": ["native/dock/windows/flight.h"],
         "blob": "6b6b88890f0b6e29e580a4366c5a4de60affe1fa"
       },
       {
         "source": "native/tests/genie_mesh.cpp",
         "blob": "9b517bfb71658faa2130c4697a6d6d51f3dc731c",
-        "adapted": ["tests/e13/i/upstream.cpp"]
+        "adapted": ["tests/e13/i/upstream.cpp", "tests/e13/w/flight.cpp"]
       },
       {
         "source": "native/core/ui/popup_theme.cpp",
@@ -74,6 +75,21 @@
         "source": "LICENSE",
         "blob": "300b0f791081640914a47f559e7326dca38707f8",
         "copy": "third-party/licenses/MacDock.txt"
+      },
+      {
+        "source": "src/launcher/search.rs",
+        "blob": "ce9115a854ac7c2361d44b7aed456c7012f5fedd",
+        "adapted": ["crates/vitra-core/src/launcher/search.rs"]
+      },
+      {
+        "source": "src/windowing/picker/layout.rs",
+        "blob": "784c1399db4c611eb2152dee313f0c2c3888f92a",
+        "adapted": ["native/dock/windows/preview.h"]
+      },
+      {
+        "source": "src/windowing/picker/tests.rs",
+        "blob": "cb6b41256fd0657f1c0b701f74c05a0ba9b631ec",
+        "adapted": ["tests/e13/w/paging.cpp"]
       },
       {
         "source": "src/launcher/spotlight/calculator.rs",
@@ -193,6 +209,16 @@
         "copy": "LICENSE"
       },
       {
+        "source": "src/ui/svelte/weg-preview/livePreview.ts",
+        "blob": "3c92155fd8bf10e1756a78b1709569f8eb4b8426",
+        "adapted": ["native/dock/windows/preview.h"]
+      },
+      {
+        "source": "src/ui/svelte/weg-preview/livePreview.test.ts",
+        "blob": "18bd9d458fe631470837f6cc72bdbac54ff11d2c",
+        "adapted": ["tests/e13/w/paging.cpp"]
+      },
+      {
         "source": "libs/core/src/resource/icon_pack/mod.ts",
           "blob": "b847eb968318b4c3cc527b514936b8b4049745ff",
           "adapted": [
@@ -245,6 +271,21 @@
         "source": "LICENSE",
         "blob": "1468d07c88d6a48dae9360ed0094955b54370224",
         "copy": "third-party/licenses/Lumedesktop.txt"
+      },
+      {
+        "source": "native-rebuild/platform/windows/dock/dock_target_repair.cpp",
+        "blob": "6e2e3e4bb464ff9561f9dd8f095927f95440d05c",
+        "adapted": ["native/dock/shell_tools/repair.h"]
+      },
+      {
+        "source": "native-rebuild/tests/unit/dock_target_repair_test.cpp",
+        "blob": "de9e0e7cc11dcf80ed5ce5187c528be8c5a7f638",
+        "adapted": ["tests/dock_index.cpp"]
+      },
+      {
+        "source": "native-rebuild/core/minimize_animation/minimize_animation.cpp",
+        "blob": "c0d7e917573f6fb664ba3b3323dcb15e4e2d325a",
+        "adapted": ["tests/e13/w/flight.cpp"]
       },
       {
         "source": "native-rebuild/core/dynamic_island/island_shape.h",

@@ -5,6 +5,9 @@
 // Snapshots are immutable for the duration of the synchronous callback.
 #define VG_LAUNCHER 1u
 #define VG_DISPLAYS 2u
+#define VG_ICONS 3u
+#define VG_DISPLAY_LINKS 4u
+#define VG_LAYOUT 5u
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -13,14 +13,33 @@ SOURCE.txt identifies the revision. The executable embeds this notice,
 the source information and the licenses as RCDATA resources 102 through 108.
 The source archive includes the build workflow and third-party manifests.
 
+## E13 desktop integration
+
+Atrium's launchpad and folder stack headers provide group edits, pagination,
+drag thresholds and folder geometry. The Dock adapts GenieFlightStateMachine
+reversal timing for a single DWM flight. MacDock contributes fit_box and
+picker test cases, launcher ranking, initials, alias matching, subsequence
+scoring and transpositions. Its calculator and unit conversions produce
+display-only answers. Seelen UI's visiblePreviewTargets and tests informed
+the clipped preview implementation. Lume's RepairDockTarget, version checks,
+App Paths and shortcut rules are adapted for review-only candidates. Lume's
+LampVertex and ClassicRow components are used in tests only.
+
+The display identity implementation is original C++ informed by Seelen UI's
+matching_paths, target_device_name and winrt_stable_id_for_target in
+src/background/platform/monitor/windows/display_config.rs
+(d8752dc30d600034c0e8d2e76b67d218daa458b2). Seelen's thumbnail lifetime,
+MacDock's stale_restore_live and Atrium's layout test cases were behavioral
+references. No additional upstream runtime or UI assets are distributed.
+
 ## E13 integration tests
 
 The independent test targets compile Atrium's launchpad_model.h,
 folder_stack_layout.h, genie_mesh.h and tray_target.h, and MacDock's calculator.rs,
 unchanged at the MIT revisions below. The Genie reversal case adapts
 Atrium's native/tests/genie_mesh.cpp. The source paths and IDs are
-recorded in third-party/modules.json. The test models do not add a
-second animation engine or a calculator action to the shipping Dock.
+recorded in third-party/modules.json. Tests compare against the reference
+mesh without adding another animation engine to the shipping Dock.
 The tray comparison keeps Vitra's stricter invocation checks. Neither
 record nor executable matching alone can invoke a tray command.
 

@@ -56,6 +56,7 @@ typedef struct VgDockStyle {
 #define VG_DOCK_VERSION 0x00030000u
 #define VG_DOCK_ROLLBACK 1u
 #define VG_DOCK_UNDO 0x400u
+#define VG_DOCK_REPAIR 0x500u /* + approved slot, 16..55 */
 typedef struct VgDockPin {
     uint64_t app;
     uint16_t label[64], source[1024], target[1024], args[2048], workdir[1024], model[132];
@@ -153,6 +154,11 @@ extern "C" {
 
 uint32_t __cdecl vg_confirm_recovery(uint32_t dock);
 uint64_t __cdecl vg_display_key(void);
+/* Preflight before any Dock store. A negative result refuses a satellite.
+   Profile scope returns -1 for quarantine, 0 for unmanaged hosts, 1 for
+   a checked Dock. The key is a storage key, never a capture permission. */
+int32_t __cdecl vg_prepare_displays(void);
+int32_t __cdecl vg_profile_scope(uint64_t* key);
 int32_t __cdecl vg_create(uint32_t abi, VgHost **out);
 int32_t __cdecl vg_create_dock(uint32_t abi, const VgDockScene *initial, VgHost **out);
 int32_t __cdecl vg_create_dock_with_pins(uint32_t abi, const VgDockScene *initial,
@@ -163,6 +169,10 @@ int32_t __cdecl vg_dock_forget_pin(VgHost *h, uint64_t app);
    committed pin change replace the undo slot (0 clears it). */
 int32_t __cdecl vg_dock_archive_pin(VgHost *h, uint64_t app);
 int32_t __cdecl vg_dock_restore_pin(VgHost *h, uint64_t app, VgDockPin *out);
+/* A repair changes only a previously approved binding. Read a staged proposal
+   or its undo once and publish it only after durable replacement. */
+int32_t __cdecl vg_dock_read_repair(VgHost *h, uint64_t app, uint32_t undo, VgDockPin *out);
+int32_t __cdecl vg_dock_finish_repair(VgHost *h, uint64_t app, uint32_t commit);
 int32_t __cdecl vg_dock_read(VgHost *h, VgDockInventory *out);
 int32_t __cdecl vg_dock_set(VgHost *h, const VgDockScene *scene);
 int32_t __cdecl vg_submit(VgHost *h, const VgCmd *cmd);

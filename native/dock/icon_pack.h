@@ -1,6 +1,7 @@
 #pragma once
 
 #include "icons.h"
+#include <filesystem>
 
 namespace vitra::dock {
 
@@ -31,6 +32,11 @@ public:
     void invalidate();
     uint64_t version() const { return revision; }
     const auto& overrides() const { return bySource; }
+    bool readOverrides(const std::filesystem::path& directory);
+    // Commit one mutation to a copy. A failed write keeps the old pixels,
+    // the revision and the opportunity to undo intact.
+    bool commitOverrides(IconPack&& next);
+    bool canUndo() const { return last.has_value(); }
 
     bool load(std::wstring folder);
     void decorate(IconSource& source, const std::wstring& label, const Launch* pin = nullptr) const;
@@ -45,7 +51,9 @@ private:
     std::map<std::wstring, std::wstring> bySource;
     std::wstring root;
     std::map<std::wstring, std::wstring> byToken;
-    uint64_t revision{};
+    uint64_t revision{}, previousRevision{};
+    bool opened{};
+    std::vector<uint8_t> stored;
 };
 
 atrium::IconImage loadDecoratedIcon(const IconSource& source, int pixels);

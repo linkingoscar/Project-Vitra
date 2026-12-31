@@ -1,6 +1,7 @@
 // Test only generated pixels, private PNGs and synthetic source identities.
 #include "icon_pack.h"
 #include "visuals.h"
+#include "vitra_preferences.h"
 
 #include <cstdio>
 #include <filesystem>
@@ -44,6 +45,55 @@ BYTE cached(IconCache& cache, const IconSource& source)
     throw std::runtime_error("worker did not deliver pixels");
 }
 
+// The native adapter only sees ciphertext. Rust exercises the real writer
+// lock, file identity checks and atomic rename in a separate temporary root.
+std::vector<uint8_t> persisted;
+int32_t __cdecl replaceIcons(uint32_t kind, const uint8_t* before, uint32_t beforeLen,
+                             const uint8_t* after, uint32_t afterLen)
+{
+    if (kind != VG_ICONS || !after || !afterLen || beforeLen != persisted.size() ||
+        (beforeLen && (!before || !std::equal(persisted.begin(), persisted.end(), before)))) return 0;
+    persisted.assign(after, after + afterLen);
+    return 1;
+}
+
+void overrides(const fs::path& root, const std::wstring& key, const std::wstring& file)
+{
+    const auto path = root / L"icons.v1";
+    const auto sync = [&] {
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output.write(reinterpret_cast<const char*>(persisted.data()), std::streamsize(persisted.size()));
+        require(output.good(), "write encrypted fixture");
+    };
+    IconPack live, stale;
+    require(live.readOverrides(root) && stale.readOverrides(root), "first open");
+    auto next = live;
+    const auto preview = next.preview(key, file, 32);
+    require(preview && next.apply(key, *preview), "prepare stored override");
+    require(!live.commitOverrides(std::move(next)) && live.overrides().empty(), "unregistered writer mutated overrides");
+    vg_register_preferences(replaceIcons);
+    require(live.commitOverrides(std::move(next)) && live.canUndo() && !persisted.empty(), "store failed");
+    sync();
+    auto concurrent = stale;
+    const auto other = concurrent.preview(key, file, 32);
+    require(other && concurrent.apply(key, *other) && !stale.commitOverrides(std::move(concurrent)) &&
+            stale.overrides().empty(), "stale writer replaced valid bytes");
+    IconPack fresh;
+    require(fresh.readOverrides(root) && fresh.overrides().at(key) == file && !fresh.canUndo(),
+            "restart lost override or persisted undo");
+    auto back = live;
+    require(back.undo() && live.commitOverrides(std::move(back)), "commit undo");
+    sync();
+    require(stale.readOverrides(root) && stale.overrides().empty(), "undo did not survive restart");
+    auto restore = fresh;
+    require(restore.restore(key) && !fresh.commitOverrides(std::move(restore)) &&
+            fresh.overrides().at(key) == file, "stale restore mutated live icons");
+    fs::resize_file(path, 1);
+    require(!fresh.readOverrides(root) && fresh.overrides().at(key) == file, "corrupt bytes discarded live overrides");
+    vg_register_preferences(nullptr);
+    std::puts("Single icons: encrypted restart, stale writer, failed save, undo and damaged file passed");
+}
+
 void exercise()
 {
     const auto root = fs::canonical(fs::temp_directory_path()) /
@@ -60,6 +110,7 @@ void exercise()
     png(chosen, 123);
     png(other, 211);
     const auto key = (root / L"A\\编辑器.lnk").native();
+    overrides(root, key, chosen.native());
     const auto sibling = (root / L"B\\编辑器.lnk").native();
     const Launch pin{L"编辑器", key, (root / L"bin\\Edit.exe").native(), L"--Profile=Work"};
     IconSource source{16, 101, nullptr, 0, pin.target};

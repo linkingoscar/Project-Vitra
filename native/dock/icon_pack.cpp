@@ -6,6 +6,7 @@
 #include "icon_pack.h"
 #include "app_index.h"
 #include "identity.h"
+#include "secure_profile.h"
 #include "visuals.h"
 
 #include <shlwapi.h>
@@ -30,6 +31,19 @@ bool pngName(const std::wstring& name)
 {
     return name.size() > 4 && name.find_first_of(L":\\/") == std::wstring::npos &&
            identity::same(std::wstring_view(name).substr(name.size() - 4), L".png");
+}
+
+constexpr std::wstring_view iconHeader = L"VitraIcons1";
+constexpr size_t maxOverrides = 1024;
+
+// Validate the serialized syntax here. Offline or missing PNGs fall back
+// through the normal worker, which also checks the opened file and its size.
+bool pngPath(const std::wstring& path)
+{
+    return path.size() >= 8 && path.size() < 1024 && path[1] == L':' && path[2] == L'\\' &&
+           ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) &&
+           path.find_first_of(L":/*?\"<>|\r\n", 2) == std::wstring::npos &&
+           identity::imagePath(path) == path && pngName(std::filesystem::path(path).filename().native());
 }
 
 bool iconKey(const std::wstring& key)
@@ -196,7 +210,59 @@ void IconPack::invalidate()
 {
     // Two drafts copied from one pack must not reuse a cache key.
     static std::atomic<uint64_t> next{};
+    previousRevision = revision;
     revision = ++next;
+}
+
+bool IconPack::readOverrides(const std::filesystem::path& directory)
+{
+    if (directory.empty()) return false;
+    preferences::Buffer clear;
+    std::vector<uint8_t> encrypted;
+    if (!preferences::openSealed(directory / L"icons.v1", clear, encrypted)) return false;
+    std::map<std::wstring, std::wstring> loaded;
+    if (!encrypted.empty()) {
+        std::wstring_view text(reinterpret_cast<const wchar_t*>(clear.data.pbData), clear.data.cbData / sizeof(wchar_t));
+        if (!text.starts_with(iconHeader)) return false;
+        text.remove_prefix(iconHeader.size());
+        while (!text.empty()) {
+            if (text.front() != 0 || loaded.size() >= maxOverrides) return false;
+            text.remove_prefix(1);
+            const auto end = text.find(L'\0');
+            if (end == text.npos) return false;
+            std::wstring key(text.substr(0, end));
+            text.remove_prefix(end + 1);
+            const auto limit = text.find(L'\0');
+            std::wstring path(text.substr(0, limit));
+            if (!iconKey(key) || !pngPath(path) || !loaded.emplace(std::move(key), std::move(path)).second)
+                return false;
+            text.remove_prefix(limit == text.npos ? text.size() : limit);
+        }
+    }
+    bySource.swap(loaded);
+    stored.swap(encrypted);
+    opened = true;
+    last.reset();
+    invalidate();
+    return true;
+}
+
+bool IconPack::commitOverrides(IconPack&& next)
+{
+    if (!opened || !next.opened || next.previousRevision != revision || stored != next.stored ||
+        next.bySource.size() > maxOverrides || root != next.root || byToken != next.byToken) return false;
+    std::wstring plain(iconHeader);
+    for (const auto& [key, path] : next.bySource) {
+        if (!iconKey(key) || !pngPath(path)) return false;
+        plain.push_back(0);
+        plain += key;
+        plain.push_back(0);
+        plain += path;
+        if (plain.size() > preferences::maxBytes / sizeof(wchar_t)) return false;
+    }
+    if (!preferences::sealAndReplace(VG_ICONS, plain, next.stored)) return false;
+    *this = std::move(next);
+    return true;
 }
 
 bool IconPack::load(std::wstring folder)

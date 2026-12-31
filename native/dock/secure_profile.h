@@ -3,6 +3,7 @@
 // Shared by the launcher and the icon overrides. Only ciphertext crosses
 // the Rust writer boundary, and each store has its own compare-and-swap key.
 #include "vitra_preferences.h"
+#include "vitra_glass.h"
 #include <windows.h>
 #include <wincrypt.h>
 #include <dpapi.h>
@@ -46,6 +47,9 @@ inline bool sealAndReplace(uint32_t kind, std::wstring& plain, std::vector<uint8
 // profile must not be treated as a blank one and silently overwritten.
 inline bool openSealed(const std::filesystem::path& path, Buffer& clear, std::vector<uint8_t>& revision)
 {
+    // Launcher panels may outlive the permission to read their cached path.
+    uint64_t key{};
+    if (vg_profile_scope(&key) < 0) return false;
     const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                   FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
@@ -63,6 +67,8 @@ inline bool openSealed(const std::filesystem::path& path, Buffer& clear, std::ve
     DATA_BLOB input{length, bytes.data()};
     if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &clear.data) ||
         !clear.data.cbData || clear.data.cbData % sizeof(wchar_t) || clear.data.cbData > maxBytes) return false;
+    uint64_t current{};
+    if (vg_profile_scope(&current) < 0 || current != key) return false;
     bytes.resize(length);
     revision.swap(bytes);
     return true;

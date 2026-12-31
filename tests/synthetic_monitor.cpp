@@ -162,8 +162,11 @@ static std::wstring ownDock(HWND input)
     return path;
 }
 
-std::wstring pickProgram(HWND input)
+bool confirmIcon(HWND, HICON, const std::wstring&, const std::wstring&) { return false; }
+
+std::wstring pickProgram(HWND input, bool icon)
 {
+    if (icon) return {};
     auto path = ownDock(input);
     if (!path.empty()) SetPropW(input, L"TestPicker", input);
     return path;

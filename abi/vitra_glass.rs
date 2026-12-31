@@ -58,6 +58,7 @@ const _: () = assert!(std::mem::offset_of!(VgDockStyle, window_behavior) == 32);
 pub const VG_DOCK_VERSION: u32 = 0x0003_0000;
 pub const VG_DOCK_ROLLBACK: u32 = 1;
 pub const VG_DOCK_UNDO: u32 = 0x400;
+pub const VG_DOCK_REPAIR: u32 = 0x500;
 pub const VG_DOCK_PINNED: u32 = 1;
 pub const VG_DOCK_ACTIVE: u32 = 2;
 pub const VG_DOCK_ITEMS: usize = 40;
@@ -197,6 +198,8 @@ pub struct VgDockScene {
 unsafe extern "C" {
     pub fn vg_confirm_recovery(dock: u32) -> u32;
     pub fn vg_display_key() -> u64;
+    pub fn vg_prepare_displays() -> i32;
+    pub fn vg_profile_scope(key: *mut u64) -> i32;
     pub fn vg_create(abi: u32, out: *mut *mut VgHost) -> i32;
     pub fn vg_create_dock(abi: u32, initial: *const VgDockScene, out: *mut *mut VgHost) -> i32;
     pub fn vg_create_dock_with_pins(
@@ -207,6 +210,8 @@ unsafe extern "C" {
     pub fn vg_dock_forget_pin(h: *mut VgHost, app: u64) -> i32;
     pub fn vg_dock_archive_pin(h: *mut VgHost, app: u64) -> i32;
     pub fn vg_dock_restore_pin(h: *mut VgHost, app: u64, out: *mut VgDockPin) -> i32;
+    pub fn vg_dock_read_repair(h: *mut VgHost, app: u64, undo: u32, out: *mut VgDockPin) -> i32;
+    pub fn vg_dock_finish_repair(h: *mut VgHost, app: u64, commit: u32) -> i32;
     pub fn vg_dock_read(h: *mut VgHost, out: *mut VgDockInventory) -> i32;
     pub fn vg_dock_set(h: *mut VgHost, scene: *const VgDockScene) -> i32;
     pub fn vg_submit(h: *mut VgHost, cmd: *const VgCmd) -> i32;

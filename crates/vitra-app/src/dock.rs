@@ -21,10 +21,15 @@ pub(crate) struct Dock {
     profile: Profile,
     // Only stable IDs and their exact order. The sole retired launch binding
     // stays in the host, separate from settings undo and never persisted here.
-    undo: Option<Vec<u64>>,
+    undo: Option<Undo>,
     cycles: WindowCycles,
     directory: Option<PathBuf>,
     pub(crate) safe_start: bool,
+}
+
+enum Undo {
+    Order(Vec<u64>),
+    Binding(u64),
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -95,7 +100,23 @@ fn settings_dir(base: &Path) -> Option<PathBuf> {
 
 pub(crate) fn local_settings_dir() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
-    display_dir(Path::new(&base), sys::display_key())
+    display_dir(Path::new(&base), sys::profile_scope()?.0)
+}
+
+fn display_root() -> Option<PathBuf> {
+    settings_dir(Path::new(&std::env::var_os("LOCALAPPDATA")?))
+}
+
+// Recheck the original scope under the very same lock used for rebinding.
+// A staged edit may have waited for the renderer or another panel for seconds.
+pub(crate) fn scope_guard() -> io::Result<Option<File>> {
+    let scope = sys::profile_scope().ok_or(io::ErrorKind::PermissionDenied)?;
+    if !scope.1 { return Ok(None); }
+    let root = display_root().ok_or(io::ErrorKind::InvalidInput)?;
+    regular_path(&root, true)?;
+    let writer = profile_writer(&root.join("display-links.v1.lock"))?;
+    if sys::profile_scope() != Some(scope) { return Err(io::ErrorKind::WouldBlock.into()); }
+    Ok(Some(writer))
 }
 
 fn display_dir(base: &Path, key: u64) -> Option<PathBuf> {
@@ -111,6 +132,11 @@ fn display_parent(directory: &Path) -> Option<&Path> {
 }
 
 pub(crate) fn create_settings_dir(directory: &Path) -> io::Result<()> {
+    sys::profile_scope().ok_or(io::ErrorKind::PermissionDenied)?;
+    create_directory(directory)
+}
+
+fn create_directory(directory: &Path) -> io::Result<()> {
     // Check the application root before creating even a single display folder.
     if let Some(root) = display_parent(directory) {
         fs::create_dir_all(root)?;
@@ -202,6 +228,17 @@ impl Profile {
         let pins = self.pins.edited(edit(reason)?)?;
         let launches = self.launches.iter().filter(|p| pins.ids().contains(&p.app)).cloned().collect();
         Some(Self { pins, launches })
+    }
+
+    fn repaired(&self, slot: u64, pin: sys::VgDockPin) -> Option<Self> {
+        if !(16..=55).contains(&slot) || pin.app != slot {
+            return None;
+        }
+        let mut launches = self.launches.clone();
+        let record = launches.iter_mut().find(|p| p.app == slot)?;
+        if *record == pin { return None; }
+        *record = pin;
+        Self::new(self.pins.ids().to_vec(), launches)
     }
 
     fn restore_ids(&self, ids: &[u64], restored: Option<sys::VgDockPin>) -> Option<Self> {
@@ -341,7 +378,12 @@ impl Staged {
         Ok(staged)
     }
 
-    pub(crate) fn commit(mut self, destination: &Path) -> io::Result<()> {
+    pub(crate) fn commit(self, destination: &Path) -> io::Result<()> {
+        let _scope = scope_guard()?;
+        self.publish(destination)
+    }
+
+    fn publish(mut self, destination: &Path) -> io::Result<()> {
         fs::rename(&self.temp, destination)?;
         self.temp.clear();
         Ok(())
@@ -414,14 +456,40 @@ impl Dock {
         host.dock_set(revision, &items(pins, cycles, windows), rollback)
     }
 
+    fn replace_binding(&mut self, host: &mut sys::Host, slot: u64, undo: bool) -> Result<(), i32> {
+        let Ok(pin) = host.read_repair(slot, undo) else {
+            return Self::publish(host, &self.profile.pins, &mut self.cycles, true);
+        };
+        // The old launch record remains active throughout staging. Unlike an
+        // order-only edit there is no safe optimistic publication of a path.
+        let next = self.profile.repaired(slot, pin);
+        let saved = next.as_ref().is_some_and(|draft| {
+            self.stage(draft).and_then(|(file, path)| file.commit(&path)).is_ok()
+        });
+        host.finish_repair(slot, saved)?;
+        if let Some(next) = next.filter(|_| saved) {
+            self.profile = next;
+            self.undo = (!undo).then_some(Undo::Binding(slot));
+            self.cycles = WindowCycles::default();
+        }
+        Self::publish(host, &self.profile.pins, &mut self.cycles, !saved)
+    }
+
     pub(crate) fn update(&mut self, host: &mut sys::Host, reason: Option<u32>) -> Result<(), i32> {
         let Some(reason) = reason else {
             return Self::publish(host, &self.profile.pins, &mut self.cycles, false);
         };
         let undoing = reason == sys::VG_DOCK_UNDO;
+        if let Some(slot @ 16..=55) = reason.checked_sub(sys::VG_DOCK_REPAIR) {
+            return self.replace_binding(host, u64::from(slot), false);
+        }
         let mut proposed = None;
         let next = if undoing {
-            let Some(ids) = self.undo.as_deref() else { return Ok(()); };
+            let ids = match &self.undo {
+                None => return Ok(()),
+                Some(Undo::Order(ids)) => ids,
+                Some(Undo::Binding(slot)) => return self.replace_binding(host, *slot, true),
+            };
             let restored = if let Some(slot) = self.profile.removed_from(ids) {
                 // The host refuses a collision with a newer, pending proposal.
                 // Never forget a slot we did not successfully recover ourselves.
@@ -470,7 +538,7 @@ impl Dock {
     }
 
     fn committed(&mut self, next: Profile, undoing: bool) {
-        self.undo = (!undoing).then(|| self.profile.pins.ids().to_vec());
+        self.undo = (!undoing).then(|| Undo::Order(self.profile.pins.ids().to_vec()));
         self.profile = next;
     }
 }
@@ -559,7 +627,7 @@ mod tests {
         ] {
             dock.profile = previous.clone();
             dock.committed(next, false);
-            let ids = dock.undo.as_deref().unwrap();
+            let Some(Undo::Order(ids)) = &dock.undo else { panic!("missing pin undo"); };
             assert_eq!(dock.profile.removed_from(ids), restore.then_some(16));
             if restore {
                 assert!(dock.profile.restore_ids(ids, None).is_none());
@@ -617,6 +685,42 @@ mod tests {
         assert!(Profile::decode(&body) == Some(moved));
         assert!(Profile::decode(&body[..body.len() - 1]).is_none());
         assert!(Profile::decode(b"16\0").is_none());
+    }
+
+    #[test]
+    fn repair_reuses_the_slot_and_conflicts_leave_the_last_good_binding() {
+        let dir = std::env::temp_dir().join(format!("vitra-repair-{}", std::process::id()));
+        let mut model = Dock {
+            profile: Profile::default(), undo: None, cycles: WindowCycles::default(),
+            directory: Some(dir.clone()), safe_start: false,
+        };
+        let old = shortcut(16, "--Profile=Work");
+        let first = model.profile.edited(0x310, |_| Some(old.clone())).unwrap()
+            .edited(0x11001, |_| None).unwrap();
+        let (draft, path) = model.stage(&first).unwrap();
+        draft.commit(&path).unwrap();
+        model.profile = first.clone();
+        assert!(first.repaired(16, old.clone()).is_none());
+        assert!(first.repaired(17, old.clone()).is_none());
+        assert!(first.repaired(17, shortcut(17, "unknown")).is_none());
+        let mut candidate = shortcut(16, "--Profile=work");
+        candidate.target = wide(r"C:\Tools\2\editor.exe").unwrap();
+        let repaired = first.repaired(16, candidate.clone()).unwrap();
+        assert_eq!(first.pins.ids(), repaired.pins.ids());
+        let busy = profile_writer(&dir.join("dock-v1.txt.lock")).unwrap();
+        assert!(model.stage(&repaired).is_err());
+        drop(busy);
+        assert!(Dock::restore(&dir) == (first.clone(), false));
+        let (draft, path) = model.stage(&repaired).unwrap();
+        draft.commit(&path).unwrap();
+        assert!(model.stage(&first).is_err(), "stale instance rewrote a repaired record");
+        model.profile = Dock::restore(&dir).0;
+        assert!(model.profile == repaired && model.profile.launches[0] == candidate);
+        let undo = model.profile.repaired(16, old).unwrap();
+        let (draft, path) = model.stage(&undo).unwrap();
+        draft.commit(&path).unwrap();
+        assert!(Dock::restore(&dir) == (first, false));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

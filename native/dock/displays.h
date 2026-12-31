@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -51,6 +52,16 @@ HMONITOR resolveScreen(const std::vector<Screen>& connected, uint64_t home, uint
 
 class Displays {
 public:
+    struct Binding {
+        size_t option{}, count{};
+        uint64_t revision{}, version{}, from{}, to{}, profile{};
+        DWORD model{};
+        std::wstring prompt;
+    };
+    std::optional<Binding> rebinding(size_t option = 0) const;
+    bool commitBinding(const Binding& request);
+    uint64_t identityEpoch() const { return routeEpoch; }
+    bool isolated() const { return quarantine; }
     using Screens = std::vector<Screen> (*)();
     static constexpr UINT stopForPresentation = WM_APP + 65;
     explicit Displays(Screens enumerate = nullptr);
@@ -78,6 +89,12 @@ public:
     const DisplayTopology& topology() const { return scan; }
     bool enabled() const { return home != 0; }
 private:
+    struct Profile;
+    std::unique_ptr<Profile> profile;
+    uint64_t routeEpoch{};
+    bool quarantine{};
+    void route();
+    bool setHome(uint64_t next);
     struct Channel;
     struct Child;
     Screens enumerate;

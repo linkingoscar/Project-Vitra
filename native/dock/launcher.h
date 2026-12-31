@@ -71,6 +71,7 @@ public:
     // Install a validated layout (including the revision-aware writer)
     // before opening a grid. Omission preserves the original launcher.
     bool setLayout(std::optional<launcher::Layout> value);
+    bool needsLayout() const { return loading && page == Page::Grid; }
     HWND handle() const { return window; }
     bool visible() const { return window && IsWindowVisible(window); }
     bool show(Page page, float scale, std::vector<AppEntry> entries, bool loading);
@@ -116,7 +117,7 @@ private:
     std::vector<std::wstring> trail;
     std::vector<IconSource> sources;
     size_t folders{};
-    std::wstring message, committed;
+    std::wstring message, committed, answerText;
     launcher::Ranker ranker{};
     uint64_t querySerial{};
     int current{}, width{}, height{}, iconSize{}, wheel{};
