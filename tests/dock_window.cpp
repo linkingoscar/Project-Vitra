@@ -1,6 +1,7 @@
 // Inspect our own windows only. Synthetic pinning uses a link-time picker
 // for the test executable. No screenshots, launcher clicks or OS prompts.
 #include <windows.h>
+#include <wtsapi32.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -222,6 +223,31 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
 
     if (synthetic) {
         editSyntheticPin(child, panel, order, restart, original);
+        if (restart) {
+            // Exercise the real Dock blocker path without locking the machine.
+            // The child uses a synthetic source and has no access to WGC.
+            send(panel, WM_KEYDOWN, VK_END, 0);
+            send(panel, WM_KEYDOWN, VK_RETURN, 0);
+            waitFor(child.hProcess, [&] { return visible(pid, L"VitraDockMenu") != nullptr; },
+                    "settings missing before simulated lock");
+            send(panel, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, 0);
+            waitFor(child.hProcess, [&] {
+                return !IsWindowVisible(panel) && !IsWindowVisible(art) && !IsWindowVisible(surface) &&
+                       !visible(pid, L"VitraDockMenu");
+            }, "lock did not hide every Dock layer");
+            send(panel, WM_WTSSESSION_CHANGE, WTS_REMOTE_DISCONNECT, 0);
+            send(panel, WM_WTSSESSION_CHANGE, WTS_REMOTE_CONNECT, 0);
+            require(!IsWindowVisible(panel) && !IsWindowVisible(art), "connection incorrectly unlocked Dock");
+            send(panel, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, 0);
+            waitFor(child.hProcess, [&] {
+                BYTE alpha{};
+                return IsWindowVisible(panel) && IsWindowVisible(art) && !IsWindowVisible(surface) &&
+                       GetLayeredWindowAttributes(panel, nullptr, &alpha, nullptr) && alpha == 255;
+            }, "unlock did not restore the solid Dock");
+            require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 1u,
+                    "unlock requested capture without user intent");
+            std::puts("Synthetic Dock lock, menu dismissal and solid recovery passed");
+        }
         send(panel, WM_KEYDOWN, '3', 0);
         waitFor(child.hProcess, [&] {
             DWORD affinity{};
