@@ -40,6 +40,7 @@ bool setModel(HWND window, std::wstring model)
     if (FAILED(SHGetPropertyStoreForWindow(window, IID_PPV_ARGS(store.GetAddressOf()))) || !store)
         return false;
     PROPVARIANT value{};
+    if (model.empty()) return SUCCEEDED(store->SetValue(PKEY_AppUserModel_ID, value));
     value.vt = VT_LPWSTR;
     value.pwszVal = model.data(); // Borrow the string only for SetValue.
     if (FAILED(store->SetValue(PKEY_AppUserModel_ID, value))) return false;
@@ -74,6 +75,14 @@ LRESULT CALLBACK fixtureProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 
 int fixture(DWORD parent)
 {
+    struct WindowIds {
+        HWND windows[2]{};
+        ~WindowIds() {
+            // Clear test-owned shell properties before the windows close.
+            for (auto window : windows)
+                if (window && IsWindow(window)) setModel(window, {});
+        }
+    } ids;
     // The fixture is launched from a console test binary. Keep the process's
     // visible windows limited to the controlled GUI windows below.
     FreeConsole();
@@ -95,8 +104,10 @@ int fixture(DWORD parent)
             40, 40, 240, 120, nullptr, nullptr, wc.hInstance, nullptr);
         if (!hwnd) return 1;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, parent);
-        if (id == L'C' && !setModel(hwnd, L"Vitra.Fixture.First")) return 1;
-        if (id == L'D' && !setModel(hwnd, L"Vitra.Fixture.Second")) return 1;
+        if (id == L'C' || id == L'D') {
+            ids.windows[id - L'C'] = hwnd;
+            if (!setModel(hwnd, id == L'C' ? L"Vitra.Fixture.First" : L"Vitra.Fixture.Second")) return 1;
+        }
         if (id == L'A' && !SetTimer(hwnd, 1, 25000, nullptr)) return 1;
         if (id != L'H')
             ShowWindow(hwnd, id == L'B' ? SW_SHOWMINNOACTIVE : id == L'A' ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE);
@@ -156,15 +167,16 @@ void run()
     // FindWindow can succeed before DWM and the virtual desktop manager
     // publish all the new windows. Wait for two complete inventories before
     // checking token stability. Never log unrelated window titles or paths.
-    std::vector<Window> windows;
+    std::vector<Window> windows, again;
     int consecutive = 0;
     const auto deadline = GetTickCount64() + 4000;
     while (consecutive < 2) {
-        windows = catalog.scan();
+        windows.swap(again);
+        again = catalog.scan();
         bool ready = true;
         const bool expired = GetTickCount64() >= deadline;
         for (const wchar_t id : L"ABCDFG") {
-            if (!id || find(windows, name(parent, id)) != windows.end()) continue;
+            if (!id || find(again, name(parent, id)) != again.end()) continue;
             ready = false;
             if (expired) {
                 const HWND hwnd = FindWindowW(nullptr, name(parent, id).c_str());
@@ -184,24 +196,13 @@ void run()
             "group identity or window tokens incorrect");
     require(find(windows, name(parent, L'T')) == windows.end() &&
             find(windows, name(parent, L'H')) == windows.end(), "tool or hidden window leaked");
-    const auto again = catalog.scan();
-    const auto previous = find(again, first);
-    require(previous != again.end() && previous->token == left->token && previous->app == left->app,
+    const auto repeatedA = find(again, first), repeatedB = find(again, second);
+    require(repeatedA != again.end() && repeatedA->token == left->token && repeatedA->app == left->app &&
+            repeatedB != again.end() && repeatedB->token == right->token && repeatedB->app == right->app,
             "scan invalidated a live target");
     DWORD child{};
     GetWindowThreadProcessId(a, &child);
     const auto icons = catalog.iconSources(left->app);
-    if (icons.size() != 2) {
-        std::fprintf(stderr, "Dock catalog: %zu sources in group, expected two\n", icons.size());
-        for (const auto& candidate : icons) {
-            char tag = '?';
-            for (const wchar_t id : L"ABCDFG") {
-                if (!id) break;
-                if (candidate.hwnd == FindWindowW(nullptr, name(parent, id).c_str())) tag = char(id);
-            }
-            std::fprintf(stderr, "Fixture window %c, owned=%d\n", tag, int(candidate.pid == child));
-        }
-    }
     require(icons.size() == 2 && icons[0].token < icons[1].token, "missing or unordered icon sources");
     for (const auto& candidate : icons)
         require(candidate.app == left->app && candidate.pid == child &&

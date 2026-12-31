@@ -48,7 +48,9 @@ int exercise()
     art.emphasis.resize(apps + 1);
     std::vector<uint32_t> pixels(width * height);
     std::vector<double> times;
+    DWORD handles{};
     for (int i = -8; i < frames; ++i) {
+        if (i == 0) handles = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         const auto time = Clock::now();
         art.hovered = ((i + frames) / 12) % apps;
         layout::advance(art.emphasis, art.hovered, 16, false);
@@ -57,7 +59,17 @@ int exercise()
         if (i >= 0) times.push_back(micros(time));
         if (i % 12 == 0) cache.update(sources, 75, GetTickCount64());
     }
-    if (cache.busy() || decodes != apps) return 1;
+    if (cache.busy() || decodes != apps ||
+        GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) > handles + 1) return 1;
+    // A broken GDI+ view could silently draw the placeholder on every hit.
+    // Repaint the same frame with only the first tile's pixels removed.
+    std::vector<uint32_t> fallback(width * height);
+    art.tiles.front().icon = {};
+    paintArt(fallback.data(), width, height, 1.25f, art);
+    if (pixels == fallback) {
+        std::fputs("Cached icon did not replace the fallback tile\n", stderr);
+        return 1;
+    }
     std::puts("Dock profile warm decodes=0");
     std::sort(times.begin(), times.end());
     std::printf("Dock profile hover frames=%d p50_us=%.1f p95_us=%.1f dynamic_draws=%d\n",
