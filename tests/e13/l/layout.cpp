@@ -90,6 +90,84 @@ void boundaries()
           !ComputeDragEdgeHint(true, false, 0, 2, 1, 450, 450).showRight, "edge dwell");
 }
 
+void recovery()
+{
+    Patch disk;
+    int writes = 0;
+    Layout model([&](auto patch) {
+        ++writes;
+        disk.assign(patch.begin(), patch.end());
+        return true;
+    });
+    std::vector<AppEntry> apps{{L"甲", L"a"}, {L"乙", L"b"}, {L"丙", L"c"}, {L"丁", L"d"}};
+    check(model.refresh(apps) && model.merge(1, 0, L"group:1", L"手工"), "setup group");
+    check(!model.refresh({}, false) && model.tiles().front().folder &&
+          !model.move(0, 1) && !model.canUndo() && writes == 1, "partial snapshot enabled changes");
+    const auto oneGone = std::span(apps).subspan(1);
+    check(model.refresh(oneGone) && !model.tiles().front().folder &&
+          model.tiles().front().id == L"b" && model.move(2, 1), "edit while one member missing");
+    check(disk.front().tile.folder && disk.front().tile.appIds.size() == 2, "lost hidden member");
+    Layout restart([](auto) { return true; });
+    check(restart.refresh(oneGone) && !restart.restore(disk) && restart.restore(disk, true),
+          "missing IDs need an explicitly complete catalog");
+    check(!restart.restore(Patch{{0, {L"g", L"坏", true, {L"x", L"X"}}}}, true),
+          "duplicate missing IDs accepted");
+    check(model.refresh(std::span(apps).subspan(2)) && model.tiles().size() == 2 &&
+          model.move(1, 0) && writes == 3 && disk.front().tile.folder, "entire group missing");
+    apps[0] = {L"甲新版", L"A"};
+    apps.push_back({L"重复甲", L"a"});
+    for (auto view : {&model, &restart}) {
+        check(view->refresh(apps) && view->refresh(apps) && view->tiles().size() == 3 &&
+              view->tiles()[0].name == L"手工" && view->entries(0).size() == 2 &&
+              view->entries(0)[0].label == L"甲新版" && view->entries(0)[0].source == L"A" &&
+              view->entries(0)[1].source == L"b", "reimport changed group order or used stale ID");
+    }
+    check(writes == 3, "refresh wrote to disk");
+}
+
+void categories()
+{
+    std::vector<AppEntry> apps{{L"甲", L"a"}, {L"乙", L"b"}, {L"丙", L"c"},
+                               {L"丁", L"d"}, {L"戊", L"e"}, {L"未知", L"x"}};
+    const Classifier fixture = [](const AppEntry& a) -> std::wstring_view {
+        return a.source == L"x" ? L"" : L"开发";
+    };
+    bool locked = false;
+    int writes = 0;
+    Patch disk;
+    Layout model([&](auto patch) {
+        if (locked) return false;
+        ++writes;
+        disk.assign(patch.begin(), patch.end());
+        return true;
+    });
+    check(model.refresh(apps) && model.merge(1, 0, L"group:1", L"手工") &&
+          model.move(1, 2) && model.refresh(apps) && model.restore(disk), "manual priority fixture");
+    check(!model.preview(0, fixture) && !model.preview(1, nullptr) && model.preview(1, fixture) &&
+          model.tiles()[0].name == L"手工" && model.tiles()[1].name == L"开发" &&
+          model.tiles()[1].appIds == std::vector<std::wstring>{L"d", L"e"} &&
+          model.tiles()[2].id == L"c" && model.tiles()[3].id == L"x" && writes == 2,
+          "preview touched a manual position, group, unknown app or disk");
+    check(!model.applyPreview(2) && model.preview(2, fixture) && model.refresh(apps) &&
+          !model.applyPreview(2) && writes == 2, "stale preview applied");
+    locked = true;
+    check(model.preview(3, fixture) && !model.applyPreview(3) && !model.canUndo() &&
+          model.tiles().size() == 5 && writes == 2, "failed save published preview");
+    locked = false;
+    check(model.preview(3, fixture) && model.applyPreview(3) && !model.applyPreview(3) &&
+          !model.preview(3, fixture) && writes == 3 && model.undo() && !model.canUndo() &&
+          model.tiles().size() == 5 && writes == 4 && historyWrites == 2, "one change, one undo, no history");
+    verify(model, apps);
+#if __has_include("atrium/launchpad_category_rules.h")
+    check(category({L"未知", L"C:\\Apps\\CODE.EXE"}) == L"开发" &&
+          category({L"未知", L"shell:AppsFolder\\Microsoft.WindowsCalculator_8we!App"}) == L"系统工具" &&
+          category({L"未知", L"shell:AppsFolder\\NotMicrosoft.WindowsCalculatorX!App"}).empty() &&
+          category({L"微信开发者工具", L"test.lnk"}) == L"开发" &&
+          category({L"未知", L"Code.lnk"}).empty(), "Atrium stem, package boundaries and Chinese samples");
+    std::puts("L4: Atrium table adapter passed");
+#endif
+}
+
 void largeCatalog()
 {
     std::vector<AppEntry> apps;
@@ -145,6 +223,9 @@ int main()
     try {
         boundaries();
         largeCatalog();
+        recovery();
+        categories();
+        std::puts("L4: complete/partial snapshots, restart, hidden members, manual priority and one-shot preview passed");
         std::puts("L2: 2048 sources, sparse restore, failed writes, undo and history isolation passed");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "L2: %s\n", e.what());
