@@ -71,7 +71,7 @@ private:
     atrium::TaskbarVolumeWheel pageWheel;
     std::optional<double> pointerX;
     UINT scanInterval{1000};
-    bool animating{}, reduced{};
+    bool animating{}, reduced{}, clockFailed{};
     int count() const { return int(art.tiles.size()); }
     int hit(LPARAM l) const;
     bool pinned(uint64_t app) const;

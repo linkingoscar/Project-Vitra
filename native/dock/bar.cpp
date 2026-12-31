@@ -375,6 +375,15 @@ int Bar::hit(LPARAM l) const
 DWORD Bar::motionWait(DWORD idleWait)
 {
     if (!animating) return idleWait;
+    // A focus or pointer event can be sent while the shell is dispatching
+    // another call. Start the worker only after returning to the UI pump.
+    if (!reduced && !clockFailed && !clock.Running() && !stopping && IsWindowVisible(input)) {
+        try { clock.Start(input, frameReady); }
+        catch (const std::system_error&) {
+            clock.Pause();
+            clockFailed = true;
+        }
+    }
     // Lume queues one frame per display refresh. Only use a timer to recover
     // from a stalled output or if the worker could not start.
     const double interval = reduced ? 0. : clock.Running() ? 50. : 16.;
@@ -410,10 +419,6 @@ void Bar::scheduleMotion()
     if (animating) return;
     frame = lume::platform::windows::AnimationSeconds();
     animating = true;
-    if (!reduced && !stopping && IsWindowVisible(input)) {
-        try { clock.Start(input, frameReady); }
-        catch (const std::system_error&) { clock.Pause(); }
-    }
 }
 
 void Bar::target(int hover, int focus, std::optional<double> pointer)
