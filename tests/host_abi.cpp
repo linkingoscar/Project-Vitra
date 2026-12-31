@@ -127,6 +127,27 @@ void exercise(VgHost* host)
     const auto resumed = next(host);
     require(resumed.seq == resume && resumed.kind == VG_APPLIED && prompts() == 2,
             "explicit resume did not request fresh consent");
+    epoch = resumed.epoch;
+    const auto rebuild = submit(command(VG_RETRY));
+    const auto rebuilt = next(host);
+    require(rebuilt.seq == rebuild && rebuilt.kind == VG_APPLIED && rebuilt.state == VG_LIVE &&
+            rebuilt.epoch > epoch && prompts() == 2, "authorized retry did not rebuild the source");
+    epoch = rebuilt.epoch;
+    const auto hide = submit(command(VG_SYNC, VG_DEMO | VG_HIDE));
+    const auto hidden = next(host);
+    require(hidden.seq == hide && hidden.kind == VG_QUIESCED && hidden.state == VG_HIDDEN &&
+            (hidden.blockers & VG_PRESENTATION) && !IsWindowVisible(surface) && !IsWindowVisible(panel),
+            "presentation mode did not retire both layers");
+    epoch = hidden.epoch;
+    const auto blocked = submit(command(VG_RETRY));
+    const auto stillHidden = next(host);
+    require(stillHidden.seq == blocked && stillHidden.kind == VG_REJECTED && prompts() == 2,
+            "retry bypassed presentation mode");
+    const auto ask = submit(command(VG_SYNC, VG_ALLOW | VG_RESUME));
+    const auto denied = next(host);
+    require(denied.seq == ask && denied.kind == VG_REJECTED && denied.reason == VG_DENIED &&
+            denied.state == VG_SOLID && prompts() == 3 && !IsWindowVisible(surface),
+            "declined request opened a source");
 }
 
 } // namespace
@@ -144,6 +165,10 @@ int main()
         require(!ownWindow(L"VitraDesktopPanel") && !ownWindow(L"VitraDesktopSurface"),
                 "window survived stop");
         require(vg_destroy(&host) == VG_OK && !host, "destroy did not clear the handle");
+        // Stop before the UI is necessarily attached. No stale HWND may survive.
+        require(vg_create(VG_ABI_VERSION, &host) == VG_OK && host, "second lifecycle failed");
+        require(vg_stop(host, 5000) == VG_OK && vg_destroy(&host) == VG_OK && !host,
+                "shutdown during startup failed");
         std::puts("Host ABI: validation, first presentation, previews, inhibit, resume and shutdown passed");
         return 0;
     } catch (const std::exception& e) {

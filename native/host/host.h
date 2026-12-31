@@ -38,7 +38,7 @@ private:
     std::mutex mutex;
     std::condition_variable changed;
     std::thread ui;
-    bool stopping{}, finished{}, dirty{}, dispatched{};
+    bool stopping{}, dirty{}, dispatched{};
     uint64_t lastSeq{};
     VgEvent snapshot{sizeof(VgEvent), VG_STATE};
     std::optional<VgCmd> control, preview;

@@ -196,12 +196,13 @@ void VgHost::finish(int code)
     rejectPending();
     action.reset();
     dirty = false;
-    stopping = finished = true;
+    stopping = true;
     receipt(0, VG_CLOSED, VG_SHUTDOWN, code ? E_FAIL : S_OK);
 }
 
 int VgHost::stop(uint32_t timeout)
 {
+    const auto start = GetTickCount64();
     std::unique_lock lock(mutex);
     if (!stopping) {
         stopping = true;
@@ -212,12 +213,16 @@ int VgHost::stop(uint32_t timeout)
         if (cancel) SetEvent(cancel->get());
         changed.notify_all();
         wake();
-        lock.lock();
-    }
-    if (!changed.wait_for(lock, std::chrono::milliseconds(timeout), [&] { return finished; }))
-        return VG_TIMEOUT;
-    lock.unlock();
-    if (ui.joinable()) ui.join();
+    } else lock.unlock();
+    if (!ui.joinable()) return VG_OK;
+    // The final event can be delivered before thread-local destructors finish.
+    // A timeout always leaves the thread and its owning host intact.
+    const auto elapsed = GetTickCount64() - start;
+    const DWORD remaining = elapsed >= timeout ? 0 : timeout - DWORD(elapsed);
+    const auto wait = WaitForSingleObject(ui.native_handle(), remaining);
+    if (wait == WAIT_TIMEOUT) return VG_TIMEOUT;
+    if (wait != WAIT_OBJECT_0) return VG_FAILED;
+    ui.join();
     return VG_OK;
 }
 

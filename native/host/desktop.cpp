@@ -101,6 +101,7 @@ struct Panel {
     SIZE current{};
     DesktopView view{};
     std::unique_ptr<DesktopSession> session;
+    std::optional<VgCmd> restarting;
     UINT_PTR epoch{1};
     uint64_t awaiting{}, quiescing{};
     int drag{HTTRANSPARENT};
@@ -201,6 +202,7 @@ struct Panel {
     {
         ++epoch;
         manual = true;
+        restarting.reset();
         status = reason;
         if (session) session->cancel();
         if (visual) ShowWindow(visual, SW_HIDE);
@@ -255,6 +257,11 @@ struct Panel {
             pause(L"纯色 · 采集已关闭", VG_DENIED);
             return;
         }
+        openSource(cmd);
+    }
+
+    void openSource(const VgCmd& cmd)
+    {
         if (!SetWindowDisplayAffinity(input, WDA_EXCLUDEFROMCAPTURE) ||
             !SetWindowDisplayAffinity(visual, WDA_EXCLUDEFROMCAPTURE) ||
             !excluded(input) || !excluded(visual)) {
@@ -327,15 +334,24 @@ struct Panel {
             return;
         }
         if (cmd.op == VG_RETRY) {
-            // Never prompt again or revive a retired source on RETRY.
-            if (!live || !session || manual) {
+            // Rebuild only inside a currently authorized session. Any pause
+            // invalidates the deferred restart before the old worker exits.
+            if (!live || !session || !session->ready() || manual) {
                 host.complete(cmd.seq, VG_REJECTED, VG_REVOKED);
                 return;
             }
-            const auto seq = cmd.seq;
-            cmd = view.params;
-            cmd.seq = seq;
-            cmd.op = VG_RETRY;
+            awaiting = cmd.seq;
+            restarting = view.params;
+            restarting->seq = cmd.seq;
+            restarting->epoch = ++epoch;
+            session->cancel();
+            ShowWindow(visual, SW_HIDE);
+            live = false;
+            SetLayeredWindowAttributes(input, 0, 255, LWA_ALPHA);
+            status = L"正在重建采集会话";
+            InvalidateRect(input, nullptr, FALSE);
+            publish();
+            return;
         }
         if (session && cmd.op != VG_PREVIEW) awaiting = cmd.seq;
         setMaterial(cmd);
@@ -347,6 +363,15 @@ struct Panel {
         if (!session) return;
         if (session->done()) {
             const auto error = session->error();
+            if (restarting && SUCCEEDED(error) && !manual && !blocked() && !host.closing() &&
+                restarting->epoch == epoch && IsWindowVisible(input) && !IsIconic(input) &&
+                !coversMonitor(screen) && excluded(input) && excluded(visual)) {
+                session.reset();
+                const auto cmd = *restarting;
+                restarting.reset();
+                openSource(cmd);
+                return;
+            }
             if (FAILED(error) && !closing) {
                 pause(error == DXGI_ERROR_ACCESS_LOST ? L"桌面采集已中断" :
                       error == E_ACCESSDENIED ? L"系统拒绝采集" :
@@ -375,12 +400,20 @@ struct Panel {
         } else if (!live && session->ready()) {
             // Alpha 1 keeps hit testing active. The visual above it is fully click-through.
             if (!SetLayeredWindowAttributes(input, 0, 1, LWA_ALPHA)) {
-                pause(L"窗口合成不可用");
+                pause(L"窗口合成不可用", VG_DEVICE, E_FAIL);
+                return;
+            }
+            if (session->cancelled()) {
+                pause(L"采集已暂停");
                 return;
             }
             if (!SetWindowPos(visual, HWND_TOPMOST, 0, 0, 0, 0,
                               SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
-                pause(L"窗口合成不可用");
+                pause(L"窗口合成不可用", VG_DEVICE, E_FAIL);
+                return;
+            }
+            if (session->cancelled()) {
+                pause(L"采集已暂停");
                 return;
             }
             live = true;
@@ -549,6 +582,7 @@ struct Panel {
             if (!session) DestroyWindow(input);
             return 0;
         case WM_DESTROY:
+            host.attach(nullptr);
             KillTimer(input, checkState);
             if (registered) WTSUnRegisterSessionNotification(input);
             if (visual) DestroyWindow(visual);
@@ -585,6 +619,14 @@ int run(HINSTANCE instance, VgHost& host)
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 1;
 
     Panel panel{host};
+    // Initialization can fail after creating one or both windows. Destroy them
+    // on the STA while the panel and its notification registrations still exist.
+    struct Cleanup {
+        Panel& panel;
+        ~Cleanup() {
+            if (panel.input && IsWindow(panel.input)) DestroyWindow(panel.input);
+        }
+    } cleanup{panel};
     constexpr DWORD top = WS_EX_TOPMOST | WS_EX_LAYERED;
     panel.input = CreateWindowExW(top | WS_EX_APPWINDOW, panelClass, title, WS_POPUP,
         0, 0, 1, 1, nullptr, nullptr, instance, &panel);
