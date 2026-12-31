@@ -1,6 +1,8 @@
 #pragma once
 
 #include <windows.h>
+#include <objbase.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <propsys.h>
