@@ -2,7 +2,7 @@
 
 Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目标是提供一条悬浮应用栏（Dock），让用户启动应用、切换窗口、自由调节玻璃材质，同时保留熟悉的系统任务栏。
 
-**开发状态**　v0.1 已进入 E 阶段。玻璃 Dock 可启动内置应用、在运行中的窗口间切换，并显示图标悬停动画。Rust 管理应用分组、固定顺序和授权状态。C++ 管理原生窗口、采集与渲染。
+**开发状态**　v0.1 已进入 E1 阶段。玻璃 Dock 可启动内置应用、在运行中的窗口间切换，并显示图标悬停动画。Rust 管理应用分组、固定顺序和授权状态。C++ 管理原生窗口、采集与渲染。动态应用图标在后台转换，悬停时直接复用像素。
 
 ## 体验 Windows 版本
 
@@ -20,7 +20,13 @@ Vitra 是一个面向 Windows 11 的桌面增强项目。首个日用版的目�
 
 在 **MSVC x64 / WARP → Verify synthetic frames and window behavior without desktop capture** 中查看折射、模糊、缓存重裁与交互结果。桌面版在 CI 中只运行纯色模式。另一个只链接合成帧源的测试程序验证授权、窗口合成、停采和失效回退。WGC 集成测试只允许采集测试进程自己的红蓝色块窗口。便携包和网格预览保存 14 天。真实主屏取景、防重影、显卡性能和多屏 DPI 切换需要实机验证。
 
-渲染子集来自 [Atrium Desktop 的固定提交](https://github.com/wynter-yaxley/atrium-desktop/tree/faf3d9ed193ee2be855d8cd949109300a7730557)，保留[原始 MIT 许可](third-party/atrium/LICENSE)。`verify.py` 逐一核对[文件清单](third-party/atrium.json)中的 Git 对象编号。日志适配、构建规则和测试独立维护，构建无需下载完整上游项目。
+Dock 的原生测试包括布局与动画（`dock.layout`）、异步图标与缓存淘汰（`dock.icons`）、窗口分组与激活（`dock.catalog`）。`dock.profile` 在 125% 缩放下使用四个系统图标绘制 96 帧，检查预热后没有重复转换，并记录绘制耗时和窗口枚举均值。计时只供回归对照，未计入桌面采集和屏幕呈现。
+
+## Atrium 源码复用
+
+玻璃渲染保留 [Atrium Desktop 原有版本](https://github.com/wynter-yaxley/atrium-desktop/tree/faf3d9ed193ee2be855d8cd949109300a7730557)。Dock 共享其中的 `motion.h`，从[另一固定版本](https://github.com/wynter-yaxley/atrium-desktop/tree/8fda9ca385d057d7ec5875beffcb4621e05ae43d)引入工作区定位、图标像素和缓存模块，并适配只读窗口识别与对话框选择逻辑。两份源码保留同一份 [MIT 许可](third-party/atrium/LICENSE)。
+
+`verify.py` 离线核对[渲染清单](third-party/atrium.json)和 [Dock 清单](third-party/atrium-dock.json)、原样引入的文件及许可证。局部适配在清单中单独记录来源和目标文件，构建无需下载完整上游项目。
 
 ## v0.1 里程碑
 

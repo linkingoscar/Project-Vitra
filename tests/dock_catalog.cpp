@@ -41,7 +41,12 @@ bool setModel(HWND window, std::wstring model)
     PROPVARIANT value{};
     value.vt = VT_LPWSTR;
     value.pwszVal = model.data(); // Borrow the string only for SetValue.
-    return SUCCEEDED(store->SetValue(PKEY_AppUserModel_ID, value));
+    if (FAILED(store->SetValue(PKEY_AppUserModel_ID, value))) return false;
+    PROPVARIANT read{};
+    const bool applied = SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &read)) &&
+                         read.vt == VT_LPWSTR && read.pwszVal && model == read.pwszVal;
+    PropVariantClear(&read);
+    return applied;
 }
 
 LRESULT CALLBACK fixtureProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
@@ -68,6 +73,9 @@ LRESULT CALLBACK fixtureProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 
 int fixture(DWORD parent)
 {
+    // The fixture is launched from a console test binary. Keep the process's
+    // visible windows limited to the controlled GUI windows below.
+    FreeConsole();
     WNDCLASSW wc{};
     wc.lpfnWndProc = fixtureProc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -158,6 +166,17 @@ void run()
     DWORD child{};
     GetWindowThreadProcessId(a, &child);
     const auto icons = catalog.iconSources(left->app);
+    if (icons.size() != 2) {
+        std::fprintf(stderr, "Dock catalog: %zu sources in group, expected two\n", icons.size());
+        for (const auto& candidate : icons) {
+            char tag = '?';
+            for (const wchar_t id : L"ABCDFG") {
+                if (!id) break;
+                if (candidate.hwnd == FindWindowW(nullptr, name(parent, id).c_str())) tag = char(id);
+            }
+            std::fprintf(stderr, "Fixture window %c, owned=%d\n", tag, int(candidate.pid == child));
+        }
+    }
     require(icons.size() == 2 && icons[0].token < icons[1].token, "missing or unordered icon sources");
     for (const auto& candidate : icons)
         require(candidate.app == left->app && candidate.pid == child &&
