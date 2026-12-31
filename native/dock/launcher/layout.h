@@ -41,6 +41,30 @@ public:
     const Tiles& tiles() const { return current; }
     bool canUndo() const { return !undoStack.empty(); }
 
+    std::vector<AppEntry> entries(std::optional<size_t> group) const
+    {
+        std::vector<AppEntry> result;
+        if (!group) {
+            for (const auto& tile : current) result.push_back({tile.name, tile.id});
+        } else if (*group < current.size()) {
+            for (const auto& id : current[*group].appIds) {
+                const auto app = lookup(id);
+                result.push_back({app->name, app->id});
+            }
+        }
+        return result;
+    }
+
+    std::wstring newGroupId() const
+    {
+        Sources used;
+        for (const auto& tile : current) if (tile.folder) used.insert(tile.id);
+        for (unsigned i = 1; ; ++i) {
+            auto id = L"group:" + std::to_wstring(i);
+            if (!used.contains(id) && !index.contains(id)) return id;
+        }
+    }
+
     // Only use a complete index. Resolve names and casing again, trimming
     // missing members, dissolving singletons and appending new sources once.
     bool refresh(std::span<const AppEntry> apps)
