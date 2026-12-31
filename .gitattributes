@@ -9,3 +9,8 @@
 # Keep the upstream blob IDs stable on Windows checkouts.
 /third-party/atrium/** -text
 /third-party/atrium-dock/** -text
+/third-party/licenses/** -text
+/native/modules/atrium/** -text
+/native/modules/lume_island_shape.h -text
+/native/modules/lume_snap_geometry.h -text
+/native/modules/lume_dock_spring.h -text

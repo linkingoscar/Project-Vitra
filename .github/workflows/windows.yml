@@ -26,10 +26,29 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Check pinned Atrium sources and license
+      - name: Check pinned upstream modules, source mappings and licenses
         run: python verify.py
+      - name: Archive the exact corresponding source
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Source revision mismatch' }
+          git archive --format=zip --prefix=Project-Vitra/ -o Project-Vitra-source.zip HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead("$PWD/Project-Vitra-source.zip")
+          try {
+            foreach ($file in 'LICENSE','NOTICES.md','Cargo.lock','CMakeLists.txt','third-party/modules.json','.github/workflows/windows.yml') {
+              if (!$zip.GetEntry("Project-Vitra/$file")) { throw "Missing source entry $file" }
+            }
+          } finally { $zip.Dispose() }
+      - name: Upload corresponding source
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: Project-Vitra-source.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
       - name: Configure Visual Studio 2022
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON "-DVITRA_SOURCE_REVISION=$env:GITHUB_SHA"
       - name: Compile the native host, ABI checks, HLSL, demo and tests
         run: cmake --build build --config Release --parallel 4
       - name: Link Rust controller and run workspace tests
@@ -55,7 +74,10 @@ jobs:
           $pf86 = [Environment]::GetFolderPath('ProgramFilesX86')
           $dumpbin = & "$pf86\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
           $mt = Get-Item "$pf86\Windows Kits\10\bin\*\x64\mt.exe" | Select-Object -Last 1 -ExpandProperty FullName
-          $license = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes('third-party/atrium/LICENSE'))
+          $notices = 'Vitra-AGPL.txt','Atrium-LICENSE.txt','MacDock-LICENSE.txt','Lumedesktop-LICENSE.txt','ZenDesktop-LICENSE.txt','NOTICES.md','SOURCE.txt'
+          if (!(Select-String -LiteralPath build/notices/SOURCE.txt -SimpleMatch $env:GITHUB_SHA -Quiet)) {
+            throw 'Missing source revision'
+          }
           $guides = @{ VitraGlass = 'DESKTOP.md'; VitraGlassDemo = 'DEMO.md'; VitraDock = 'DOCK.md' }
           foreach ($app in $guides.Keys) {
             $exe = "build\Release\$app.exe"
@@ -67,12 +89,15 @@ jobs:
             & $mt -nologo "-inputresource:$exe;#1" "-out:$manifest"
             if ($LASTEXITCODE -ne 0 -or !(Select-String -LiteralPath $manifest -SimpleMatch 'PerMonitorV2' -Quiet)) { throw 'Missing PerMonitorV2 manifest' }
             $binary = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($exe))
-            if (!$binary.Contains($license)) { throw 'Missing embedded Atrium license' }
+            foreach ($name in $notices) {
+              $notice = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("build/notices/$name"))
+              if (!$notice -or !$binary.Contains($notice)) { throw "Missing embedded $name" }
+            }
 
             $folder = "build/portable/$app"
             New-Item -ItemType Directory -Path $folder | Out-Null
             Copy-Item -LiteralPath @($exe, $guides[$app]) -Destination $folder
-            Copy-Item -LiteralPath third-party/atrium/LICENSE -Destination "$folder/Atrium-LICENSE.txt"
+            foreach ($name in $notices) { Copy-Item -LiteralPath "build/notices/$name" -Destination $folder }
             $checksums = Get-ChildItem -LiteralPath $folder -File | Sort-Object Name | ForEach-Object {
               $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
               "$hash  $($_.Name)"

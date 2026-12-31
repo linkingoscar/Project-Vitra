@@ -1,0 +1,209 @@
+{
+  "atrium-desktop": {
+    "repository": "https://github.com/wynter-yaxley/atrium-desktop",
+    "commit": "8fda9ca385d057d7ec5875beffcb4621e05ae43d",
+    "license": "MIT",
+    "files": [
+      {
+        "source": "LICENSE",
+        "blob": "17daab204faeafb45e6898bdaea343b18b82d1c3",
+        "copy": "third-party/atrium/LICENSE"
+      },
+      {
+        "source": "native/core/render/panel_capture_bounds.h",
+        "blob": "4a29eef5dfd06798d9201026ff951aab06126979",
+        "copy": "native/modules/atrium/panel_capture_bounds.h"
+      },
+      {
+        "source": "native/core/ui/touch_gestures.h",
+        "blob": "89dd6fc257306f224f38108947eaee161a26de7a",
+        "copy": "native/modules/atrium/touch_gestures.h"
+      },
+      {
+        "source": "native/core/render/hover_wave_hot.cpp",
+        "blob": "f68b5562f775cdb51832393824e8f6d5d9a04b0b",
+        "adapted": [
+          "native/modules/hover_motion.h"
+        ]
+      }
+    ]
+  },
+  "MacDock": {
+    "repository": "https://github.com/Yuniuy/MacDock",
+    "commit": "e625164cd55a1fbdbfad41d4c06e86997a1f9d3d",
+    "license": "MIT",
+    "files": [
+      {
+        "source": "LICENSE",
+        "blob": "300b0f791081640914a47f559e7326dca38707f8",
+        "copy": "third-party/licenses/MacDock.txt"
+      },
+      {
+        "source": "src/dock/window_cycle.rs",
+        "blob": "0642288024174e980dca3a8b9842e44845c7ea67",
+        "adapted": [
+          "crates/vitra-core/src/dock/window_cycle.rs"
+        ]
+      },
+      {
+        "source": "src/dock/motion.rs",
+        "blob": "59465cd780b29d5ebf60bb03f5386511b7b39ff5",
+        "adapted": [
+          "native/modules/hover_motion.h",
+          "tests/modules_motion.cpp"
+        ]
+      },
+      {
+        "source": "src/dock/frame.rs",
+        "blob": "dd0de08cae52a4271253d1d5e3f75f506105fe72",
+        "adapted": [
+          "native/modules/hover_motion.h",
+          "crates/vitra-core/src/visibility.rs"
+        ]
+      },
+      {
+        "source": "src/rendering/gfx.rs",
+        "blob": "a3eb21dac85692e85af073b56ef428f02f4ba630",
+        "adapted": [
+          "native/modules/hover_motion.h"
+        ]
+      },
+      {
+        "source": "src/dock/groups.rs",
+        "blob": "aab0f756d299ef4e2ed454455ee152170febd352",
+        "adapted": [
+          "crates/vitra-core/src/grouping.rs"
+        ]
+      },
+      {
+        "source": "src/launcher/history.rs",
+        "blob": "926d7667d50a057e3fe37f87a36ccdb81cf7a9db",
+        "adapted": [
+          "crates/vitra-core/src/grouping.rs"
+        ]
+      },
+      {
+        "source": "src/dock/visibility.rs",
+        "blob": "5ceb62e552ee2cec926e39dda0d028ae944f4755",
+        "adapted": [
+          "crates/vitra-core/src/visibility.rs"
+        ]
+      },
+      {
+        "source": "src/dock/reservation.rs",
+        "blob": "8de85c78ed941a909b1dead09148327a14ec23d9",
+        "adapted": [
+          "crates/vitra-core/src/visibility.rs"
+        ]
+      },
+      {
+        "source": "src/rendering/backdrop/regions.rs",
+        "blob": "52ccba9a978c82328cae364021e9e8a1b6ab22c7",
+        "adapted": [
+          "crates/vitra-core/src/regions.rs"
+        ]
+      }
+    ]
+  },
+  "Seelen-UI": {
+    "repository": "https://github.com/eythaann/Seelen-UI",
+    "commit": "63c14f89965861fda4fc0b813757e6740df0c0de",
+    "license": "AGPL-3.0",
+    "files": [
+      {
+        "source": "LICENSE",
+        "blob": "0ad25db4bd1d86c452db3f9602ccdbe172438f52",
+        "copy": "LICENSE"
+      },
+      {
+        "source": "libs/core/src/rect.rs",
+        "blob": "30b69756e8a268a5cbb80affe97f3ba3f3b155e4",
+        "adapted": [
+          "crates/vitra-core/src/positioning.rs"
+        ]
+      },
+      {
+        "source": "libs/positioning/src/rect.rs",
+        "blob": "7df72394f266ee01a308ea65d2f0eb149e32c493",
+        "adapted": [
+          "crates/vitra-core/src/positioning.rs"
+        ]
+      },
+      {
+        "source": "libs/positioning/src/lib.rs",
+        "blob": "2c89eeb7bb249a60ebab614b5e8a56886dc54442",
+        "adapted": [
+          "crates/vitra-core/src/positioning.rs"
+        ]
+      },
+      {
+        "source": "src/background/system_modules/system_tray/domain.rs",
+        "blob": "25a95d7927278b6ec0b171e34ae8f0d1516ab5ac",
+        "adapted": [
+          "crates/vitra-core/src/tray.rs"
+        ]
+      }
+    ]
+  },
+  "Lumedesktop": {
+    "repository": "https://github.com/HloongDev/Lumedesktop",
+    "commit": "1883ecf9f3d69cd0bcfb52edbc2312d6b21b1d6f",
+    "license": "AGPL-3.0-only",
+    "files": [
+      {
+        "source": "LICENSE",
+        "blob": "1468d07c88d6a48dae9360ed0094955b54370224",
+        "copy": "third-party/licenses/Lumedesktop.txt"
+      },
+      {
+        "source": "native-rebuild/core/dynamic_island/island_shape.h",
+        "blob": "2fe3f2a7b1325f32b61722f7c4630b7e17aea6f0",
+        "copy": "native/modules/lume_island_shape.h"
+      },
+      {
+        "source": "native-rebuild/core/widget/snap_geometry.h",
+        "blob": "d6677c5951e2792e78dfb69426f869590227ad6e",
+        "copy": "native/modules/lume_snap_geometry.h"
+      },
+      {
+        "source": "native-rebuild/platform/windows/dock/dock_spring.h",
+        "blob": "5c13cd3ee7f418d5f68223e6d1f30812db87654d",
+        "copy": "native/modules/lume_dock_spring.h"
+      },
+      {
+        "source": "native-rebuild/platform/windows/dock/dock_popup_bounds.h",
+        "blob": "88ce7c718814f6a4046dee9a3e0b751a587c7b8c",
+        "adapted": [
+          "native/modules/lume_dock.h"
+        ]
+      },
+      {
+        "source": "native-rebuild/platform/windows/dock/dock_summon_edge.h",
+        "blob": "f6199a09db35fa7e996b5e952c37847e6e6d7819",
+        "adapted": [
+          "native/modules/lume_dock.h"
+        ]
+      }
+    ]
+  },
+  "ZenDesktop": {
+    "repository": "https://github.com/Liset999/ZenDesktop",
+    "commit": "ab5a07f126528fb5423dc2df08e58ecdb0ecc96e",
+    "license": "GPL-3.0-only",
+    "files": [
+      {
+        "source": "LICENSE",
+        "blob": "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7",
+        "copy": "third-party/licenses/ZenDesktop.txt"
+      },
+      {
+        "source": "dev/widgets/desktop-core.wh.cpp",
+        "blob": "a1c0618f948e471ce06547f95baaf8bfcf6a97e0",
+        "adapted": [
+          "native/modules/zen_widget.h",
+          "native/modules/zen_metrics.h"
+        ]
+      }
+    ]
+  }
+}

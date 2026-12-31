@@ -16,6 +16,12 @@ add_link_options(/GUARD:CF /CETCOMPAT)
 
 add_subdirectory(native/glass)
 
+# Header-only algorithms. Consumers decide which policies to enable.
+add_library(vitra_modules INTERFACE)
+target_include_directories(vitra_modules INTERFACE native/modules)
+target_compile_definitions(vitra_modules INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+target_link_libraries(vitra_modules INTERFACE user32)
+
 enable_language(RC)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_library(vitra_scene STATIC native/host/backdrop.cpp native/host/chrome.cpp native/host/lens.cpp
@@ -28,10 +34,23 @@ add_custom_command(OUTPUT "${icon}"
     COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/native/host/make_icon.py" "${icon}"
     DEPENDS native/host/make_icon.py VERBATIM)
 add_custom_target(vitra_icon DEPENDS "${icon}")
+
+# Use distinct names so the root LICENSE can never shadow Atrium's notice.
+set(notices "${CMAKE_CURRENT_BINARY_DIR}/notices")
+configure_file(LICENSE "${notices}/Vitra-AGPL.txt" COPYONLY)
+configure_file(NOTICES.md "${notices}/NOTICES.md" COPYONLY)
+configure_file(third-party/atrium/LICENSE "${notices}/Atrium-LICENSE.txt" COPYONLY)
+foreach(project IN ITEMS MacDock Lumedesktop ZenDesktop)
+    configure_file(third-party/licenses/${project}.txt "${notices}/${project}-LICENSE.txt" COPYONLY)
+endforeach()
+set(VITRA_SOURCE_REVISION "" CACHE STRING "Commit used for the source archive")
+configure_file(native/host/SOURCE.txt.in "${notices}/SOURCE.txt" @ONLY)
+file(GLOB notice_files "${notices}/*")
+set_property(SOURCE native/host/demo.rc APPEND PROPERTY OBJECT_DEPENDS "${notice_files}")
 function(vitra_app name)
     add_executable(${name} WIN32 ${ARGN} native/host/demo.rc native/host/demo.manifest)
     add_dependencies(${name} vitra_icon)
-    target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" third-party/atrium native/capture)
+    target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${notices}" native/capture)
     target_link_libraries(${name} PRIVATE vitra_scene dwmapi uxtheme)
 endfunction()
 
@@ -55,17 +74,23 @@ set(sdk_include "${sdk_bin}/../../../Include/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_
 set(app_res "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/vitra.res")
 set(dock_res "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/dock.res")
 set(rc_args /nologo /i "${sdk_include}/um" /i "${sdk_include}/shared"
-    /i "${CMAKE_CURRENT_BINARY_DIR}" /i "${PROJECT_SOURCE_DIR}/third-party/atrium")
+    /i "${CMAKE_CURRENT_BINARY_DIR}" /i "${notices}")
 add_custom_command(OUTPUT "${app_res}" "${dock_res}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>"
     COMMAND "${sdk_bin}/rc.exe" ${rc_args} /fo "${app_res}" "${PROJECT_SOURCE_DIR}/native/host/demo.rc"
     COMMAND "${sdk_bin}/rc.exe" ${rc_args} /d VITRA_DOCK /fo "${dock_res}" "${PROJECT_SOURCE_DIR}/native/host/demo.rc"
-    DEPENDS vitra_icon "${icon}" native/host/demo.rc third-party/atrium/LICENSE
+    DEPENDS vitra_icon "${icon}" native/host/demo.rc ${notice_files}
     VERBATIM)
 add_custom_target(vitra_res ALL DEPENDS "${app_res}" "${dock_res}")
 
 include(CTest)
 if(BUILD_TESTING)
+    foreach(module IN ITEMS motion lume zen)
+        add_executable(vitra_modules_${module} tests/modules_${module}.cpp)
+        target_link_libraries(vitra_modules_${module} PRIVATE vitra_modules)
+        add_test(NAME modules.${module} COMMAND vitra_modules_${module})
+        set_tests_properties(modules.${module} PROPERTIES TIMEOUT 30)
+    endforeach()
     # Keep the independently compiled C/C++ layout assertions.
     enable_language(C)
     configure_file(tests/abi_layout.c abi_layout_cpp.cpp COPYONLY)

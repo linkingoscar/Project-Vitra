@@ -2,6 +2,11 @@
 #![forbid(unsafe_code)]
 
 pub mod dock;
+pub mod grouping;
+pub mod positioning;
+pub mod regions;
+pub mod tray;
+pub mod visibility;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
