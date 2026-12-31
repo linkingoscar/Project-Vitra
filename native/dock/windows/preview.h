@@ -18,6 +18,7 @@ constexpr int capacity = 4;
 // owns screen rectangles and potentially live thumbnails.
 struct Cursor {
     size_t total{}, slots{1}, index{};
+    bool reselect{};
 
     size_t first() const { return index / slots * slots; }
     int count() const { return int(std::min(slots, total - first())); }
@@ -28,6 +29,7 @@ struct Cursor {
     bool move(WPARAM key)
     {
         if (!total) return false;
+        const auto previous = index;
         switch (key) {
         case VK_HOME: index = 0; break;
         case VK_END: index = total - 1; break;
@@ -37,6 +39,8 @@ struct Cursor {
         case VK_NEXT: if (after()) index = std::min(index + slots, total - 1); break;
         default: return false;
         }
+        // A handled boundary key is not a choice of the new occupant.
+        if (index != previous) reselect = false;
         return true;
     }
 };

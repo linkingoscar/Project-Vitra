@@ -18,6 +18,9 @@
 #include <cmath>
 #include <utility>
 #include <unordered_set>
+#include <wrl/client.h>
+#include <initguid.h>
+#include <oleacc.h>
 
 namespace vitra::dock {
 namespace {
@@ -41,6 +44,22 @@ bool currentWindow(HWND input, const IconSource& source)
     DWORD pid{};
     return h && h != input && source.pid && source.token && GetWindowThreadProcessId(h, &pid) &&
            pid == source.pid && GetAncestor(h, GA_ROOT) == h && IsWindowVisible(h);
+}
+
+// Only Catalog may switch to a dialog. Track the enabled owned popup to
+// reject changed or disabled targets between posting and consumption.
+HWND receiver(const IconSource& source)
+{
+    const auto owner = source.hwnd;
+    if (IsWindowEnabled(owner)) return owner;
+    for (const auto child : {GetWindow(owner, GW_ENABLEDPOPUP), GetLastActivePopup(owner)}) {
+        DWORD pid{}, cloaked{};
+        if (child && child != owner && GetWindowThreadProcessId(child, &pid) && pid == source.pid &&
+            GetAncestor(child, GA_ROOTOWNER) == owner && IsWindowVisible(child) && IsWindowEnabled(child) &&
+            SUCCEEDED(DwmGetWindowAttribute(child, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && !cloaked)
+            return child;
+    }
+    return nullptr;
 }
 
 bool usable(HWND input, const IconSource& source)
@@ -178,6 +197,7 @@ struct WindowEffects::State {
         RECT box{}, picture{}, crop{};
         std::wstring title;
         bool unavailable{};
+        HWND recipient{};
     };
     HWND input{}, popup{};
     RECT tile{}, area{}, from{}, anchor{};
@@ -186,7 +206,8 @@ struct WindowEffects::State {
     bool landed{}, shown{};
     unsigned edge{};
     bool flight{}, dismissed{}, entering{}, tracking{}, rendered{};
-    bool keyboard{}, confirmMove{};
+    bool keyboard{};
+    Microsoft::WRL::ComPtr<IAccPropServices> accessibility;
     int count{}, slices{}, hot{-1}, pressed{-1}, pad{}, label{};
     static constexpr int back = -2, next = -3;
     std::vector<Item> items;
@@ -238,6 +259,9 @@ struct WindowEffects::State {
         if (!popup) return false;
         SetWindowLongPtrW(popup, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         if (!SetLayeredWindowAttributes(popup, 0, 255, LWA_ALPHA)) return false;
+        if (!flight)
+            CoCreateInstance(CLSID_AccPropServices, nullptr, CLSCTX_INPROC_SERVER,
+                             IID_PPV_ARGS(accessibility.GetAddressOf()));
         return SetWindowDisplayAffinity(popup, WDA_EXCLUDEFROMCAPTURE) && excluded(popup);
     }
 
@@ -268,6 +292,7 @@ struct WindowEffects::State {
             wchar_t title[256]{};
             if (GetWindowTextW(source.hwnd, title, ARRAYSIZE(title)) && card.title != title) {
                 card.title = title;
+                if (!initial && hot == i) announcePosition();
                 InvalidateRect(popup, &card.box, FALSE);
             }
         }
@@ -280,17 +305,42 @@ struct WindowEffects::State {
             if (update(thumbs[i], preview::fitBox(card.picture, crop), &crop)) return;
         }
         release(i);
+        if (!initial && hot == i) announcePosition();
         InvalidateRect(popup, &card.box, FALSE);
+    }
+
+    const wchar_t* status(int i) const
+    {
+        const auto& card = cards[i];
+        if (card.unavailable) return L"窗口不可用";
+        if (!card.recipient) return L"暂不可切换";
+        if (card.recipient != card.source.hwnd) return L"有对话框";
+        return thumbs[i] ? L"实时预览" : L"仅标题";
     }
 
     void announcePosition() const
     {
-        // Expose the keyboard position without copying app captions into
-        // the top-level window title or retaining anything after close.
+        // Keep captions out of the top-level title. The client annotation
+        // exists only on the live popup and follows its virtual focus.
         wchar_t name[96]{};
-        swprintf_s(name, L"琉境 · 窗口预览 %zu/%zu%ls", cursor.index + 1, cursor.total,
-                   confirmMove ? L" · 窗口已变化，请重新选择" : L"");
+        swprintf_s(name, L"琉境 · 窗口预览 · 第 %zu/%zu 页 · %ls · %zu/%zu%ls",
+                   cursor.first() / page.slots + 1, (cursor.total - 1) / page.slots + 1,
+                   status(hot), cursor.index + 1, cursor.total,
+                   cursor.reselect ? L" · 窗口已变化，请重新选择" : L"");
         SetWindowTextW(popup, name);
+        if (accessibility) {
+            const auto accessibleName = cards[hot].title + L" · " + name;
+            if (FAILED(accessibility->SetHwndPropStr(popup, DWORD(OBJID_CLIENT), CHILDID_SELF,
+                                                     PROPID_ACC_NAME, accessibleName.c_str())))
+                clearAnnouncement();
+        }
+        NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, popup, OBJID_CLIENT, CHILDID_SELF);
+    }
+
+    void clearAnnouncement() const
+    {
+        if (accessibility)
+            accessibility->ClearHwndProps(popup, DWORD(OBJID_CLIENT), CHILDID_SELF, &PROPID_ACC_NAME, 1);
     }
 
     void bindPage()
@@ -301,7 +351,6 @@ struct WindowEffects::State {
         clearThumbs();
         count = cursor.count();
         hot = cursor.focused();
-        announcePosition();
         preview::Visible visible;
         for (int i = 0; i < count; ++i) {
             const auto& item = items[cursor.first() + i];
@@ -315,6 +364,7 @@ struct WindowEffects::State {
             const auto& source = card.source;
             card.unavailable = !currentWindow(input, source);
             if (card.unavailable) continue;
+            card.recipient = receiver(source);
             if (usable(input, source)) {
                 card.picture = visible.take(source.hwnd, box, page.viewport, clip);
                 if (!IsRectEmpty(&card.picture) && FAILED(DwmRegisterThumbnail(popup, source.hwnd, &thumbs[i])))
@@ -322,6 +372,7 @@ struct WindowEffects::State {
             }
             refresh(i, true);
         }
+        announcePosition();
         InvalidateRect(popup, nullptr, FALSE);
     }
 
@@ -336,7 +387,9 @@ struct WindowEffects::State {
         pad = page.pad;
         label = page.label;
         area = page.area;
-        cursor = {items.size(), page.slots, focus};
+        cursor.total = items.size();
+        cursor.slots = page.slots;
+        cursor.index = std::min(focus, cursor.total - 1);
         bindPage();
         const LONG w = area.right - area.left, h = area.bottom - area.top;
         font = CreateFontW(-std::lround(13 * dpi), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -410,7 +463,8 @@ struct WindowEffects::State {
     {
         if (dismissed || !visible() || !excluded(popup) || index < 0 || index >= count) return false;
         const auto& card = cards[index];
-        if (card.unavailable || !currentWindow(input, card.source)) return false;
+        if (card.unavailable || !currentWindow(input, card.source) || !card.recipient ||
+            receiver(card.source) != card.recipient) return false;
         dismissed = true;
         entering = false;
         const auto token = WPARAM(card.source.token);
@@ -428,13 +482,8 @@ struct WindowEffects::State {
         pressed = -1;
         leftAt = 0;
         if (choose) {
-            if (!confirmMove) select(hot);
+            if (!cursor.reselect) select(hot);
         } else {
-            if (confirmMove) {
-                confirmMove = false;
-                InvalidateRect(popup, nullptr, FALSE);
-                announcePosition();
-            }
             if (cursor.first() != first) bindPage();
             else hover(cursor.focused());
         }
@@ -453,7 +502,8 @@ struct WindowEffects::State {
         if (!visible()) return false;
         // A watchdog may run before the posted click. Keep it briefly and
         // revalidate the identity, even if the source has no live image.
-        if (dismissed && (!selection.pending(now) || !currentWindow(input, cards[hot].source))) return false;
+        if (dismissed && (!selection.pending(now) || !currentWindow(input, cards[hot].source) ||
+            receiver(cards[hot].source) != cards[hot].recipient)) return false;
         if (flight || dismissed || !lastCheck || now - lastCheck >= .064) {
             lastCheck = now;
             if (!excluded(popup)) return false;
@@ -463,9 +513,13 @@ struct WindowEffects::State {
                 for (int i = 0; i < count; ++i) {
                     auto& card = cards[i];
                     if (card.unavailable) continue;
-                    if (!currentWindow(input, card.source)) card.unavailable = true;
-                    else if (!thumbs[i] || usable(input, card.source)) continue;
-                    release(i);
+                    card.unavailable = !currentWindow(input, card.source);
+                    const auto target = card.unavailable ? nullptr : receiver(card.source);
+                    const bool drop = thumbs[i] && (card.unavailable || !usable(input, card.source));
+                    if (!drop && !card.unavailable && target == card.recipient) continue;
+                    card.recipient = target;
+                    if (drop) release(i);
+                    if (i == hot) announcePosition();
                     InvalidateRect(popup, &card.box, FALSE);
                 }
             }
@@ -556,12 +610,13 @@ struct WindowEffects::State {
             SetTextColor(dc, i != hot ? c.text : c.contrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : c.accent);
             RECT text{card.box.left + pad, card.box.bottom - label - pad, card.box.right - pad, card.box.bottom - pad};
             if (!thumbs[i]) {
-                RECT status{text.left, card.box.top + pad, text.right, text.top};
-                DrawTextW(dc, card.unavailable ? L"窗口不可用" : L"仅标题", -1, &status,
+                RECT hint{text.left, card.box.top + pad, text.right, text.top};
+                DrawTextW(dc, status(i), -1, &hint,
                           DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             }
-            const bool warn = confirmMove && hot == i && page.slots == cursor.total;
-            DrawTextW(dc, warn ? (L"请重选 · " + card.title).c_str() : card.title.c_str(), -1, &text,
+            const bool warn = cursor.reselect && hot == i && page.slots == cursor.total;
+            const auto prefix = warn ? L"请重选" : thumbs[i] && card.recipient != card.source.hwnd ? status(i) : L"";
+            DrawTextW(dc, *prefix ? (std::wstring(prefix) + L" · " + card.title).c_str() : card.title.c_str(), -1, &text,
                       DT_NOPREFIX | DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             if (hot == i) {
                 RECT ring = card.box;
@@ -580,7 +635,7 @@ struct WindowEffects::State {
                            cursor.total, cursor.first() / page.slots + 1, (cursor.total - 1) / page.slots + 1);
             else swprintf_s(counter, L"%zu/%zu", cursor.index + 1, cursor.total);
             caption(page.back, L"◀", cursor.before());
-            caption(page.counter, confirmMove ? L"窗口已变化，请重新选择" : counter, true);
+            caption(page.counter, cursor.reselect ? L"窗口已变化，请重新选择" : counter, true);
             caption(page.next, L"▶", cursor.after());
         }
         RestoreDC(dc, saved);
@@ -590,6 +645,7 @@ struct WindowEffects::State {
     {
         auto* s = reinterpret_cast<State*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!s) return DefWindowProcW(hwnd, msg, w, l);
+        if (msg == WM_DESTROY) s->clearAnnouncement();
         if (msg == WM_NCDESTROY) s->popup = nullptr;
         // The initial move from (0,0) to a scaled secondary monitor can
         // change DPI before the popup has even been shown.
@@ -616,6 +672,8 @@ struct WindowEffects::State {
             return 0;
         }
         if (!s->flight && !s->dismissed && msg == WM_MOUSEMOVE) {
+            // Refreshing a popup under the stationary pointer can synthesize a move.
+            if (s->cursor.reselect) return 0;
             if (!s->tracking) {
                 TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
                 s->tracking = TrackMouseEvent(&track) != FALSE;
@@ -638,13 +696,16 @@ struct WindowEffects::State {
         if (!s->flight && !s->dismissed && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)) {
             const int i = s->hit({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
             s->keyboard = false;
-            s->hover(i);
+            if (!s->cursor.reselect) s->hover(i);
             if (i >= 0) InvalidateRect(hwnd, &s->cards[i].box, FALSE);
             if (msg == WM_LBUTTONDOWN) s->pressed = i;
             else {
                 if (i == s->pressed) {
                     if (i == back || i == next) s->key(i == back ? VK_PRIOR : VK_NEXT, false);
-                    else if (i >= 0) s->select(i);
+                    else if (i >= 0) {
+                        s->hover(i);
+                        s->select(i);
+                    }
                 }
                 s->pressed = -1;
             }
@@ -676,12 +737,15 @@ bool WindowEffects::consumeSelection(WPARAM token)
 
 bool WindowEffects::consumeSelection(WPARAM token, LPARAM session)
 {
-    if (!previewing() || !state->visible() || !excluded(state->popup)) return false;
+    if (!previewing()) return false;
     const auto& source = state->cards[state->hot].source;
-    if (source.token != token || !currentWindow(state->input, source) ||
-        !state->selection.consume(token, session, AnimationSeconds())) return false;
+    if (source.token != token || !state->selection.consume(token, session, AnimationSeconds())) return false;
+    // Consume the matching request even on denial. Restoring visibility
+    // or permission must not arm that request again.
+    const bool valid = state->visible() && excluded(state->popup) && currentWindow(state->input, source) &&
+                       receiver(source) == state->cards[state->hot].recipient;
     close();
-    return true;
+    return valid;
 }
 
 bool WindowEffects::previewKey(WPARAM key)
@@ -721,10 +785,12 @@ bool WindowEffects::preview(HWND input, const PreviewSnapshot& snapshot, RECT ti
     auto next = std::make_unique<State>();
     IconSource prior{};
     bool needsMove{};
-    if (previewing() && !state->dismissed && state->input == input && state->session &&
+    size_t focus{};
+    if (previewing() && state->input == input && state->session &&
         state->cards[state->hot].source.app == snapshot.app) {
         prior = state->cards[state->hot].source;
-        needsMove = state->confirmMove;
+        focus = state->cursor.index;
+        needsMove = state->cursor.reselect || state->dismissed;
         next->keyboard = state->keyboard;
     }
     close();
@@ -732,8 +798,7 @@ bool WindowEffects::preview(HWND input, const PreviewSnapshot& snapshot, RECT ti
         !std::isfinite(dpi) || dpi <= 0 || dpi > 8 || edge > 3) return false;
     next->session = LPARAM(snapshot.session);
     next->items.reserve(snapshot.targets.size());
-    size_t focus = 0;
-    next->confirmMove = prior.token != 0;
+    next->cursor.reselect = prior.token != 0;
     uint64_t previous{};
     for (const auto& target : snapshot.targets) {
         const auto& window = target.window;
@@ -744,7 +809,7 @@ bool WindowEffects::preview(HWND input, const PreviewSnapshot& snapshot, RECT ti
         if (src && (src->app != window.app || src->token != window.token)) return false;
         if (window.token == prior.token && src && src->hwnd == prior.hwnd && src->pid == prior.pid) {
             focus = next->items.size();
-            next->confirmMove = needsMove;
+            next->cursor.reselect = needsMove;
         }
         next->items.push_back({{window.app, window.token, src ? src->hwnd : nullptr, src ? src->pid : 0},
                                window.title.empty() ? window.label : window.title});

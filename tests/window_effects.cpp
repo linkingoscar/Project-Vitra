@@ -6,8 +6,12 @@
 
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <oleacc.h>
+#include <wrl/client.h>
 #include <cstdio>
 #include <stdexcept>
+
+#pragma comment(lib, "oleacc.lib")
 
 namespace {
 using namespace vitra::dock;
@@ -112,6 +116,35 @@ struct Fixture {
     ~Fixture() { if (window) DestroyWindow(window); }
 };
 
+HWND effectPopup(HWND input)
+{
+    HWND popup{};
+    while ((popup = FindWindowExW(nullptr, popup, L"VitraWindowEffects", nullptr)))
+        if (GetWindowThreadProcessId(popup, nullptr) == GetCurrentThreadId() &&
+            GetWindow(popup, GW_OWNER) == input) break;
+    return popup;
+}
+
+void announced(HWND input, const wchar_t* title, const wchar_t* position, const wchar_t* status)
+{
+    const auto popup = effectPopup(input);
+    wchar_t name[96]{};
+    require(popup && GetWindowTextW(popup, name, ARRAYSIZE(name)) && !wcsstr(name, title) &&
+            wcsstr(name, position) && wcsstr(name, status), "incorrect or private top-level text");
+    Microsoft::WRL::ComPtr<IAccessible> client;
+    require(SUCCEEDED(AccessibleObjectFromWindow(popup, DWORD(OBJID_CLIENT), IID_PPV_ARGS(client.GetAddressOf()))) &&
+            client, "missing accessibility client");
+    VARIANT self{};
+    self.vt = VT_I4;
+    self.lVal = CHILDID_SELF;
+    BSTR label{};
+    const auto result = client->get_accName(self, &label);
+    const bool match = SUCCEEDED(result) && label && wcsstr(label, title) && wcsstr(label, position) &&
+                       wcsstr(label, status);
+    SysFreeString(label);
+    require(match, "MSAA lost current caption, position or status");
+}
+
 void pages(HWND input, const WNDCLASSW& wc, RECT tile)
 {
     constexpr uint64_t app = 16, first = 1ull << 40;
@@ -157,9 +190,94 @@ void pages(HWND input, const WNDCLASSW& wc, RECT tile)
                 !effects.active() && !effects.livePreviews(), "session bypass or repeated activation");
     }
 
+    // Isolate a real 12-window group, leaving a token gap for a replacement.
+    const auto saved = list.targets;
+    list.targets.resize(12);
+    list.targets.erase(list.targets.begin() + 5);
+    list.targets.push_back(saved[12]);
+    open();
+    require(effects.previewKey(VK_NEXT), "second page");
+    announced(input, L"同名窗口", L"5/12", L"第 2/3 页");
+    list.targets.erase(list.targets.begin() + 4);
+    open();
+    announced(input, L"同名窗口", L"5/11", L"请重新选择");
+    require(effects.previewKey(VK_RETURN) && !posted(), "removed fifth selected its successor");
+    list.targets.insert(list.targets.begin() + 4, saved[5]);
+    // The surviving sixth token is still in focus, but still guarded.
+    open();
+    announced(input, L"同名窗口", L"6/12", L"请重新选择");
+    require(effects.previewKey(VK_SPACE) && !posted(), "refresh armed a replacement");
+    require(effects.previewKey(VK_LEFT), "reselect fifth");
+    enter(5);
+    require(effects.consumeSelection(msg.wParam, msg.lParam), "explicit move did not reselect");
+
+    open();
+    require(effects.previewKey(VK_NEXT), "refocus fifth");
+    list.targets[4] = saved[4]; // old and new windows occupy the exact same slot
+    open();
+    announced(input, L"同名窗口", L"5/12", L"请重新选择");
+    const auto panel = effectPopup(input);
+    SendMessageW(panel, WM_MOUSEMOVE, 0, MAKELPARAM(250, 35));
+    require(effects.previewKey(VK_RETURN) && !posted(), "passive pointer armed a replacement");
+    SendMessageW(panel, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(35, 35));
+    SendMessageW(panel, WM_LBUTTONUP, 0, MAKELPARAM(35, 35));
+    require(posted() && msg.wParam == first + 4 && effects.consumeSelection(msg.wParam, msg.lParam),
+            "explicit click rejected after replacement");
+
+    open();
+    require(effects.previewKey(VK_END), "focus before deletion");
+    list.targets.pop_back();
+    open();
+    for (WPARAM key : {VK_END, VK_NEXT, VK_RIGHT, VK_DOWN}) {
+        require(effects.previewKey(key) && effects.previewKey(VK_RETURN) && !posted(), "boundary key armed Enter");
+        announced(input, L"同名窗口", L"11/11", L"请重新选择");
+    }
+    require(effects.previewKey(VK_HOME), "focus first");
+    list.targets.erase(list.targets.begin());
+    open();
+    require(effects.previewKey(VK_HOME) && effects.previewKey(VK_SPACE) && !posted(), "Home armed Space");
+    effects.close();
+
+    list.targets = saved;
+    const auto owner = targets[4].window;
+    EnableWindow(owner, FALSE);
+    open();
+    require(effects.previewKey(VK_NEXT) && effects.previewKey(VK_RETURN) && !posted(), "enabled disabled owner");
+    announced(input, L"同名窗口", L"5/32", L"暂不可切换");
+    Fixture dialog{CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"Modal", WS_POPUP | WS_CAPTION,
+                                 105, 100, 180, 110, owner, nullptr, wc.hInstance, nullptr)};
+    require(dialog.window != nullptr, "modal fixture");
+    ShowWindow(dialog.window, SW_SHOWNOACTIVATE);
+    open();
+    announced(input, L"同名窗口", L"5/32", L"有对话框");
+    enter(4);
+    require(effects.consumeSelection(msg.wParam, msg.lParam), "modal owner token rejected");
+    open();
+    require(effects.previewKey(VK_NEXT), "revisit modal");
+    enter(4);
+    ShowWindow(dialog.window, SW_HIDE);
+    require(!effects.consumeSelection(msg.wParam, msg.lParam), "lost modal redirected activation");
+    EnableWindow(owner, TRUE);
+    open();
+    require(effects.previewKey(VK_NEXT), "revisit enabled owner");
+    enter(4);
+    EnableWindow(owner, FALSE);
+    require(!effects.consumeSelection(msg.wParam, msg.lParam), "denied activation accepted");
+    EnableWindow(owner, TRUE);
+    require(!effects.consumeSelection(msg.wParam, msg.lParam), "denied action replayed");
+    open();
+    enter(0);
+    ShowWindow(input, SW_HIDE);
+    require(!effects.consumeSelection(msg.wParam, msg.lParam), "hidden panel authorized selection");
+    ShowWindow(input, SW_SHOWNOACTIVATE);
+    require(!effects.active() && !effects.consumeSelection(msg.wParam, msg.lParam),
+            "reopening panel replayed denied selection");
+    std::puts("W3: page-two removal, same-slot replacement, explicit reselection, disabled/modal owners and MSAA passed");
+
     const auto prior = open();
     require(effects.previewKey(VK_NEXT), "Page Down");
     enter(4);
+    effects.close();
     const auto latest = open();
     require(!effects.preview(input, list, tile, 0, 1) && effects.previewKey(VK_NEXT), "replayed snapshot");
     enter(4);
@@ -195,13 +313,12 @@ void pages(HWND input, const WNDCLASSW& wc, RECT tile)
     require(SetWindowDisplayAffinity(protectedWindow, WDA_EXCLUDEFROMCAPTURE) != FALSE, "protect test target");
     open();
     require(effects.livePreviews() == 2 && effects.previewKey(VK_RIGHT), "captured protected window");
+    announced(input, L"同名窗口", L"2/30", L"仅标题");
     enter(2);
     require(effects.consumeSelection(msg.wParam, msg.lParam), "protected caption not selectable");
     require(SetWindowDisplayAffinity(protectedWindow, WDA_NONE) != FALSE, "clear protection");
     open();
-    HWND popup{};
-    while ((popup = FindWindowExW(nullptr, popup, L"VitraWindowEffects", nullptr)))
-        if (GetWindow(popup, GW_OWNER) == input) break;
+    const auto popup = effectPopup(input);
     RECT client{};
     require(popup && GetClientRect(popup, &client), "missing preview popup");
     const auto arrow = MAKELPARAM(client.right - 18, client.bottom - 18);
@@ -258,9 +375,7 @@ void interruptions(HWND input, const WNDCLASSW& wc, RECT tile)
             effects.tick();
             motionNow += at;
             require(!effects.tickMotion() && effects.animating(), "flight terminated before interruption");
-            HWND popup{};
-            while ((popup = FindWindowExW(nullptr, popup, L"VitraWindowEffects", nullptr)))
-                if (GetWindow(popup, GW_OWNER) == input) break;
+            const auto popup = effectPopup(input);
             require(popup && IsWindowVisible(popup), "missing cover");
             auto stale = source;
             ++stale.pid;
@@ -348,15 +463,7 @@ void windows()
     DwmUnregisterThumbnail(test);
     pages(input, wc, tile);
     require(effect.preview(input, {stale, source, source}, tile, 0, 1) && effect.active(), "thumbnail failed");
-    const auto findPopup = [&] {
-        HWND candidate{};
-        while ((candidate = FindWindowExW(nullptr, candidate, L"VitraWindowEffects", nullptr))) {
-            if (GetWindowThreadProcessId(candidate, nullptr) == GetCurrentThreadId() &&
-                GetWindow(candidate, GW_OWNER) == input) break;
-        }
-        return candidate;
-    };
-    const auto popup = findPopup();
+    const auto popup = effectPopup(input);
     require(popup && GetWindowDisplayAffinity(popup, &affinity) && affinity == WDA_EXCLUDEFROMCAPTURE,
             "preview leaked a non-excluded surface");
     require(effect.previewing() && effect.animating(), "preview missing entry animation");
@@ -383,7 +490,7 @@ void windows()
     require(!effect.active() && !IsWindow(popup), "selected preview was not released");
     const auto clickDuringEntry = [&] {
         require(effect.preview(input, {source}, tile, 0, 1) && effect.animating(), "animate next preview");
-        const auto current = findPopup();
+        const auto current = effectPopup(input);
         require(current != nullptr, "missing new preview");
         SendMessageW(current, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(35, 35));
         SendMessageW(current, WM_LBUTTONUP, 0, MAKELPARAM(35, 35));
@@ -433,6 +540,8 @@ void windows()
 
 int main()
 {
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
     Gdiplus::GdiplusStartupInput options;
     ULONG_PTR token{};
     if (Gdiplus::GdiplusStartup(&token, &options, nullptr) != Gdiplus::Ok) return 1;
