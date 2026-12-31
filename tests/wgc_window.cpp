@@ -174,10 +174,14 @@ int main() try
     int message{};
     while ((message = GetMessageW(&msg, nullptr, 0, 0)) > 0) DispatchMessageW(&msg);
     if (message < 0) failure("GetMessageW");
+    std::puts("WGC test window message loop finished");
     SetEvent(cancel.get());
     worker.join();
-    DestroyWindow(owned);
+    std::puts("WGC worker joined");
+    if (!DestroyWindow(owned)) return failure("DestroyWindow");
+    std::puts("WGC test window destroyed");
     winrt::uninit_apartment();
+    std::puts("WGC UI apartment released");
     if (message < 0) return 1;
     if (!result) std::puts("WGC window passed");
     return result;

@@ -35,48 +35,6 @@ DWORD_PTR send(HWND window, UINT msg, WPARAM w = 0, LPARAM l = 0)
     return result;
 }
 
-// Request the owned editor's client and controls only. If WM_PRINT cannot
-// share the memory DC across processes, use the OS client-print request.
-void printEditor(HWND editor, const fs::path& output)
-{
-    RECT r{};
-    require(GetClientRect(editor, &r) && r.right > 0 && r.bottom > 0 && r.right <= 4096 && r.bottom <= 4096,
-            "invalid editor bounds");
-    BITMAPINFO info{};
-    auto& header = info.bmiHeader;
-    header = {sizeof(header), r.right, -r.bottom, 1, 32, BI_RGB, DWORD(r.right * r.bottom * 4)};
-    std::vector<std::uint32_t> pixels(header.biSizeImage / 4);
-    HDC dc = CreateCompatibleDC(nullptr);
-    void* bits{};
-    auto bitmap = dc ? CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
-    auto previous = bitmap ? SelectObject(dc, bitmap) : nullptr;
-    auto painted = [&] {
-        if (!GdiFlush()) return false;
-        std::copy_n(static_cast<const std::uint32_t*>(bits), pixels.size(), pixels.begin());
-        for (auto& pixel : pixels) pixel |= 0xff000000u;
-        return std::any_of(pixels.begin(), pixels.end(), [&](auto p) { return p != pixels.front(); });
-    };
-    const bool printed = previous &&
-        ((SendMessageTimeoutW(editor, WM_PRINT, reinterpret_cast<WPARAM>(dc),
-                              PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND, SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                              2500, nullptr) && painted()) || (PrintWindow(editor, dc, PW_CLIENTONLY) && painted()));
-    if (previous) SelectObject(dc, previous);
-    if (bitmap) DeleteObject(bitmap);
-    if (dc) DeleteDC(dc);
-    require(printed, "editor client print empty");
-
-    BITMAPFILEHEADER file{};
-    file.bfType = 0x4d42;
-    file.bfOffBits = sizeof(file) + sizeof(header);
-    file.bfSize = file.bfOffBits + header.biSizeImage;
-    std::ofstream image(output, std::ios::binary);
-    image.exceptions(std::ios::failbit | std::ios::badbit);
-    image.write(reinterpret_cast<const char*>(&file), sizeof(file));
-    image.write(reinterpret_cast<const char*>(&header), sizeof(header));
-    image.write(reinterpret_cast<const char*>(pixels.data()), header.biSizeImage);
-    image.close();
-}
-
 // Allow atomic replacement by the controller while polling for a commit.
 std::string readProfile(const fs::path& path)
 {
@@ -230,8 +188,15 @@ void run(const wchar_t* exe, bool dock, const fs::path& settings, const fs::path
         Host app(exe, dock);
         app.start(initial);
         auto editor = app.open(initial);
+        if (dock) require(SetPropW(app.panel, L"TestPrintEditor", reinterpret_cast<HANDLE>(UINT_PTR(first + 1))),
+                          "could not request a synthetic client print");
         app.preview(editor, first);
-        if (dock) printEditor(editor, image);
+        if (dock) {
+            const auto bmp = settings.parent_path() / L"editor.bmp";
+            require(fs::is_regular_file(bmp) && fs::file_size(bmp) > 1000, "editor client print empty");
+            fs::copy_file(bmp, image, fs::copy_options::overwrite_existing);
+            fs::remove(bmp);
+        }
         const auto compare = GetDlgItem(editor, Editor::Compare);
         post(compare, BM_CLICK, 0);
         app.wait([&] { return app.showing(initial); }, "compare did not reveal the original");

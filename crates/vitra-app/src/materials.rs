@@ -144,6 +144,7 @@ fn encode_config(profiles: &Profiles) -> io::Result<Vec<u8>> {
 pub(crate) struct Store {
     path: Option<PathBuf>,
     dock: bool,
+    pub(crate) safe_start: bool,
 }
 
 pub(crate) struct Draft {
@@ -179,12 +180,25 @@ impl Store {
     fn load(directory: Option<PathBuf>, dock: bool) -> (Self, Profiles) {
         let name = if dock { "dock-materials.json" } else { "glass-materials.json" };
         let path = directory.map(|dir| dir.join(name));
+        let mut safe_start = false;
         let saved = path.as_deref().and_then(|path| {
-            regular_path(path.parent()?, true).ok()?;
-            checked_read(path).ok().flatten()
-                .or_else(|| checked_read(&path.with_extension("json.bak")).ok().flatten())
+            if let Err(error) = regular_path(path.parent()?, true) {
+                safe_start = error.kind() != ErrorKind::NotFound;
+                return None;
+            }
+            let primary = checked_read(path);
+            if let Ok(Some(valid)) = primary {
+                return Some(valid);
+            }
+            let backup = checked_read(&path.with_extension("json.bak"));
+            if let Ok(Some(valid)) = backup {
+                return Some(valid);
+            }
+            // An empty first install is distinct from unreadable or damaged settings.
+            safe_start = primary.is_err() || backup.is_err();
+            None
         });
-        (Self { path, dock }, saved.unwrap_or_else(|| Profiles::defaults(dock)))
+        (Self { path, dock, safe_start }, saved.unwrap_or_else(|| Profiles::defaults(dock)))
     }
 
     pub(crate) fn stage(&self, previous: &Profiles, next: &Profiles) -> io::Result<Draft> {
@@ -287,6 +301,23 @@ mod tests {
         store.stage(&first, &defaults).unwrap().commit().unwrap();
         assert_eq!(checked_read(&backup).unwrap(), Some(first));
         assert_eq!(load(false).1, defaults);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn start_solid_only_if_no_valid_copy_can_recover_damaged_settings() {
+        let dir = folder("recovery");
+        let load = || Store::load(Some(dir.clone()), false).0;
+        let store = load();
+        assert!(!store.safe_start);
+        let path = store.path.unwrap();
+        fs::write(&path, "{").unwrap();
+        assert!(load().safe_start);
+        let backup = path.with_extension("json.bak");
+        fs::write(&backup, encode_config(&Profiles::defaults(false)).unwrap()).unwrap();
+        assert!(!load().safe_start);
+        fs::write(&backup, "null").unwrap();
+        assert!(load().safe_start);
         fs::remove_dir_all(dir).unwrap();
     }
 

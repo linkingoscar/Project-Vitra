@@ -141,7 +141,7 @@ bool MaterialEditor::createControls()
         return add(id, L"STATIC", text, SS_CENTERIMAGE | SS_NOPREFIX | flags);
     };
     if (!label(Title, original.preset == VG_FROST ? L"磨砂玻璃" : L"清透玻璃") ||
-        !label(Surface, L"玻璃材质") || !label(Lighting, L"光线与轮廓") || !label(Status, L"") ||
+        !label(Surface, L"基础调节") || !label(Lighting, L"高级调节") || !label(Status, L"") ||
         !add(Divider, L"STATIC", L"", SS_ETCHEDHORZ))
         return false;
     for (int i = 0; i < count; ++i) {
@@ -203,9 +203,9 @@ void MaterialEditor::layout(UINT dpi, const RECT* suggested)
     place(Compare, 294, 14, 140, 28);
     place(Divider, 22, 49, 408, 2);
     place(Surface, 22, 54, 402, 26);
-    place(Lighting, 22, 174, 402, 26);
+    place(Lighting, 22, 216, 402, 26);
     for (int i = 0; i < count; ++i) {
-        const int top = 84 + i * 42 + (i < 2 ? 0 : 36);
+        const int top = 84 + i * 42 + (i < 3 ? 0 : 36);
         place(Label + i, 22, top, 60, 32);
         place(Transparency + i, 82, top + 3, 266, 26);
         place(Reading + i, 352, top, 78, 32);

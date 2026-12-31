@@ -38,6 +38,17 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
           ctest --test-dir build -C Release -R '^desktop[.]wgc_window$' --verbose --no-tests=error
+      - name: Report WGC test crash location
+        if: failure()
+        shell: pwsh
+        run: |
+          $filter = @{ LogName = 'Application'; Id = 1000; StartTime = (Get-Date).AddMinutes(-6) }
+          Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue | ForEach-Object {
+            $v = $_.Properties.Value
+            if ($v[0] -eq 'vitra_wgc_window.exe') {
+              Write-Host "Fault module=$($v[3]) version=$($v[4]) code=$($v[6]) offset=$($v[7])"
+            }
+          }
 
   offscreen:
     name: MSVC x64 / WARP

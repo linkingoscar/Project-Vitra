@@ -43,6 +43,10 @@ impl Editor {
         self.pending.is_some()
     }
 
+    pub fn safe_start(&self) -> bool {
+        self.store.safe_start
+    }
+
     pub fn state(&mut self, epoch: u64, mode: Mode) {
         if self.pending.as_ref().is_some_and(|p| p.request.epoch != epoch || mode != Mode::Live) {
             self.pending = None; // Drop the draft and writer lock on session revocation.
