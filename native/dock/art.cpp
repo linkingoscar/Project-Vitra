@@ -1,4 +1,5 @@
 #include "art.h"
+#include "layout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -340,9 +341,9 @@ RECT tileRect(int index, int width, int height, float scale, const Art& art)
     const bool system = index == count;
     const float t = strength(index, art);
     const float shift = 5 * (strength(index - 1, art) - strength(index + 1, art));
-    const float cx = system ? width - 40*scale : (47 + 62.f*index + shift)*scale;
+    const float cx = layout::centerX(index, count, width, scale) + (system ? 0.f : shift * scale);
     // Keep the enlarged tile within the input window, including its top edge.
-    const float cy = height - (41 + (system ? 6 : 8)*t)*scale;
+    const float cy = height - (layout::baseline + (system ? 6 : 8)*t)*scale;
     const float size = system ? 36 + 8*t : 44 + 16*t;
     const auto extent = std::max(1L, std::lround(size * scale * (art.pressed == index ? 0.91f : 1.f)));
     const auto left = std::lround(cx - extent*0.5f), top = std::lround(cy - extent*0.5f);
@@ -358,7 +359,7 @@ void paintArt(void* pixels, int width, int height, float scale, const Art& art)
     g.SetPageUnit(UnitPixel);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-    const float x = width - 70 * scale, y = height - 41 * scale;
+    const float x = width - layout::dividerInset * scale, y = height - layout::baseline * scale;
     line(g, x, y-19*scale, x, y+19*scale, 2*scale, ink(0x0a1838, 89));
     line(g, x+scale, y-19*scale, x+scale, y+19*scale, scale, ink(0xffffff, 158));
     for (int i = 0; i <= int(art.tiles.size()); ++i)

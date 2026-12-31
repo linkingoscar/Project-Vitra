@@ -1,25 +1,55 @@
-"""Check the vendored Atrium snapshot without network access or a Git checkout."""
+"""Check both vendored Atrium snapshots offline, without a Git checkout."""
 
-from hashlib import sha1
+from hashlib import sha1, sha256
 import json
 from pathlib import Path
 import re
 import sys
 
 
-def main():
-    third_party = Path(__file__).resolve().parent / "third-party"
-    root = third_party / "atrium"
-    manifest = json.loads((third_party / "atrium.json").read_text(encoding="utf-8"))
-    commit = manifest["commit"]
-    if not re.fullmatch(r"[0-9a-f]{40}", commit):
-        sys.exit("Atrium requires a full commit ID")
-    expected = manifest["blobs"]
-    if manifest["license"] != "MIT" or "LICENSE" not in expected:
-        sys.exit("Missing Atrium MIT license entry")
+# Pin each reviewed manifest to its directory. Update only after checking the
+# new commit and its Git tree, including the source IDs of partial adaptations.
+MANIFESTS = {
+    "atrium": "124236ccdcd639d610985616f210d06f255e08996fc441ac1b0400ac06fe599e",
+    "atrium-dock": "9656c98440cda60fca77a7ebb276906263e2eb95b20a5f9ac93fb6f3e3b44a68",
+}
 
-    files = {p.relative_to(root).as_posix(): p for p in root.rglob("*") if p.is_file()}
+
+def load_manifest(root, name):
+    path = root / f"{name}.json"
+    if not path.is_file() or path.is_symlink():
+        sys.exit(f"Missing or linked manifest: {path.name}")
+    data = path.read_bytes()
+    if sha256(data).hexdigest() != MANIFESTS[name]:
+        sys.exit(f"Unexpected Atrium source manifest: {path.name}")
+    manifest = json.loads(data)
+    if manifest["repository"] != "https://github.com/wynter-yaxley/atrium-desktop" or not re.fullmatch(
+        r"[0-9a-f]{40}", manifest["commit"]
+    ):
+        sys.exit(f"Invalid Atrium repository or commit: {name}")
+    if manifest["license"] != "MIT" or "LICENSE" not in manifest["blobs"]:
+        sys.exit(f"Missing Atrium MIT license entry: {name}")
+    return manifest
+
+
+def main():
+    root = Path(__file__).resolve().parent / "third-party"
+    snapshots = {name: load_manifest(root, name) for name in MANIFESTS}
+    expected = {
+        f"{name}/{path}": blob
+        for name, manifest in snapshots.items()
+        for path, blob in manifest["blobs"].items()
+    }
+    files = {}
     errors = []
+    manifests = {f"{name}.json" for name in MANIFESTS}
+    for path in root.rglob("*"):
+        name = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            errors.append(f"Linked file or directory: {name}")
+        elif not path.is_dir() and name not in manifests:
+            files[name] = path
+
     for name in sorted(files.keys() | expected.keys()):
         if name not in expected:
             errors.append(f"Unlisted file: {name}")
@@ -31,9 +61,24 @@ def main():
             blob = sha1(f"blob {len(data)}\0".encode("ascii") + data, usedforsecurity=False)
             if blob.hexdigest() != expected[name]:
                 errors.append(f"Git blob mismatch: {name}")
+    dock = snapshots["atrium-dock"]
+    for path, shared in dock["shared_blobs"].items():
+        if path in dock["blobs"] or expected.get(shared["source"]) != shared["blob"]:
+            errors.append(f"Wrong shared Atrium source: {path}")
+    # The complete upstream files are absent by design. Their provenance is
+    # pinned in the manifest, while the adapted Vitra code can evolve.
+    for path, adaptation in dock["adaptations"].items():
+        if path in dock["blobs"] or not (root.parent / adaptation["target"]).is_file():
+            errors.append(f"Invalid Atrium adaptation target for {path}")
     if errors:
         sys.exit("\n".join(errors))
-    print(f"Atrium {commit}: verified {len(files)} blobs including LICENSE")
+
+    # The EXE resource and portable archive both use the original notice.
+    notice = root / dock["shared_license"]["source"]
+    if notice.read_bytes() != (root / "atrium-dock/LICENSE").read_bytes():
+        sys.exit("Atrium revisions require separate license notices")
+    for name, manifest in snapshots.items():
+        print(f"{name} {manifest['commit']}: verified {len(manifest['blobs'])} blobs including LICENSE")
 
 
 if __name__ == "__main__":

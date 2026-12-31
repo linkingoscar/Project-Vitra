@@ -1,4 +1,5 @@
 #include "bar.h"
+#include "layout.h"
 
 #include <shellapi.h>
 #include <windowsx.h>
@@ -134,12 +135,12 @@ bool Bar::sync(bool poll)
 void Bar::layout(Geometry& g, RECT work, float scale)
 {
     menu.close();
-    const int available = work.right - work.left;
     const float oldDpi = dpi;
-    dpi = std::min({scale > 0 ? scale : 1.f, available / 154.f, (work.bottom - work.top) / 154.f});
-    slots = std::clamp(int((available / dpi - 116) / 62), 1, 40);
-    start = std::min(start, int(scene.count) - 1) / slots * slots;
-    const int n = std::min(slots, int(scene.count) - start);
+    const auto placement = layout::place(work, scale, int(scene.count), start);
+    dpi = placement.dpi;
+    slots = placement.slots;
+    start = placement.start;
+    const int n = placement.count;
     std::vector<Tile> tiles;
     for (auto it = icons.begin(); it != icons.end();) {
         if (oldDpi != dpi || std::none_of(scene.items + start, scene.items + start + n,
@@ -168,21 +169,18 @@ void Bar::layout(Geometry& g, RECT work, float scale)
         art.hovered = art.pressed = -1;
         art.focused = std::min(art.focused, n);
     }
-    const auto w = std::lround((92 + 62 * n) * dpi);
-    const auto x = work.left + (available - w) / 2;
-    const auto y = work.bottom - std::lround(12 * dpi);
     g.area = work;
     g.dock = true;
     g.scale = dpi;
     g.radiusDip = 27;
-    g.panel = {x, y - std::lround(80 * dpi), x + w, y};
+    g.panel = placement.panel;
 }
 
 bool Bar::draw()
 {
     RECT rect{};
     if (!GetWindowRect(input, &rect) || !IsWindowVisible(input) || IsIconic(input)) return false;
-    const SIZE next{rect.right - rect.left, std::lround(154 * dpi)};
+    const SIZE next{rect.right - rect.left, layout::overlayHeight(dpi)};
     if (!bitmap || next.cx != size.cx || next.cy != size.cy) {
         BITMAPINFO info{};
         auto& h = info.bmiHeader;
@@ -256,26 +254,15 @@ void Bar::status(bool live, bool frost, const wchar_t* message)
 
 int Bar::hit(LPARAM l) const
 {
-    const float x = GET_X_LPARAM(l) / dpi, y = GET_Y_LPARAM(l) / dpi;
-    if (x < 10 || x > 82 + 62 * count() || y < 0 || y >= 78) return -1;
-    return std::clamp(int((x - 16) / 62), 0, count());
+    return layout::hit({GET_X_LPARAM(l), GET_Y_LPARAM(l)}, count(), dpi);
 }
 
 void Bar::animate()
 {
     const auto now = GetTickCount64();
-    const float step = reduced ? 1.f : 1.f - std::exp(-float(now - frame) / 48.f);
-    frame = now;
-    bool moving = false;
     const int hot = art.hovered >= 0 ? art.hovered : art.focused;
-    for (int i = 0; i < int(art.emphasis.size()); ++i) {
-        const int dist = std::abs(i - hot);
-        const float goal = hot < 0 ? 0.f : dist == 0 ? 1.f : dist == 1 ? 0.22f : 0.f;
-        auto& value = art.emphasis[i];
-        value += (goal - value) * step;
-        if (std::abs(value - goal) < .01f) value = goal;
-        else moving = true;
-    }
+    const bool moving = layout::advance(art.emphasis, hot, double(now - frame), reduced);
+    frame = now;
     draw();
     if (!moving && animating) {
         KillTimer(input, motion);
@@ -317,8 +304,8 @@ void Bar::edit(uint32_t code)
 
 void Bar::page(int direction)
 {
-    int next = start + direction * slots;
-    if (next < 0 || next >= int(scene.count) || art.pressed >= 0) return;
+    const int next = layout::pageStart(start, slots, int(scene.count), direction);
+    if (next == start || art.pressed >= 0) return;
     start = next;
     PostMessageW(input, relayout, 0, 0);
 }
@@ -329,11 +316,10 @@ void Bar::popup(std::vector<Row> rows, int index)
     GetWindowRect(input, &rect);
     MONITORINFO info{sizeof(info)};
     if (!GetMonitorInfoW(MonitorFromWindow(input, MONITOR_DEFAULTTOPRIMARY), &info)) return;
-    const auto x = index == count() ? rect.right - std::lround(40 * dpi) :
-                                       rect.left + std::lround((47 + index * 62) * dpi);
+    const auto anchor = layout::menuAnchor(rect, index, count(), dpi);
     menu.anchor = index;
     target(-1, -1);
-    menu.show(std::move(rows), x, rect.top - std::lround(16 * dpi), info.rcWork, dpi);
+    menu.show(std::move(rows), anchor.x, anchor.y, info.rcWork, dpi);
 }
 
 void Bar::settings()

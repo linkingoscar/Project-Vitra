@@ -1,6 +1,7 @@
 // WARP and synthetic pixels only. No live windows, icons, or capture sessions.
 #include "art.h"
 #include "backdrop.h"
+#include "layout.h"
 #include "lens.h"
 
 #include <algorithm>
@@ -21,7 +22,6 @@ using Image = std::vector<std::uint32_t>;
 
 constexpr int width = 780, height = 470;
 constexpr float scale = 1.25f;
-constexpr int bar = 580, body = 100, overlay = 193, insetX = (width - bar) / 2;
 
 void require(bool pass, const char* reason)
 {
@@ -42,13 +42,13 @@ void over(Image& out, int x, int y, int w, int h, const void* pixels, UINT strid
     }
 }
 
-void glass(Lens& lens, ID3D11Texture2D* grid, int top, Image& out)
+void glass(Lens& lens, ID3D11Texture2D* grid, const layout::Placement& p, Image& out)
 {
     Geometry g;
-    g.scale = scale;
+    g.scale = p.dpi;
     g.dock = true;
     g.radiusDip = 27;
-    g.panel = {insetX, top, insetX + bar, top + body};
+    g.panel = p.panel;
     const VgCmd clear{sizeof(VgCmd), VG_SYNC, 1, 1, VG_ALLOW, VG_CLEAR,
                       .895f, .045f, 19.f, .84f, .17f, 27.f, 21.f, .5f, 0xadd6ff};
     require(lens.drawDesktop(g, Material::Clear, grid, clear), "glass present");
@@ -72,14 +72,17 @@ void glass(Lens& lens, ID3D11Texture2D* grid, int top, Image& out)
     gpu.context->Unmap(stage.get(), 0);
 }
 
-void icons(Art& art, int top, Image& out)
+void icons(const Art& art, const layout::Placement& p, Image& out)
 {
+    const int bar = p.panel.right - p.panel.left, overlay = layout::overlayHeight(p.dpi);
+    require(p.count == int(art.tiles.size()) && p.dpi == scale && bar == 580 && overlay == 193,
+            "unexpected 125% preview layout");
     Image layer(bar * overlay);
-    paintArt(layer.data(), bar, overlay, scale, art);
+    paintArt(layer.data(), bar, overlay, p.dpi, art);
     require(!layer.front() && !layer.back() && !layer[(overlay - 1) * bar], "opaque edge on Dock");
     int last = 0;
     for (int i = 0; i <= int(art.tiles.size()); ++i) {
-        const RECT r = tileRect(i, bar, overlay, scale, art);
+        const RECT r = tileRect(i, bar, overlay, p.dpi, art);
         require(r.left >= last && r.right <= bar && r.top > 0 && r.bottom < overlay,
                 "overlapping or clipped tile");
         const auto mid = (r.top + r.bottom) / 2 * bar + (r.left + r.right) / 2;
@@ -89,7 +92,7 @@ void icons(Art& art, int top, Image& out)
     const auto end = layer.begin() + 60 * bar;
     const bool bubble = std::any_of(layer.begin(), end, [](auto pixel) { return pixel >> 24; });
     require(bubble == (art.hovered >= 0), "incorrect tooltip visibility");
-    over(out, insetX, top + body - overlay, bar, overlay, layer.data(), bar * 4);
+    over(out, p.panel.left, p.panel.bottom - overlay, bar, overlay, layer.data(), bar * 4);
 }
 
 void save(const Image& image)
@@ -121,17 +124,23 @@ void run()
     art.live = true;
     art.tiles = {{1, L"文件资源管理器", 1}, {2, L"浏览器", 1, true}, {3, L"记事本", 2},
                  {4, L"计算器"}, {5, L"画图"}, {6, L"设置"}};
-    glass(lens, grid.get(), 110, output);
-    icons(art, 110, output);
+    const int count = int(art.tiles.size());
+    const auto idle = layout::place({0, 0, width, 225}, scale, count, 0);
+    const auto hover = layout::place({0, 213, width, 438}, scale, count, 0);
+    art.emphasis.resize(count + 1);
+    glass(lens, grid.get(), idle, output);
+    icons(art, idle, output);
 
+    const int bar = idle.panel.right - idle.panel.left, overlay = layout::overlayHeight(idle.dpi);
     const auto before = tileRect(2, bar, overlay, scale, art);
     art.hovered = 2;
-    art.emphasis = {0.f, 0.22f, 1.f, 0.22f, 0.f, 0.f, 0.f};
+    for (int i = 0; layout::advance(art.emphasis, art.hovered, 16, false); ++i)
+        require(i < 30, "hover animation did not stop");
     const auto after = tileRect(2, bar, overlay, scale, art);
     require(after.top < before.top && after.right - after.left > before.right - before.left,
             "hover did not raise and enlarge the selected icon");
-    glass(lens, grid.get(), 323, output);
-    icons(art, 323, output);
+    glass(lens, grid.get(), hover, output);
+    icons(art, hover, output);
     save(output);
     std::puts("Dock at 125% DPI: WARP glass, alpha, resting and hover layouts passed");
 }
