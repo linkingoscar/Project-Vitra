@@ -9,6 +9,7 @@
 #include "icons.h"
 
 #include <objbase.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -96,7 +97,7 @@ int fixture(DWORD parent)
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, parent);
         if (id == L'C' && !setModel(hwnd, L"Vitra.Fixture.First")) return 1;
         if (id == L'D' && !setModel(hwnd, L"Vitra.Fixture.Second")) return 1;
-        if (id == L'A' && !SetTimer(hwnd, 1, 15000, nullptr)) return 1;
+        if (id == L'A' && !SetTimer(hwnd, 1, 25000, nullptr)) return 1;
         if (id != L'H')
             ShowWindow(hwnd, id == L'B' ? SW_SHOWMINNOACTIVE : id == L'A' ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE);
     }
@@ -152,7 +153,31 @@ void run()
     const auto find = [](const std::vector<Window>& windows, const std::wstring& title) {
         return std::find_if(windows.begin(), windows.end(), [&](const Window& w) { return w.title == title; });
     };
-    const auto windows = catalog.scan();
+    // FindWindow can succeed before DWM and the virtual desktop manager
+    // publish all the new windows. Wait for two complete inventories before
+    // checking token stability. Never log unrelated window titles or paths.
+    std::vector<Window> windows;
+    int consecutive = 0;
+    const auto deadline = GetTickCount64() + 4000;
+    while (consecutive < 2) {
+        windows = catalog.scan();
+        bool ready = true;
+        const bool expired = GetTickCount64() >= deadline;
+        for (const wchar_t id : L"ABCDFG") {
+            if (!id || find(windows, name(parent, id)) != windows.end()) continue;
+            ready = false;
+            if (expired) {
+                const HWND hwnd = FindWindowW(nullptr, name(parent, id).c_str());
+                DWORD cloak{};
+                DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloak, sizeof(cloak));
+                std::fprintf(stderr, "Fixture %c absent: exists=%d visible=%d minimized=%d cloak=%lu\n",
+                             char(id), IsWindow(hwnd), IsWindowVisible(hwnd), IsIconic(hwnd), cloak);
+            }
+        }
+        consecutive = ready ? consecutive + 1 : 0;
+        require(!expired, "fixture did not settle");
+        if (consecutive < 2) Sleep(20);
+    }
     const auto left = find(windows, first), right = find(windows, second);
     require(left != windows.end() && right != windows.end(), "eligible windows missing");
     require(left->app >= 256 && left->app == right->app && left->token != right->token,
@@ -266,7 +291,12 @@ void run()
         return true;
     }, "missing duplicate-title fixture");
     Cleanup secondCleanup{duplicate};
-    const auto both = catalog.scan();
+    std::vector<Window> both;
+    waitFor([&] {
+        both = catalog.scan();
+        return find(both, second) != both.end() && std::count_if(both.begin(), both.end(),
+            [&](const Window& w) { return w.title == first; }) == 2;
+    }, "duplicate fixture did not settle");
     const auto replacement = find(both, second);
     require(replacement != both.end() && replacement->app == right->app &&
             replacement->token != right->token && !catalog.activate(right->token),
