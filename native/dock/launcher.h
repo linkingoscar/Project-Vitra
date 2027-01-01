@@ -69,6 +69,7 @@ public:
     static constexpr UINT selected = WM_APP + 58;
     static constexpr UINT customizeIcon = WM_APP + 62;
     static constexpr UINT settingsRequested = WM_APP + 75;
+    static constexpr UINT refreshGrid = WM_APP + 77;
     using Page = launcher::Page;
     ~Launcher();
     bool create(HWND parent, std::filesystem::path profile);
@@ -79,6 +80,7 @@ public:
     bool setLayout(std::optional<launcher::Layout> value, uint64_t completeCatalog = 0,
                    launcher::Classifier classifier = launcher::classify);
     bool needsLayout() const { return loading && page == Page::Grid; }
+    bool canRefreshGrid() const { return visible() && page == Page::Grid && !composing && !modal && !refreshing; }
     HWND handle() const { return window; }
     bool visible() const { return window && IsWindowVisible(window); }
     bool show(Page page, float scale, std::vector<AppEntry> entries, bool loading);

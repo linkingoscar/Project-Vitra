@@ -20,6 +20,7 @@
 #include <future>
 
 namespace vitra::dock {
+class Displays;
 
 // Lives on the desktop STA. The transparent, click-through art can lift above
 // the glass without enlarging its input region or the capture surface.
@@ -30,8 +31,8 @@ public:
     static constexpr UINT changeVisibility = WM_APP + 52;
     static constexpr UINT configureDisplays = WM_APP + 53;
     static constexpr UINT visibilityFrame = WM_APP + 74;
-    Bar(VgHost& controller, HWND owner, const MaterialEditor& center)
-        : host(controller), input(owner), settingsCenter(center) {}
+    Bar(VgHost& controller, HWND owner, const MaterialEditor& center, const Displays& group)
+        : host(controller), input(owner), settingsCenter(center), displays(group) {}
     ~Bar();
     bool create();
     bool setStyle(const VgDockStyle& style, bool preview = false);
@@ -76,6 +77,7 @@ private:
     VgHost& host;
     HWND input{}, overlay{}, priorForeground{};
     const MaterialEditor& settingsCenter;
+    const Displays& displays;
     HWND aboveIcons() const { return settingsCenter.visible() ? settingsCenter.handle() : HWND_TOPMOST; }
     struct PendingCycle { uint64_t app; HWND foreground; ULONGLONG expires; };
     std::optional<PendingCycle> pending;
@@ -168,8 +170,9 @@ private:
     std::vector<Window> scan();
     void observe() const;
     void bindPins();
-    void startIndex();
+    void startIndex(bool refresh = false);
     void finishIndex();
+    void publishLauncher();
     std::vector<AppEntry> launcherItems() const;
     void prepareLayout(std::span<const AppEntry> items);
     void openLauncher(Launcher::Page page);

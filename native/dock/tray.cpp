@@ -36,7 +36,6 @@ void Tray::start(HWND owner)
     stop();
     if (!owner) return;
     window = owner;
-    taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     retryMs = 1000;
     install();
 }
@@ -126,10 +125,17 @@ POINT Tray::menuPoint(WPARAM w) const
     return cursor;
 }
 
+bool Tray::isShellRestart(UINT msg)
+{
+    if (msg < 0xc000) return false;
+    static const auto recreated = RegisterWindowMessageW(L"TaskbarCreated");
+    return recreated && msg == recreated;
+}
+
 std::optional<Tray::Event> Tray::handle(UINT msg, WPARAM w, LPARAM l)
 {
     if (!window) return {};
-    if (taskbarCreated && msg == taskbarCreated) {
+    if (isShellRestart(msg)) {
         installed = version4 = false;
         install();
         return Event{};

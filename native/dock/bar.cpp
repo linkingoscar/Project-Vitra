@@ -1,4 +1,5 @@
 #include "bar.h"
+#include "displays.h"
 #include "identity.h"
 #include "layout.h"
 #include "profile_directory.h"
@@ -775,9 +776,13 @@ void Bar::isolateProfile(bool value)
     launcherPanel.setLayout(std::nullopt);
 }
 
-void Bar::startIndex()
+void Bar::startIndex(bool refresh)
 {
-    if (profileBlocked || stopping || indexed || indexer.joinable()) return;
+    if (profileBlocked || stopping || indexer.joinable() || (indexed && !refresh)) return;
+    // Coalesce repeated refreshes on the same worker. Clear both the
+    // catalog and its writer before any replacement entries can appear.
+    entries.clear();
+    indexed = completeIndex = false;
     launcherPanel.setLayout(std::nullopt);
     if (!++indexGeneration) ++indexGeneration;
     cancelIndex = indexDone = false;
@@ -786,9 +791,9 @@ void Bar::startIndex()
             const auto hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             if (SUCCEEDED(hr)) {
                 try {
-                    const auto programs = scriptedPrograms();
+                    auto programs = scriptedPrograms();
                     pendingIndex = programs.empty() ? indexSnapshot(cancelIndex) :
-                        detail::programSnapshot({{programs}}, cancelIndex, GetTickCount64() + 5000);
+                        detail::programSnapshot({std::move(programs)}, cancelIndex, GetTickCount64() + 5000);
                 }
                 catch (...) { pendingIndex = {}; }
                 CoUninitialize();
@@ -798,7 +803,7 @@ void Bar::startIndex()
         });
     } catch (...) {
         indexed = true;
-        completeIndex = false;
+        publishLauncher();
     }
 }
 
@@ -817,12 +822,16 @@ void Bar::finishIndex()
     entries = std::move(result.entries);
     indexed = true;
     completeIndex = result.complete;
-    if (launcherPanel.visible()) {
-        auto items = launcherItems();
-        if (launcherPanel.needsLayout()) prepareLayout(items);
-        launcherPanel.update(std::move(items));
-    }
+    publishLauncher();
     if (listing && IsWindowVisible(menu.window)) appList();
+}
+
+void Bar::publishLauncher()
+{
+    if (!launcherPanel.visible()) return;
+    auto items = launcherItems();
+    if (launcherPanel.needsLayout()) prepareLayout(items);
+    launcherPanel.update(std::move(items));
 }
 
 std::vector<AppEntry> Bar::launcherItems() const
@@ -849,16 +858,10 @@ void Bar::openLauncher(Launcher::Page page)
     listing = false;
     menu.close();
     target(-1, -1);
-    if (page != Launcher::Page::Folders) {
-        if (indexed && !completeIndex) { indexed = false; entries.clear(); }
-        startIndex();
-    }
+    if (page != Launcher::Page::Folders) startIndex(!completeIndex);
     const bool loading = !indexed;
     auto items = launcherItems();
-    if (page == Launcher::Page::Grid) {
-        if (loading) launcherPanel.setLayout(std::nullopt);
-        else prepareLayout(items);
-    }
+    if (page == Launcher::Page::Grid && !loading) prepareLayout(items);
     if ((art.live && !excluded()) || !launcherPanel.show(page, dpi, std::move(items), loading))
         notice(L"暂时无法打开启动台");
 }
@@ -1033,11 +1036,12 @@ void Bar::activateWindow(uint64_t token, const PreviewSnapshot* preview, const M
     const auto serial = previewSerial;
     bool deferred = false;
     const bool activated = catalog.activate(token, [&](const IconSource& source) {
-        if (serial != previewSerial || profileBlocked || stopping || !IsWindowVisible(input)) return false;
+        if (serial != previewSerial || profileBlocked || stopping || !IsWindowVisible(input) ||
+            !IsWindowEnabled(input)) return false;
         if (preview && (!effectsAllowed() || behavior != 2 || !preview->accepts(serial, token, source))) return false;
         if (!restore) {
             deferred = (!recipient || recipient == source.hwnd) && beginRestore(source);
-            return !deferred && serial == previewSerial;
+            return !deferred && serial == previewSerial && (!preview || effectsAllowed());
         }
         const auto& target = restore->target;
         return effectsAllowed() && sameAnchor(*restore) && target.app == source.app &&
@@ -1112,10 +1116,7 @@ void Bar::perform(Row row)
     case Action::Browse: browse(); break;
     case Action::Index: appList(); break;
     case Action::Refresh:
-        if (indexed) {
-            entries.clear();
-            indexed = completeIndex = false;
-        }
+        startIndex(true);
         appList();
         break;
     case Action::Select:
@@ -1234,7 +1235,9 @@ void Bar::cancelEffects()
 
 bool Bar::effectsAllowed() const
 {
-    return !profileBlocked && !stopping && !presenting && !dialog && IsWindowVisible(input) && !IsIconic(input) &&
+    // A satellite can observe the shared F4 request before its posted wakeup.
+    return !profileBlocked && !stopping && !presenting && !dialog && !displays.requested() &&
+           IsWindowEnabled(input) && IsWindowVisible(input) && !IsIconic(input) &&
            !IsWindowVisible(menu.window) && !launcherPanel.visible() && !settingsCenter.visible();
 }
 
@@ -1287,14 +1290,14 @@ void Bar::refreshPreview(const std::vector<Window>& windows)
     if (index < 0 || !effectsAllowed() || !effects.previewing()) return cancelEffects();
     const auto app = previewSession.app;
     auto next = previewSnapshot(previewSerial + 1, app, windows, catalog.iconSources(app));
-    // Ignore pure Z-order/foreground changes. An opening owns its click and
-    // focus until a target changes, including same-position replacement.
+    // Live cards refresh their captions and accessible names in place.
+    // Rebind only on identity changes or a change to a title-only slot.
     const auto& old = previewSession.targets;
     if (std::equal(old.begin(), old.end(), next.targets.begin(), next.targets.end(),
                    [](const PreviewTarget& a, const PreviewTarget& b) {
-        return a.window.token == b.window.token && a.window.title == b.window.title &&
-               a.source.has_value() == b.source.has_value() && (!a.source ||
-               (a.source->hwnd == b.source->hwnd && a.source->pid == b.source->pid));
+        if (a.window.token != b.window.token || a.source.has_value() != b.source.has_value()) return false;
+        if (!a.source) return a.window.title == b.window.title;
+        return a.source->hwnd == b.source->hwnd && a.source->pid == b.source->pid;
     })) return;
     ++previewSerial;
     openPreview(index, std::move(next), false);
@@ -1383,6 +1386,14 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         if (dialog && interactive && !stopping && !profileBlocked && IsWindowVisible(input)) revealBinding(input);
         return 0;
     }
+    if (msg == WM_ENABLE && !w) {
+        pending.reset();
+        cancelEffects();
+    }
+    if (!IsWindowEnabled(input)) {
+        if (msg == WM_KEYDOWN || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST)) return 0;
+        interactive = false;
+    }
     if (dialog && tool.valid() && (msg == WM_KEYDOWN || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST))) {
         if (msg == WM_KEYDOWN && w == VK_ESCAPE) { cancelActions(); notice(L"已取消"); }
         return 0;
@@ -1429,6 +1440,12 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     }
     // Explorer can restart even during a session lock. Maintain registration
     // while suppressing all user actions until the panel is available again.
+    if (Tray::isShellRestart(msg)) {
+        // Revoke old tickets before Shell_NotifyIcon can re-enter our pump.
+        // Satellites can open the organizer without owning a tray icon.
+        organizer.cancel();
+        if (menu.hasTrayRows()) menu.close();
+    }
     if (auto event = tray.handle(msg, w, l)) {
         if (interactive && !dialog && !stopping && event->action != Tray::Action::None) {
             if (!IsWindowVisible(input) && !SendMessageW(input, reveal, 0, 0)) return 0;
@@ -1663,6 +1680,10 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
     case indexReady:
         if (w == indexGeneration) finishIndex();
         return 0;
+    case Launcher::refreshGrid:
+        if (!w && !l && !dialog && !stopping && !profileBlocked && launcherPanel.canRefreshGrid())
+            startIndex(true);
+        return TRUE;
     case Launcher::customizeIcon:
         if (auto item = launcherPanel.take(); item && !profileBlocked && !dialog && !stopping) {
             for (uint32_t i = 0; i < scene.count; ++i) {

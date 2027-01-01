@@ -25,9 +25,9 @@ repair::Report inspectPin(const Launch& before, const std::atomic<bool>& cancel)
     // Only a missing link needs a bounded, verified Programs scan. The
     // display index contains untrusted names, not approved launch records.
     // The synthetic host supplies a private Programs tree on both passes.
-    const auto programs = scriptedPrograms();
+    auto programs = scriptedPrograms();
     const auto links = programs.empty() ? repair::verifiedLinks(before, cancel) :
-        repair::detail::verifiedPrograms(before, cancel, {{programs}}, GetTickCount64() + 450);
+        repair::detail::verifiedPrograms(before, cancel, {std::move(programs)}, GetTickCount64() + 450);
     return repair::inspect(before, {links.entries, links.coverage});
 }
 

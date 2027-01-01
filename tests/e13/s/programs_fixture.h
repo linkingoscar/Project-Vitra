@@ -35,19 +35,20 @@ struct PrivatePrograms {
         shortcut(original, target.parent_path(), target.native(), L"--profile=Work");
     }
 
-    vitra::dock::detail::ProgramRoots roots() const
+    static vitra::dock::detail::ProgramRoots roots(const std::filesystem::path& tree)
     {
-        return {{candidate.parent_path().native(), second.parent_path().native()}};
+        return {{(tree / L"User").native(), (tree / L"Common").native()}};
     }
+    vitra::dock::detail::ProgramRoots roots() const { return roots(original.parent_path()); }
 
     // Resolve and save the pin before moving it. The first check must give
     // Complete / Review with a single CachedShortcut and only source changed.
     void moveOriginal() const { std::filesystem::rename(original, candidate); }
 
-    void changeBeforeConfirmation(Change change) const
+    void changeBeforeConfirmation(Change change, const std::wstring& changedArgs = L"--profile=work") const
     {
         if (change == Change::ChangeArguments)
-            shortcut(candidate, target.parent_path(), target.native(), L"--profile=work");
+            shortcut(candidate, target.parent_path(), target.native(), changedArgs);
         else if (!std::filesystem::copy_file(candidate, change == Change::ReturnOriginal ? original : second))
             throw std::runtime_error("copy private candidate");
     }

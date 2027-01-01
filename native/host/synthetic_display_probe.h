@@ -5,6 +5,7 @@
 // used by the coordinator, frame contents or window identities.
 #include "display_probe.h"
 #include "../dock/profile_directory.h"
+#include "../../tests/e13/r/display_replay.h"
 
 namespace vitra {
 namespace {
@@ -29,8 +30,11 @@ LONG scriptedReceipt(HWND, LONG request)
     // Delay only the receipt. Never alter the request, cancellation event,
     // channel or join. Reissue a previously observed, strictly older round.
     const auto owner = displayProbeOwner();
-    const auto old = owner ? UINT_PTR(GetPropW(owner, L"TestHoldReceipt")) : 0;
-    return old && old < UINT_PTR(request) ? LONG(old) : request;
+    if (!owner) return request;
+    const dock::display_replay::Timeline timeline{owner};
+    if (!timeline.holdingReceipt()) return request;
+    const auto old = timeline.injected();
+    return old > 0 && old < request ? old : 0;
 }
 
 void observePresentation(HWND input, UINT_PTR epoch, bool live, bool joined, LONG request, LONG receipt,

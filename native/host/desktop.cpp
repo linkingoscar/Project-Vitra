@@ -104,10 +104,10 @@ struct Panel {
     VgDockStyle shownStyle = VG_DOCK_STYLE_DEFAULT;
     std::optional<VgCmd> beforeEdit;
     uint32_t finishing{};
-    std::unique_ptr<dock::Bar> bar;
-    dock::WindowEvents events;
     const dock::Displays::Screens displaySource{scriptedDisplays()};
     dock::Displays displays{displaySource};
+    std::unique_ptr<dock::Bar> bar;
+    dock::WindowEvents events;
     dock::VisibilityFade fade;
     LONG groupRound{};
     std::wstring groupStatus;
@@ -1126,6 +1126,9 @@ struct Panel {
             syncPresentation();
             return 0;
         }
+        // Disabled owners can still receive posted keys. Keep explicit
+        // stop/presentation available while the user reviews a dialog.
+        if (bar && msg == WM_KEYDOWN && w != '3' && w != VK_F4 && !IsWindowEnabled(input)) return 0;
         if (msg == WM_KEYDOWN && w == VK_F7 && bar) {
             if (!(l & (1LL << 30))) rebindDisplay();
             return 0;
@@ -1428,7 +1431,7 @@ int run(HINSTANCE instance, VgHost& host)
         if (!GetMonitorInfoW(panel.displays.screen(), &info)) return 1;
         SetWindowPos(panel.input, nullptr, info.rcMonitor.left, info.rcMonitor.top, 1, 1,
                      SWP_NOACTIVATE | SWP_NOZORDER);
-        panel.bar = std::make_unique<dock::Bar>(host, panel.input, panel.editor);
+        panel.bar = std::make_unique<dock::Bar>(host, panel.input, panel.editor, panel.displays);
         panel.bar->isolateProfile(panel.displays.isolated());
         if (!panel.bar->create()) return 1;
         panel.listen();

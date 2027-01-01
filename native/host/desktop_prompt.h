@@ -3,12 +3,13 @@
 #include <windows.h>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace vitra {
 // Production asks the user. The test host links a scripted answer with its synthetic source.
 enum class CaptureGrant { Denied, Once, Reveal, Session };
 CaptureGrant confirmCapture(HWND input);
-std::wstring scriptedPrograms();
+std::vector<std::wstring> scriptedPrograms();
 std::wstring pickProgram(HWND input, bool icon = false);
 bool confirmIcon(HWND input, HICON image, const std::wstring& name, const std::wstring& path);
 bool confirmPin(HWND input, const std::wstring& review);

@@ -4,11 +4,10 @@
 #include "preview_recipient.h"
 #include "visuals.h"
 #include "lume_dock_spring.h"
+#include "e13/w/preview_name.h"
 
 #include <dwmapi.h>
 #include <uxtheme.h>
-#include <oleacc.h>
-#include <wrl/client.h>
 #include <cstdio>
 #include <stdexcept>
 
@@ -128,22 +127,8 @@ HWND effectPopup(HWND input)
 
 void announced(HWND input, const wchar_t* title, const wchar_t* position, const wchar_t* status)
 {
-    const auto popup = effectPopup(input);
-    wchar_t name[96]{};
-    require(popup && GetWindowTextW(popup, name, ARRAYSIZE(name)) && !wcsstr(name, title) &&
-            wcsstr(name, position) && wcsstr(name, status), "incorrect or private top-level text");
-    Microsoft::WRL::ComPtr<IAccessible> client;
-    require(SUCCEEDED(AccessibleObjectFromWindow(popup, DWORD(OBJID_CLIENT), IID_PPV_ARGS(client.GetAddressOf()))) &&
-            client, "missing accessibility client");
-    VARIANT self{};
-    self.vt = VT_I4;
-    self.lVal = CHILDID_SELF;
-    BSTR label{};
-    const auto result = client->get_accName(self, &label);
-    const bool match = SUCCEEDED(result) && label && wcsstr(label, title) && wcsstr(label, position) &&
-                       wcsstr(label, status);
-    SysFreeString(label);
-    require(match, "MSAA lost current caption, position or status");
+    require(dock_fixture::previewName(input, effectPopup(input), GetCurrentProcessId(), title, position, status),
+            "private caption exposed or incorrect MSAA name, position or status");
 }
 
 void pages(HWND input, const WNDCLASSW& wc, RECT tile)

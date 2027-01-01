@@ -6,7 +6,9 @@
 #include <dwmapi.h>
 #include "dock_pin_fixture.h"
 #include "e13/i/profile_cleanup.h"
+#include "e13/r/display_replay.h"
 #include "dock_fixture_model.h"
+#include "e13/w/preview_name.h"
 #include "material_editor.h"
 #include "desktop_session.h"
 
@@ -114,6 +116,7 @@ void post(HWND window, UINT msg, WPARAM w, LPARAM l)
 struct PresentationCycle {
     const Child& dock;
     HWND panel;
+    const vitra::dock::display_replay::Timeline timeline{panel};
     HWND cancelled{};
     UINT_PTR firstEpoch{}, frozenReads{};
 
@@ -172,7 +175,7 @@ struct PresentationCycle {
         key(VK_F4);
         wait([&] { return report(0, 0, 1) && !value(L"TestSatelliteRound") && retired(); },
              "initial presentation was not released");
-        mark(L"TestHoldReceipt", previous);
+        require(timeline.inject(LONG(previous)) && timeline.holdReceipt(), "cannot gate the satellite receipt");
         key(VK_F5);
         wait([&] {
             return glass() && value(L"TestConsentRequests") == 1 && value(L"TestFrameReads") == 1 &&
@@ -193,18 +196,18 @@ struct PresentationCycle {
         RemovePropW(panel, L"TestStaleReceipt");
     }
 
-    UINT_PTR pendingReceipt() const
+    UINT_PTR staleReceipt(unsigned confirmed) const
     {
         wait([&] {
             const auto current = value(L"TestSatelliteRound");
-            return current && current != value(L"TestHoldReceipt") && value(L"TestStaleReceipt") == current &&
-                   report(1, 2, 1) && retired();
-        }, "missing stale receipt or it incorrectly stopped the new round");
+            return current > UINT_PTR(timeline.injected()) && value(L"TestStaleReceipt") == current &&
+                   report(confirmed, 2, 1) && retired();
+        }, "missing stale receipt or incorrect stop count");
         const auto current = value(L"TestSatelliteRound");
         const auto poll = value(L"TestPresentationPoll");
         wait([&] { return value(L"TestPresentationPoll") > poll; }, "presentation polling stalled");
-        require(report(1, 2, 1) && value(L"TestSatelliteRound") == current,
-                "old receipt credited on the next poll");
+        require(report(confirmed, 2, 1) && value(L"TestSatelliteRound") == current,
+                "old receipt changed the count on the next poll");
         return current;
     }
 
@@ -225,14 +228,21 @@ struct PresentationCycle {
         }, "F4 did not cancel the restore and retire capture");
         frozenReads = value(L"TestFrameReads");
         require(frozenReads == 1, "unexpected synthetic desktop reads");
-        const auto round = pendingReceipt();
+        const auto round = staleReceipt(1);
         unplug();
         require(RemovePropW(panel, L"TestSatelliteOffline"), "satellite already online");
         post(panel, WM_DISPLAYCHANGE, 0, 0);
-        require(pendingReceipt() == round, "replug lost the active F4 round");
+        require(staleReceipt(1) == round, "replug lost the active F4 round");
         replayFrame();
-        require(RemovePropW(panel, L"TestHoldReceipt"), "lost receipt hold");
-        wait([&] { return report(2, 2, 1) && retired(); }, "current satellite receipt not counted");
+        timeline.releaseReceipt();
+        wait([&] { return !value(L"TestStaleReceipt") && report(2, 2, 1) && retired(); },
+             "current satellite receipt not counted");
+        // Delay fresh replies again. Poll before the child can repair a
+        // regressed confirmation, just as in the standalone R5 replay.
+        require(timeline.holdReceipt() && staleReceipt(2) == round, "late replay lost an accepted receipt");
+        timeline.clearInjection();
+        timeline.releaseReceipt();
+        std::puts("Dock R5: held old acknowledgements before and after replug, confirmed count stayed 2/2");
         unplug();
         key(VK_F4);
         wait([&] { return report(0, 0, 0) && retired(); }, "presentation did not exit solid");
@@ -447,12 +457,15 @@ void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
     require(AllowSetForegroundWindow(dock.info.dwProcessId), "failed menu focus grant");
     post(panel, WM_RBUTTONUP, 0, point);
     HWND menu{};
-    dock.wait([&] {
-        menu = dock.visible(L"VitraDockMenu");
+    const auto menuCaptured = [&] {
         if (!menu || GetWindow(menu, GW_OWNER) != panel) return false;
         const auto thread = GetWindowThreadProcessId(menu, nullptr);
         GUITHREADINFO info{sizeof(info)};
         return thread && GetGUIThreadInfo(thread, &info) && info.hwndCapture == menu;
+    };
+    dock.wait([&] {
+        menu = dock.visible(L"VitraDockMenu");
+        return menuCaptured();
     }, "secondary click lost the window chooser");
     post(menu, WM_KEYDOWN, VK_ESCAPE, 0);
     dock.wait([&] { return !IsWindowVisible(menu); }, "chooser did not close");
@@ -763,7 +776,12 @@ void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
             dock.wait([&] { return position(L"32/32"); }, "last preview did not take keyboard focus");
             const auto priorTitle = popup();
             require(SetWindowTextW(windows[32], L"Renamed"), "rename fixture");
-            dock.wait([&] { return position(L"32/32") && popup() != priorTitle; }, "rename lost keyboard focus");
+            dock.wait([&] {
+                return popup() == priorTitle && position(L"32/32") &&
+                       dock_fixture::previewName(panel, priorTitle, dock.info.dwProcessId, L"Renamed", L"32/32") &&
+                       popup() == priorTitle;
+            }, "rename replaced popup, lost keyboard focus or failed to update the private MSAA caption");
+            std::puts("Dock preview: rename retained popup, 32/32 focus and updated MSAA name");
             replaceFocused(32, 32);
             key(VK_ESCAPE);
             dock.wait([&] { return !popup(); }, "stale picker remained");
@@ -806,6 +824,25 @@ void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
         std::puts("Dock launcher: F6, Rust batch alias, display-only arithmetic and conversion passed");
         require(hoverPassed, "hover did not open the full group");
         require(keyboardOpened, "keyboard preview fell back to title menu");
+
+        // Deliver a shell restart only to our own synthetic Dock. Verify
+        // the same menu HWND is retained for V but retired for tray rows.
+        const auto restart = RegisterWindowMessageW(L"TaskbarCreated");
+        require(restart != 0, "missing taskbar notification");
+        key(VK_END);
+        key(VK_APPS);
+        dock.wait([&] { return IsWindowVisible(menu) && menuCaptured(); }, "V menu unavailable");
+        send(panel, restart, 0, 0);
+        require(IsWindowVisible(menu) && menuCaptured(), "restart dismissed an unrelated menu");
+        // Nine fixed rows follow 整理托盘. Enter only that local page.
+        // Never choose its first item, which would request Explorer data.
+        send(menu, WM_KEYDOWN, VK_END, 0);
+        for (int i = 0; i < 9; ++i) send(menu, WM_KEYDOWN, VK_UP, 0);
+        send(menu, WM_KEYDOWN, VK_RETURN, 0);
+        require(IsWindowVisible(menu) && menuCaptured(), "tray organizer did not open");
+        send(panel, restart, 0, 0);
+        require(!IsWindowVisible(menu) && !menuCaptured(), "restart left tray rows active");
+        std::puts("Dock R5: targeted TaskbarCreated preserved V and dismissed the tray organizer");
     }
     require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == (keepFocus ? 3u : 0u),
             "unexpected capture request");

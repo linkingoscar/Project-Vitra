@@ -3,6 +3,7 @@
 #include "backdrop.h"
 #include "desktop_prompt.h"
 #include "synthetic_display_probe.h"
+#include "e13/s/programs_fixture.h"
 #include "material_editor.h"
 #include "perf_observer.h"
 #include "theme.h"
@@ -21,7 +22,7 @@ extern "C" uint32_t __cdecl vg_confirm_recovery(uint32_t dock)
 }
 
 namespace vitra {
-std::wstring scriptedPrograms()
+std::vector<std::wstring> scriptedPrograms()
 {
     wchar_t root[MAX_PATH]{}, path[MAX_PATH]{};
     const auto n = GetEnvironmentVariableW(L"LOCALAPPDATA", root, ARRAYSIZE(root));
@@ -29,8 +30,10 @@ std::wstring scriptedPrograms()
     if (!n || n >= ARRAYSIZE(root) || !m || m >= ARRAYSIZE(path)) return {};
     const std::wstring dir(root);
     const auto name = dir.substr(dir.find_last_of(L"\\/") + 1);
-    if (!name.starts_with(L"VitraRepair-") && !name.starts_with(L"VitraGrid-")) return {};
-    return dir + L"\\Programs" == path ? std::wstring(path) : std::wstring{};
+    if (dir + L"\\Programs" != path) return {};
+    if (name.starts_with(L"VitraRepair-")) return dock_fixture::PrivatePrograms::roots(path).paths;
+    if (name.starts_with(L"VitraGrid-")) return {path};
+    return {};
 }
 
 static HWND pairPanel{};

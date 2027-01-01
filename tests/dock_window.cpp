@@ -6,7 +6,7 @@
 #include "desktop_prompt.h"
 #include "dock_pin_fixture.h"
 #include "e13/i/profile_cleanup.h"
-#include "shortcut_fixture.h"
+#include "e13/s/programs_fixture.h"
 #include "visuals.h"
 #include <wincrypt.h>
 #include <dpapi.h>
@@ -672,6 +672,7 @@ HWND reviewDialog(const PROCESS_INFORMATION& child, HWND panel, bool second,
 void repairScenario(const wchar_t* executable)
 {
     namespace fs = std::filesystem;
+    using Fixture = dock_fixture::PrivatePrograms;
     using vitra::BindingOutcome;
     using vitra::dock::Launch;
     require(fs::path(executable).filename() == L"VitraDockSynthetic.exe", "expected synthetic Dock");
@@ -684,7 +685,7 @@ void repairScenario(const wchar_t* executable)
     const auto dir = root / L"Vitra";
     const auto programs = root / L"Programs";
     const auto profile = dir / L"dock-v1.txt";
-    require(fs::create_directory(root) && fs::create_directory(dir) && fs::create_directory(programs) &&
+    require(fs::create_directory(root) && fs::create_directory(dir) &&
             SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()) &&
             SetEnvironmentVariableW(L"VITRA_TEST_PROGRAMS", programs.c_str()), "isolate repair directory");
     const auto signal = L"Local\\" + tag;
@@ -703,14 +704,15 @@ void repairScenario(const wchar_t* executable)
     wchar_t self[1024]{};
     const auto n = GetModuleFileNameW(nullptr, self, ARRAYSIZE(self));
     require(n && n < ARRAYSIZE(self), "controller path");
-    const auto link = root / L"工作.lnk";
-    const auto moved = programs / link.filename();
     const auto target = root / L"LinkTarget.exe";
     const auto old = root / L"app-1.9" / L"Editor.exe";
     const auto next = root / L"app-1.10" / L"Editor.exe";
     require(fs::create_directory(old.parent_path()) && fs::create_directory(next.parent_path()) &&
             fs::copy_file(self, target) && fs::copy_file(self, old) && fs::copy_file(self, next),
             "prepare private executable fixtures");
+    const Fixture fixture(programs, target);
+    const auto& link = fixture.original;
+    const auto& moved = fixture.candidate;
     const auto writeLink = [&](const wchar_t* args) {
         dock_fixture::shortcut(link, root, target.native(), args);
     };
@@ -737,7 +739,6 @@ void repairScenario(const wchar_t* executable)
         body.append("4\0", 2);
         return body;
     };
-    writeLink(L"--profile=Work");
     const auto initial = resolved(link), prior = resolved(old), upgraded = resolved(next);
     const auto original = record(initial, prior);
     const auto cipher = dock_fixture::profileData(original);
@@ -749,8 +750,8 @@ void repairScenario(const wchar_t* executable)
     }
     writeLink(L"--profile=work");
     const auto revised = resolved(link);
-    writeCandidate(L"--profile=work");
-    const auto recovered = resolved(moved);
+    auto recovered = revised;
+    recovered.source = moved.native();
     require(fs::remove(old), "simulate application upgrade");
     const auto stored = [&] { return dock_fixture::profileData(prefix(profile), false); };
 
@@ -818,7 +819,9 @@ void repairScenario(const wchar_t* executable)
 
                 // Only the source changes. Every attempt must rediscover the
                 // same unique Programs link, including after a failed save.
-                require(fs::remove(link), "remove original shortcut");
+                fixture.moveOriginal();
+                require(record(resolved(moved), upgraded) == record(recovered, upgraded),
+                        "moving the shortcut changed more than its source");
                 const auto baseline = prefix(profile);
                 const auto missing = [&] {
                     return reviewDialog(child, panel, false, L"来源　" + link.native(), L"来源　" + moved.native());
@@ -827,21 +830,31 @@ void repairScenario(const wchar_t* executable)
                     answer(reviewWindow, IDYES, outcome);
                     require(prefix(profile) == baseline, "stale or failed recovery changed encrypted pins");
                 };
+                // dock.index checks each new report. Here the same changes
+                // must all invalidate the user's earlier menu confirmation.
+                for (const auto& expected : Fixture::rechecks) {
+                    prompt = missing();
+                    fixture.changeBeforeConfirmation(expected.change, initial.args);
+                    reject(prompt, BindingOutcome::Stale);
+                    switch (expected.change) {
+                    case Fixture::Change::ReturnOriginal:
+                        require(fs::remove(link), "remove restored shortcut");
+                        break;
+                    case Fixture::Change::AddSecond:
+                        require(fs::remove(fixture.second), "remove duplicate candidate");
+                        break;
+                    case Fixture::Change::ChangeArguments:
+                        writeCandidate(revised.args.c_str());
+                        break;
+                    }
+                }
+                // A second source can also match by EXE stem, not link label.
+                const auto other = fixture.second.parent_path() / (target.stem().native() + L".lnk");
                 prompt = missing();
-                writeLink(L"--profile=work");
+                fixture.changeBeforeConfirmation(Fixture::Change::AddSecond);
+                fs::rename(fixture.second, other);
                 reject(prompt, BindingOutcome::Stale);
-                require(fs::remove(link), "remove restored shortcut");
-
-                prompt = missing();
-                const auto other = programs / L"LinkTarget.lnk";
-                require(fs::copy_file(moved, other), "introduce a second verified source");
-                reject(prompt, BindingOutcome::Stale);
-                require(fs::remove(other), "remove duplicate candidate");
-
-                prompt = missing();
-                writeCandidate(L"--profile=Work");
-                reject(prompt, BindingOutcome::Stale);
-                writeCandidate(L"--profile=work");
+                require(fs::remove(other), "remove stem-matched candidate");
                 {
                     const auto lock = lockProfile();
                     reject(missing(), BindingOutcome::Failed);

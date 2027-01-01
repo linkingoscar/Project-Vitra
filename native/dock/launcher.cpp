@@ -765,7 +765,8 @@ void Launcher::paint(HDC dc) const
                          page == Page::Folders ? L"文件夹堆栈" : L"最近使用";
     text(heading, {px(24), px(12), px(115), px(47)}, c.accent);
     std::wstring info = answerText.empty() ? message : L"仅显示结果 · 不会启动应用";
-    if (reselect && !browsing()) info = L"原应用已失效，请用方向键重新选择";
+    if (loading && page == Page::Grid && answerText.empty()) info = L"正在读取本机应用…";
+    else if (reselect && !browsing()) info = L"列表已更新，请用方向键重新选择";
     if (info.empty()) {
         if (arranging()) {
             if (organization->previewing()) info = openGroup ? L"分类预览 · " + organization->tiles()[*openGroup].name :
@@ -1318,6 +1319,9 @@ bool Launcher::key(HWND child, WPARAM w, LPARAM l)
     if (w == VK_ESCAPE) { close(true); return true; }
     if (w == VK_F4 || w == VK_F6) {
         if (!repeat) {
+            // The Dock can replace a grid in place without losing its query.
+            // An owner without an indexer still gets the close/reopen path.
+            if (w == VK_F6 && canRefreshGrid() && SendMessageW(owner, refreshGrid, 0, 0)) return true;
             close(true);
             SendMessageW(owner, WM_KEYDOWN, w, l);
         }

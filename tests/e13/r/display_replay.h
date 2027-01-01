@@ -17,11 +17,13 @@ struct Timeline {
     void releaseExit() const { RemovePropW(owner, L"R5HoldExit"); }
     bool holdReceipt() const { return SetPropW(owner, L"R5HoldReceipt", owner) != FALSE; }
     void releaseReceipt() const { RemovePropW(owner, L"R5HoldReceipt"); }
+    bool holdingReceipt() const { return GetPropW(owner, L"R5HoldReceipt") != nullptr; }
     bool inject(LONG old) const
     {
         return old > 0 && SetPropW(owner, L"R5Inject", HANDLE(UINT_PTR(old)));
     }
     void clearInjection() const { RemovePropW(owner, L"R5Inject"); }
+    LONG injected() const { return LONG(UINT_PTR(GetPropW(owner, L"R5Inject"))); }
     static LONG attempted(HWND panel) { return LONG(UINT_PTR(GetPropW(panel, L"R5Attempted"))); }
     static LONG waiting(HWND panel) { return LONG(UINT_PTR(GetPropW(panel, L"R5Waiting"))); }
     static bool closing(HWND panel) { return GetPropW(panel, L"R5Closing") != nullptr; }
@@ -31,13 +33,13 @@ struct Timeline {
     bool defer(HWND panel, Displays& screens, LONG request) const
     {
         if (request < 0 && GetPropW(owner, L"R5HoldExit") != panel) return false;
-        const auto old = LONG(UINT_PTR(GetPropW(owner, L"R5Inject")));
+        const auto old = injected();
         if (old > 0 && old != request && attempted(panel) != old) {
             screens.acknowledge(old);
             SetPropW(panel, L"R5Attempted", HANDLE(UINT_PTR(old)));
         }
         if (request < 0) return SetPropW(panel, L"R5Closing", panel) != FALSE;
-        if (request > 0 && GetPropW(owner, L"R5HoldReceipt")) {
+        if (request > 0 && holdingReceipt()) {
             SetPropW(panel, L"R5Waiting", HANDLE(UINT_PTR(request)));
             return true;
         }
