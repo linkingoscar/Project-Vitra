@@ -65,6 +65,17 @@ pub fn prepare_displays() -> bool {
     unsafe { ffi::vg_prepare_displays() >= 0 }
 }
 
+/// Returns false when a duplicate launch was redirected without opening a store.
+pub fn claim_dock_instance() -> Result<bool, i32> {
+    // SAFETY: no pointers cross the boundary. Native code owns the lifetime
+    // of the per-session lease and its wake event through host shutdown.
+    match unsafe { ffi::vg_claim_dock_instance() } {
+        1 => Ok(true),
+        0 => Ok(false),
+        _ => Err(VG_FAILED),
+    }
+}
+
 /// Physical selectors and approved storage keys may differ after a rebind.
 /// None suppresses all access. The bool enables the cross-process commit fence.
 pub fn profile_scope() -> Option<(u64, bool)> {

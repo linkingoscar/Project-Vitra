@@ -89,6 +89,11 @@ bounds headers verbatim and adapts the hover calculation for an independent row.
 
 ## MacDock
 
+The E15 recovery tests use the unmodified MIT file
+src/windowing/taskbar/recovery.rs at the pinned revision below, including
+its original tests. The Vitra fixture supplies an isolated temporary path.
+The record stores the original Shell flags only.
+
 Copyright (c) 2026 Jayson Christopher Lim. MIT.
 See third-party/licenses/MacDock.txt or MacDock-LICENSE.txt.
 

@@ -22,6 +22,13 @@ extern "C" uint32_t __cdecl vg_confirm_recovery(uint32_t dock)
 }
 
 namespace vitra {
+void observeActivation(HWND input, bool allowed)
+{
+    const auto count = UINT_PTR(GetPropW(input, L"TestActivationCount"));
+    SetPropW(input, L"TestActivationAllowed", reinterpret_cast<HANDLE>(UINT_PTR(allowed ? 1 : 2)));
+    SetPropW(input, L"TestActivationCount", reinterpret_cast<HANDLE>(count + 1));
+}
+
 dock::Tray::Notify scriptedTray()
 {
     wchar_t enabled[2]{};

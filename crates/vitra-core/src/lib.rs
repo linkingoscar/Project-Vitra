@@ -9,6 +9,7 @@ pub mod launcher {
 }
 pub mod positioning;
 pub mod regions;
+pub mod taskbar;
 pub mod tray;
 pub mod visibility;
 

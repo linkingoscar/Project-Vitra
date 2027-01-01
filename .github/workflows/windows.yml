@@ -103,7 +103,37 @@ jobs:
           Copy-Item "build/synthetic/$target/release/VitraGlass.exe" build/Release/VitraGlassSynthetic.exe
           Copy-Item "build/synthetic/$target/release/VitraDock.exe" build/Release/VitraDockSynthetic.exe
       - name: Verify synthetic frames and window behavior without desktop capture
-        run: ctest --test-dir build -C Release --verbose --no-tests=error
+        run: ctest --test-dir build -C Release --verbose --no-tests=error --output-junit "$PWD/build/checks.xml"
+      - name: Check E15 coverage and report executed scenarios
+        if: always() && hashFiles('Project-Vitra/build/checks.xml') != ''
+        run: |
+          [xml]$report = Get-Content -LiteralPath build/checks.xml -Raw
+          $cases = @(
+            foreach ($test in $report.SelectNodes('//testcase')) {
+              $name = $test.GetAttribute('name')
+              if ($name -cnotmatch '^e15[.][ipgur][.][a-z][a-z0-9_]*$') { continue }
+              $ran = $test.GetAttribute('status') -eq 'run' -and !$test.SelectSingleNode('skipped|failure|error')
+              [ordered]@{ name = $name; passed = $ran; seconds = $test.GetAttribute('time') }
+            }
+          )
+          $evidence = [ordered]@{ sha = $env:GITHUB_SHA; run = $env:GITHUB_RUN_ID; ctest = $cases }
+          $evidence | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath build/e15.json -Encoding utf8
+          $names = @($cases | ForEach-Object { $_.name })
+          foreach ($line in 'i','p','g','u','r') {
+            if ($line -eq 'i' -or (Test-Path "tests/e15/$line") -or (Test-Path "native/e15/$line")) {
+              if (!($names -clike "e15.$line.*")) { throw "No E15 tests for $line" }
+            }
+          }
+          Write-Host "E15 CTest: $($names -join ', ')"
+          if ($cases | Where-Object { !$_.passed }) { throw 'E15 scenario failed or skipped' }
+      - name: Upload E15 test results without raw logs
+        if: always() && hashFiles('Project-Vitra/build/e15.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Vitra-E15-checks
+          path: Project-Vitra/build/e15.json
+          retention-days: 14
+          if-no-files-found: error
       - name: Repeat Dock restart, repair, launcher conflicts and presentation recovery
         run: ctest --test-dir build -C Release -R '^dock[.](window|repair|grid|cycle)$' --repeat until-fail:4 --output-on-failure --no-tests=error
       - name: Verify and stage portable executables with licenses and checksums

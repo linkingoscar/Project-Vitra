@@ -3,6 +3,7 @@
 #include "desktop_prompt.h"
 #include "desktop_session.h"
 #include "display_probe.h"
+#include "../e15/i/instance.h"
 #include "host.h"
 #include "material_editor.h"
 #include "theme.h"
@@ -1322,6 +1323,10 @@ struct Panel {
             if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) restrict(asleep, false);
             listen();
             return TRUE;
+        case WM_ENABLE:
+            // Discard focus requests received by a nested modal loop.
+            if (bar && w) (void)e15::consumeActivation();
+            break;
         case WM_DEVICECHANGE:
             if (bar && !closing && monitor && w == DBT_DEVNODES_CHANGED)
                 rescanAt = GetTickCount64() + 250;
@@ -1455,6 +1460,8 @@ int run(HINSTANCE instance, VgHost& host)
     if (panel.bar) panel.displays.ready();
     if (panel.bar && panel.displays.isolated())
         panel.bar->notice(L"屏幕身份待核对 · 本次纯色启动，主 Dock 按 F7");
+    // Owned by the startup coordinator, never linked to the capture worker.
+    const HANDLE activate = panel.bar ? e15::activationEvent() : nullptr;
     MSG msg{};
     int result{};
     for (;;) {
@@ -1468,9 +1475,24 @@ int run(HINSTANCE instance, VgHost& host)
             }
             const auto timeout = panel.bar->motionWait(DWORD(panel.nextCheck - now),
                                                        !panel.restricted() && !panel.prompting);
-            const auto wait = MsgWaitForMultipleObjectsEx(0, nullptr, timeout,
+            const auto wait = MsgWaitForMultipleObjectsEx(activate ? 1 : 0, activate ? &activate : nullptr, timeout,
                                                            QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if (wait == WAIT_FAILED) return 1;
+            if (activate && wait == WAIT_OBJECT_0) {
+                // Consume even a blocked request. It must not replay after
+                // F4, an unlock, a modal prompt or a display transition.
+                const bool fresh = e15::consumeActivation();
+                const auto allowed = [&] {
+                    return !panel.blocked() && !panel.prompting && !panel.demo &&
+                           !panel.choosingBinding && !panel.finishing && !panel.fade.active() &&
+                           !panel.displays.requested() && !panel.displays.isolated() && !host.closing();
+                };
+                const bool accepted = fresh && allowed() &&
+                    !dock::primaryFullscreen(panel.input, panel.monitor, true) && allowed() &&
+                    panel.bar->focusFromLaunch();
+                observeActivation(panel.input, accepted);
+                // Do not starve queued stop or close messages during a burst.
+            }
             if (wait == WAIT_TIMEOUT || !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) continue;
             if (msg.message == WM_QUIT) break;
         } else if ((result = GetMessageW(&msg, nullptr, 0, 0)) <= 0) break;

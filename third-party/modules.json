@@ -112,6 +112,11 @@
         "blob": "e36dad75ca2aefc6416c99c5f4bc0b670c174d87"
       },
       {
+        "source": "src/windowing/taskbar/recovery.rs",
+        "copy": "third-party/macdock/taskbar_recovery.rs",
+        "blob": "e76e5e907745e0a63e7dec2e9d96e14435c4fa00"
+      },
+      {
         "source": "src/dock/window_cycle.rs",
         "blob": "0642288024174e980dca3a8b9842e44845c7ea67",
         "adapted": [

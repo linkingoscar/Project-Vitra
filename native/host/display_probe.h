@@ -12,4 +12,5 @@ LONG scriptedReceipt(HWND input, LONG request);
 void observePresentation(HWND input, UINT_PTR epoch, bool live, bool joined, LONG request, LONG receipt,
                          unsigned ready, unsigned stopped, unsigned total);
 void observeStaleFrame(HWND input, UINT_PTR stale);
+void observeActivation(HWND input, bool allowed);
 } // namespace vitra
