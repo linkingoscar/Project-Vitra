@@ -12,35 +12,30 @@ std::wstring pickProgram(HWND input, bool icon = false);
 bool confirmIcon(HWND input, HICON image, const std::wstring& name, const std::wstring& path);
 bool confirmPin(HWND input, const std::wstring& review);
 // The repair fixture drives the same default-No dialog as the product.
+inline constexpr UINT showBinding = WM_APP + 76;
 inline bool reviewBinding(HWND input, const std::wstring& review, const wchar_t* title)
 {
-    // A modal loop with a continuously busy owner may never reach its first
-    // idle show. Only reveal our own fully initialized, default-No prompt.
-    struct Pending { HWND owner; const wchar_t* title; };
-    static thread_local Pending* pending{};
-    Pending current{input, title};
-    const auto previous = pending;
-    pending = &current;
-    const auto timer = SetTimer(nullptr, 0, 150, [](HWND, UINT, UINT_PTR id, DWORD) {
-        if (!pending || IsWindowEnabled(pending->owner)) return;
-        EnumThreadWindows(GetCurrentThreadId(), [](HWND box, LPARAM data) -> BOOL {
-            if (!pending || GetWindow(box, GW_OWNER) != pending->owner ||
-                GetClassLongPtrW(box, GCW_ATOM) != 32770 || !GetDlgItem(box, IDYES) || !GetDlgItem(box, IDNO))
-                return TRUE;
-            wchar_t caption[128]{};
-            GetWindowTextW(box, caption, ARRAYSIZE(caption));
-            if (lstrcmpW(caption, pending->title) || LOWORD(SendMessageW(box, DM_GETDEFID, 0, 0)) != IDNO)
-                return TRUE;
-            KillTimer(nullptr, UINT_PTR(data));
-            if (!IsWindowVisible(box)) ShowWindow(box, SW_SHOWNORMAL);
-            return FALSE;
-        }, LPARAM(id));
-    });
-    const auto result = MessageBoxW(input, review.c_str(), title,
-                                   MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
-    if (timer) KillTimer(nullptr, timer);
-    pending = previous;
-    return result == IDYES;
+    // The dialog's modal pump receives this after initialization, even if
+    // the owner is busy enough to starve idle-show and timer messages.
+    PostMessageW(input, showBinding, 0, 0);
+    return MessageBoxW(input, review.c_str(), title,
+                       MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES;
+}
+
+inline void revealBinding(HWND input)
+{
+    if (IsWindowEnabled(input)) return;
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND box, LPARAM owner) -> BOOL {
+        if (GetWindow(box, GW_OWNER) != reinterpret_cast<HWND>(owner) ||
+            GetClassLongPtrW(box, GCW_ATOM) != 32770 || !GetDlgItem(box, IDYES) || !GetDlgItem(box, IDNO))
+            return TRUE;
+        wchar_t caption[128]{};
+        GetWindowTextW(box, caption, ARRAYSIZE(caption));
+        if (lstrcmpW(caption, L"琉境 · 修复启动绑定") && lstrcmpW(caption, L"固定到 Vitra Dock")) return TRUE;
+        if (!IsWindowVisible(box) && LOWORD(SendMessageW(box, DM_GETDEFID, 0, 0)) == IDNO)
+            ShowWindow(box, SW_SHOWNORMAL);
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(input));
 }
 enum class BindingOutcome : UINT_PTR {
     Cancelled = 1, Stale, Saved, Failed, Selected, Checking, Reviewing, Choosing, Undo, Busy, Other
