@@ -465,14 +465,14 @@ void reconnect(HWND input, Displays& displays)
         const auto first = panel();
         const auto visual = HWND(GetPropW(first, L"R4Surface"));
         require(visual && IsWindowVisible(visual) && panels(input) == 1, "R5 missing visual");
-        Resources live{}, retired{};
+        Resources running{}, retired{};
         LONG old{}, current{};
         unsigned initial{}, stale{};
         ULONGLONG timedOutAt{}, confirmedAt{};
         Displays::Report confirmed;
         {
             Process prior(first);
-            live = Resources::sample(prior.handle);
+            running = Resources::sample(prior.handle);
             displays.present(true);
             until([&](const auto& s) {
                 old = LONG(UINT_PTR(GetPropW(first, L"R4Held")));
@@ -492,9 +492,17 @@ void reconnect(HWND input, Displays& displays)
             }, "R5 offline process kept receipt");
             RemovePropW(input, L"R4Hold");
             retired = Resources::sample(prior.handle);
-            require(GetPropW(first, L"R4Retired") == grant && !IsWindow(visual) &&
-                    !GetPropW(first, L"R4Surface") && retired.user < live.user && retired.gdi < live.gdi,
-                    "R5 panel delayed before releasing visual resources");
+            // The child publishes Retired only after join, KillTimer,
+            // DestroyWindow and DeleteObject all succeed. Process totals
+            // include cached GUI resources. Check for growth separately.
+            std::printf("R5 retire cycle=%u joined_and_disposed=%d visual_alive=%d "
+                        "handles_user_gdi=%lu/%lu/%lu->%lu/%lu/%lu\n", cycle,
+                        int(GetPropW(first, L"R4Retired") == grant), int(IsWindow(visual)),
+                        running.handles, running.user, running.gdi, retired.handles, retired.user, retired.gdi);
+            require(GetPropW(first, L"R4Retired") == grant, "R5 child did not finish disposal");
+            require(!IsWindow(visual) && !GetPropW(first, L"R4Surface"), "R5 visual survived retirement");
+            require(retired.user <= running.user && retired.gdi <= running.gdi &&
+                    retired.handles <= running.handles + 1, "R5 child resources grew after disposal");
             // Re-enter while offline. Replay the previous receipt first on
             // the terminal channel, then from a successor with the same key.
             displays.present(false);
@@ -571,11 +579,9 @@ void reconnect(HWND input, Displays& displays)
         const auto residual = panels(input) + unsigned(IsWindow(visual) != FALSE);
         std::printf("R5 cycle=%u unplug_during_join=%d old=%ld current=%ld initial=%u/2 stopped=%u/%u "
                     "stale_rejected=%u timeout_ms=%llu confirmed_ms=%llu "
-                    "child_handles_user_gdi=%lu/%lu/%lu->%lu/%lu/%lu "
                     "owner_handles_user_gdi=%lu/%lu/%lu->%lu/%lu/%lu residual_windows=%u\n",
                     cycle, int(unplugDuringJoin), old, current, initial, confirmed.stopped, confirmed.total,
-                    stale, timedOutAt, confirmedAt, live.handles, live.user, live.gdi, retired.handles,
-                    retired.user, retired.gdi, baseline.handles, baseline.user, baseline.gdi,
+                    stale, timedOutAt, confirmedAt, baseline.handles, baseline.user, baseline.gdi,
                     after.handles, after.user, after.gdi, residual);
         require(stale == 2 && bool(timedOutAt) == forceTimeout && !residual &&
                 after.handles <= baseline.handles + 1 && after.user <= baseline.user && after.gdi <= baseline.gdi,

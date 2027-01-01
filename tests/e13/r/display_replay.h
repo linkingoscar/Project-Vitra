@@ -70,7 +70,9 @@ inline int satellite(HWND input, HWND owner, Displays& screens, bool third, void
     const Timeline timeline{owner};
     const auto retire = [&] {
         worker.join();
-        if (!KillTimer(visual, 1) || !DestroyWindow(visual) || !DeleteObject(brush)) return false;
+        if (worker.joinable() || !KillTimer(visual, 1) || !DestroyWindow(visual) ||
+            IsWindow(visual) || !DeleteObject(brush)) return false;
+        GdiFlush();
         visual = nullptr;
         brush = nullptr;
         RemovePropW(input, L"R4Surface");
