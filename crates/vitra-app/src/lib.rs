@@ -131,7 +131,12 @@ fn drive(
 fn run(with_dock: bool) -> Result<(), i32> {
     // Scope the startup journal itself. An ambiguous main can still run
     // solid with in-memory defaults. An unidentified satellite must exit.
-    if with_dock && !sys::prepare_displays() { return Err(sys::VG_FAILED); }
+    if with_dock {
+        if !sys::prepare_displays() { return Err(sys::VG_FAILED); }
+        // A second invocation cannot clear a pending startup or apply
+        // command-line options to a running instance.
+        if sys::display_key() == 0 && !sys::claim_dock_instance()? { return Ok(()); }
+    }
     let flag = |name: &str| std::env::args_os().skip(1).any(|arg| arg == name);
     let Some(startup) = startup::Startup::begin(with_dock, flag("--safe-mode")) else {
         return Ok(());

@@ -23,6 +23,7 @@ void vitra::scriptedDisplayPanel(HWND) {}
 LONG vitra::scriptedReceipt(HWND, LONG request) { return request; }
 void vitra::observePresentation(HWND, UINT_PTR, bool, bool, LONG, LONG, unsigned, unsigned, unsigned) {}
 void vitra::observeStaleFrame(HWND, UINT_PTR) {}
+void vitra::observeActivation(HWND, ActivationResult) {}
 bool vitra::scriptedDockMotion(HWND) { return false; }
 bool vitra::scriptedFullscreen(HWND) { return false; }
 bool vitra::scriptedMaximized(HWND) { return false; }

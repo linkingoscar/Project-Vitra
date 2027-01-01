@@ -158,6 +158,9 @@ uint64_t __cdecl vg_display_key(void);
    Profile scope returns -1 for quarantine, 0 for unmanaged hosts, 1 for
    a checked Dock. The key is a storage key, never a capture permission. */
 int32_t __cdecl vg_prepare_displays(void);
+/* After successful preflight, before any journal or store. 1 owns startup,
+   0 requested focus of this session's existing Dock, -1 refused startup. */
+int32_t __cdecl vg_claim_dock_instance(void);
 int32_t __cdecl vg_profile_scope(uint64_t* key);
 int32_t __cdecl vg_create(uint32_t abi, VgHost **out);
 int32_t __cdecl vg_create_dock(uint32_t abi, const VgDockScene *initial, VgHost **out);

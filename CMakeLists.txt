@@ -68,6 +68,7 @@ add_library(vitra_desktop STATIC native/host/desktop_session.cpp
 target_include_directories(vitra_desktop PRIVATE native/capture)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
 add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp native/host/dock_visibility.cpp
+    native/e15/i/instance.cpp
     native/host/material_editor.cpp
     native/dock/bar.cpp native/dock/launcher.cpp native/dock/menu.cpp native/dock/catalog.cpp
     native/dock/icon_pack.cpp native/dock/window_effects.cpp native/dock/displays.cpp
@@ -232,7 +233,9 @@ if(BUILD_TESTING)
     set_tests_properties(desktop.wgc_window PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
     set_tests_properties(demo.window demo.composition desktop.window desktop.wgc_window host.protocol
         PROPERTIES RUN_SERIAL TRUE)
+    include(tests/line_test.cmake)
     add_subdirectory(tests/e13)
+    add_subdirectory(tests/e15)
     # Reading a sealed profile pulls in display preflight. These standalone
     # tests use the same link-time source as the other host fixtures.
     foreach(fixture IN ITEMS vitra_e13_i_layout vitra_e13_l_layout vitra_e13_s_icons)

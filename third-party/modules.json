@@ -20,6 +20,11 @@
         "copy": "native/modules/atrium/taskbar_volume_gesture.h"
       },
       {
+        "source": "native/core/shell/taskbar_visibility.h",
+        "copy": "native/modules/atrium/taskbar_visibility.h",
+        "blob": "19ced75add577927507a763b29522215987d901e"
+      },
+      {
         "source": "native/core/shell/tray_target.h",
         "copy": "native/modules/atrium/tray_target.h",
         "blob": "7974a66480cdb83319f590ce53e4c400c4f6d1ba"
@@ -110,6 +115,11 @@
         "source": "src/launcher/spotlight/calculator.rs",
         "copy": "third-party/macdock/calculator.rs",
         "blob": "e36dad75ca2aefc6416c99c5f4bc0b670c174d87"
+      },
+      {
+        "source": "src/windowing/taskbar/recovery.rs",
+        "copy": "third-party/macdock/taskbar_recovery.rs",
+        "blob": "e76e5e907745e0a63e7dec2e9d96e14435c4fa00"
       },
       {
         "source": "src/dock/window_cycle.rs",

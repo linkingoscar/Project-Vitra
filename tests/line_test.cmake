@@ -1,0 +1,12 @@
+# One registration scheme for the existing E13 suites and the E15 lines.
+function(vitra_register_test phase line scenario)
+    if(NOT scenario MATCHES "^[a-z][a-z0-9_]*$")
+        message(FATAL_ERROR "Use a lowercase test name")
+    endif()
+    set(target "vitra_${phase}_${line}_${scenario}")
+    set(test "${phase}.${line}.${scenario}")
+    add_executable(${target} ${ARGN})
+    target_link_libraries(${target} PRIVATE vitra_scene)
+    add_test(NAME "${test}" COMMAND ${target})
+    set_tests_properties("${test}" PROPERTIES LABELS "${phase};${phase}.${line}" TIMEOUT 45)
+endfunction()
