@@ -69,12 +69,17 @@ target_include_directories(vitra_desktop PRIVATE native/capture)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
 add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp native/host/dock_visibility.cpp
     native/e15/i/instance.cpp
+    native/e15/i/desktop_runtime.cpp native/e15/i/widgets.cpp native/e15/i/shell_manager.cpp
+    native/e15/g/time_view.cpp native/e15/g/paint.cpp native/e15/g/layers.cpp native/e15/g/timing.cpp
+    native/e15/u/experience.cpp native/e15/u/window.cpp
+    native/e15/r/editor.cpp native/e15/r/window.cpp
     native/host/material_editor.cpp
     native/dock/bar.cpp native/dock/launcher.cpp native/dock/menu.cpp native/dock/catalog.cpp
     native/dock/icon_pack.cpp native/dock/window_effects.cpp native/dock/displays.cpp
     native/dock/display_profile.cpp native/dock/pin_tools.cpp native/dock/launcher/search_bridge.cpp
     native/dock/drop.cpp native/dock/tray.cpp native/dock/window_events.cpp
     native/dock/tray_organizer.cpp native/dock/tray_explorer.cpp)
+target_include_directories(vitra_host PRIVATE native)
 target_link_libraries(vitra_host PUBLIC vitra_desktop crypt32 gdiplus shell32 uuid shlwapi shcore comctl32 dwmapi advapi32 ole32 oleaut32 propsys)
 
 # Cargo links a separate version resource per GUI app, sharing the icon and license.

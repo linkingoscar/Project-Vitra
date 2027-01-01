@@ -27,6 +27,7 @@ public:
     Tray& operator=(const Tray&) = delete;
 
     void start(HWND owner);
+    bool ready() const { return installed && version4; }
     void status(bool live, bool frost, bool presenting = false);
     void groupStatus(const std::wstring& text);
     void stop();

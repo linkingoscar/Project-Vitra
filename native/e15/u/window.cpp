@@ -18,6 +18,9 @@ void fill(HDC dc, RECT rect, COLORREF color)
 
 void place(HWND window, RECT box)
 {
+    RECT current{};
+    if (!(GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD) &&
+        IsWindowVisible(window) && GetWindowRect(window, &current) && EqualRect(&current, &box)) return;
     SetWindowPos(window, nullptr, box.left, box.top, box.right - box.left, box.bottom - box.top,
                  SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
 }
@@ -66,11 +69,17 @@ bool Experience::Impl::sync(HWND parent, std::vector<Control>& current, std::vec
         for (auto& old : current) {
             if (old.window && old.row.key == c.row.key) {
                 c.window = std::exchange(old.window, nullptr);
+                c.changed = c.row.text != old.row.text || c.row.enabled != old.row.enabled;
+                c.moved = !EqualRect(&c.box, &old.box);
                 break;
             }
         }
     }
-    for (const auto& old : current) if (old.window) DestroyWindow(old.window);
+    bool background = restyle;
+    for (const auto& old : current) if (old.window) {
+        DestroyWindow(old.window);
+        background = true;
+    }
     current = std::move(next);
     for (auto& c : current) {
         const bool label = c.row.label();
@@ -85,19 +94,36 @@ bool Experience::Impl::sync(HWND parent, std::vector<Control>& current, std::vec
                 return false;
             }
         }
-        SetWindowTextW(c.window, c.row.text.c_str());
-        EnableWindow(c.window, c.row.enabled || label);
-        place(c.window, c.box);
-        InvalidateRect(c.window, nullptr, FALSE);
+        if (c.changed) {
+            SetWindowTextW(c.window, c.row.text.c_str());
+            EnableWindow(c.window, c.row.enabled || label);
+        }
+        if (c.moved) {
+            place(c.window, c.box);
+            background = true;
+        }
+        if (restyle || c.changed || c.moved) InvalidateRect(c.window, nullptr, FALSE);
     }
-    InvalidateRect(parent, nullptr, FALSE);
+    if (background) InvalidateRect(parent, nullptr, FALSE);
     return true;
+}
+
+std::array<COLORREF, 13> Experience::Impl::currentPalette()
+{
+    const auto& colors = theme::colors();
+    return {colors.panel, colors.card, colors.text, colors.secondary,
+        colors.muted, colors.track, colors.outline, colors.divider, colors.accent, colors.selection,
+        colors.press, colors.destructive, COLORREF(colors.contrast)};
 }
 
 void Experience::Impl::renderBar()
 {
-    if (state.dpi != dpi || !font) {
-        dpi = std::clamp(state.dpi, 72u, 768u);
+    const auto next = currentPalette();
+    const auto scale = std::clamp(state.dpi, 72u, 768u);
+    restyle = palette != next || scale != dpi || !font;
+    palette = next;
+    if (scale != dpi || !font) {
+        dpi = scale;
         updateFont(font, px(14), FW_MEDIUM);
         updateFont(heading, px(17), FW_SEMIBOLD);
     }
@@ -155,12 +181,24 @@ void Experience::Impl::renderBar()
     std::vector<Control> controls{{{{Item::Menu}, menu}, {0, 0, left, height}}};
     controls.insert(controls.end(), right.rbegin(), right.rend());
 
-    // A real window region lets gaps pass through even to other processes.
-    HRGN region = CreateRectRgn(0, 0, 0, 0);
-    if (!region) {
+    const bool sameShape = !restyle && IsWindowVisible(bar) &&
+        std::equal(controls.begin(), controls.end(), strip.begin(), strip.end(),
+            [](const Control& a, const Control& b) { return EqualRect(&a.box, &b.box); });
+    if (!sameShape && !shapeBar(controls, height)) {
         ShowWindow(bar, SW_HIDE);
         return;
     }
+    const bool focused = IsChild(bar, GetFocus()) != FALSE;
+    if (!sync(bar, strip, std::move(controls))) return;
+    place(bar, {w.left + pad, w.top + pad, w.right - pad, w.top + pad + height});
+    if (focused && !IsChild(bar, GetFocus())) focus(bar);
+}
+
+bool Experience::Impl::shapeBar(const std::vector<Control>& controls, int height)
+{
+    // A real window region lets gaps pass through even to other processes.
+    HRGN region = CreateRectRgn(0, 0, 0, 0);
+    if (!region) return false;
     for (const auto& c : controls) {
         const auto b = c.box;
         const int diameter = theme::colors().contrast ? 0 : px(2 * int(kRadiusM));
@@ -169,19 +207,14 @@ void Experience::Impl::renderBar()
         if (part) DeleteObject(part);
         if (!ok) {
             DeleteObject(region);
-            ShowWindow(bar, SW_HIDE);
-            return;
+            return false;
         }
     }
     if (!SetWindowRgn(bar, region, FALSE)) {
         DeleteObject(region);
-        ShowWindow(bar, SW_HIDE);
-        return;
+        return false;
     }
-    const bool focused = IsChild(bar, GetFocus()) != FALSE;
-    if (!sync(bar, strip, std::move(controls))) return;
-    place(bar, {w.left + pad, w.top + pad, w.right - pad, w.top + pad + height});
-    if (focused && !IsChild(bar, GetFocus())) focus(bar);
+    return true;
 }
 
 void Experience::Impl::renderPanel(Key focusKey, bool activate)
@@ -240,10 +273,13 @@ void Experience::Impl::renderPanel(Key focusKey, bool activate)
     const bool ok = sync(panel, buttons, std::move(controls));
     rendering = false;
     if (!ok) return close(false);
-    SetWindowTextW(panel, title.c_str());
-    const int radius = theme::colors().contrast ? 0 : px(2 * int(kRadiusL));
-    auto shape = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
-    if (shape && !SetWindowRgn(panel, shape, FALSE)) DeleteObject(shape);
+    if (buttons.front().changed) SetWindowTextW(panel, title.c_str());
+    RECT old{};
+    if (restyle || !GetClientRect(panel, &old) || old.right != width || old.bottom != height) {
+        const int radius = theme::colors().contrast ? 0 : px(2 * int(kRadiusL));
+        auto shape = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
+        if (shape && !SetWindowRgn(panel, shape, FALSE)) DeleteObject(shape);
+    }
     place(panel, {pos.x, pos.y, pos.x + width, pos.y + height});
     if (activate || (focused && (!IsChild(panel, GetFocus()) || !IsWindowEnabled(GetFocus()))))
         focus(panel, focusKey);
@@ -260,16 +296,20 @@ void Experience::Impl::draw(const DRAWITEMSTRUCT& d) const
     const auto dc = d.hDC;
     const int saved = SaveDC(dc);
     const auto rect = d.rcItem;
-    const bool strong = item == Item::Title || item == Item::Calendar;
+    const bool strong = item == Item::Title || item == Item::Calendar || item == Item::Menu;
     SelectObject(dc, strong && !topBar ? heading : font);
     SetBkMode(dc, TRANSPARENT);
-    const auto face = pressed ? colors.press : focused ? colors.selection : colors.card;
+    const bool hover = hovered == d.hwndItem && IsWindowEnabled(d.hwndItem) && !colors.contrast;
+    const bool primary = topBar && (item == Item::Menu || item == Item::Center);
+    const auto face = pressed ? colors.press : focused || hover ? colors.selection :
+        primary && !colors.contrast ? theme::mix(colors.card, colors.accent, 22) : colors.card;
     fill(dc, rect, colors.panel);
     if (!label) {
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(DC_PEN));
         SetDCBrushColor(dc, face);
-        SetDCPenColor(dc, focused ? colors.accent : colors.contrast ? colors.outline : face);
+        SetDCPenColor(dc, focused ? colors.accent : colors.contrast || hover || topBar ?
+            colors.outline : theme::mix(face, colors.outline, 68));
         const int curve = colors.contrast ? 0 : px(2 * int(topBar ? kRadiusM : kRadiusS));
         RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, curve, curve);
     }
@@ -281,6 +321,17 @@ void Experience::Impl::draw(const DRAWITEMSTRUCT& d) const
     SetTextColor(dc, ink);
     RECT text = rect;
     InflateRect(&text, -px(topBar ? 4 : 8), 0);
+    if (!colors.contrast && !topBar && rect.right > px(180)) {
+        if (item == Item::Title) {
+            fill(dc, {px(6), px(8), px(9), rect.bottom - px(8)}, colors.accent);
+            text.left += px(10);
+        } else if (item == Item::Integration || item == Item::Devices || item == Item::Widgets ||
+                   item == Item::Screens || item == Item::Welcome || item == Item::Center) {
+            RECT mark{rect.right - px(22), 0, rect.right - px(6), rect.bottom};
+            DrawTextW(dc, L"›", 1, &mark, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            text.right = mark.left;
+        }
+    }
     wchar_t caption[512]{};
     GetWindowTextW(d.hwndItem, caption, ARRAYSIZE(caption));
     UINT format = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
@@ -356,6 +407,18 @@ LRESULT CALLBACK Experience::Impl::childProc(HWND hwnd, UINT msg, WPARAM w, LPAR
     if (msg == WM_KEYDOWN && self.keyDown(hwnd, w, l)) return 0;
     if (msg == WM_CHAR && (w == VK_SPACE || w == VK_RETURN || w == VK_ESCAPE)) return 0;
     if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) InvalidateRect(hwnd, nullptr, FALSE);
+    if (msg == WM_MOUSEMOVE && hwnd != self.hovered && GetParent(hwnd) && IsWindowEnabled(hwnd)) {
+        TRACKMOUSEEVENT event{sizeof(event), TME_LEAVE, hwnd, 0};
+        if (TrackMouseEvent(&event)) {
+            if (self.hovered) InvalidateRect(self.hovered, nullptr, FALSE);
+            self.hovered = hwnd;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    }
+    if ((msg == WM_MOUSELEAVE || msg == WM_NCDESTROY) && self.hovered == hwnd) {
+        self.hovered = nullptr;
+        if (msg == WM_MOUSELEAVE) InvalidateRect(hwnd, nullptr, FALSE);
+    }
     if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, childProc, 1);
     return DefSubclassProc(hwnd, msg, w, l);
 }

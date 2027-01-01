@@ -143,12 +143,21 @@ bool TimeView::paint(std::span<std::uint32_t> layer, const Face& face, bool focu
         graph.SetSmoothingMode(SmoothingModeAntiAlias);
         graph.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         graph.Clear(overGlass && !c.contrast ? Color(0, 0, 0, 0) : brush(c.panel));
+        if (!overGlass && !c.contrast && role != Role::TopBar) {
+            const RectF surface(1.f, 1.f, float(l.w - 2), float(l.h - 2));
+            const float radius = float(face.geometry.radius());
+            visuals::box(graph, surface, radius, brush(theme::mix(c.panel, c.card, 140)),
+                         brush(theme::mix(c.panel, c.accent, 10)));
+            visuals::edge(graph, surface, radius, brush(c.outline, 172), std::max(1.f, scale));
+        }
+        FontFamily ui(L"Microsoft YaHei UI");
+        const auto family = ui.GetLastStatus() == Ok ? &ui : FontFamily::GenericSansSerif();
         StringFormat format;
         format.SetAlignment(StringAlignmentCenter);
         format.SetLineAlignment(StringAlignmentCenter);
         format.SetFormatFlags(StringFormatFlagsNoWrap);
         const auto text = [&](RECT r, const std::wstring& label, float size, COLORREF ink, bool bold = false) {
-            const Font font(FontFamily::GenericSansSerif(), size, bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+            const Font font(family, size, bold ? FontStyleBold : FontStyleRegular, UnitPixel);
             const SolidBrush fill(brush(ink));
             graph.DrawString(label.c_str(), -1, &font, bounds(r), &format, &fill);
         };
@@ -177,14 +186,16 @@ bool TimeView::paint(std::span<std::uint32_t> layer, const Face& face, bool focu
                 if (chosen) {
                     auto mark = bounds(r);
                     mark.Inflate(-3*unit, -3*unit);
-                    visuals::box(graph, mark, 7*unit, brush(c.accent), brush(c.accent));
+                    const auto accent = c.contrast ? c.selection : c.accent;
+                    visuals::box(graph, mark, 7*unit, brush(accent), brush(accent));
                 }
+                const auto onMark = c.contrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : c.panel;
                 text(r, std::to_wstring(unsigned(d.day())), 14*unit,
-                     chosen ? c.panel : d.month() == selected.month() ? c.text : c.secondary, chosen || d == now);
+                     chosen ? onMark : d.month() == selected.month() ? c.text : c.secondary, chosen || d == now);
                 if (d == now) {
                     const float x = (r.left + r.right)*.5f, y = r.bottom - 5*unit;
                     visuals::line(graph, x - 3*unit, y, x + 3*unit, y, 1.5f*unit,
-                                  brush(chosen ? c.panel : c.accent));
+                                  brush(chosen ? onMark : c.accent));
                 }
                 if (focused && focusItem.part == Part::Day && chosen) line(r, c.text);
             }

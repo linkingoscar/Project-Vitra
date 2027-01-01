@@ -94,6 +94,12 @@ static std::vector<dock::Screen> displayPair()
     return screens;
 }
 
+int desktopRuntime()
+{
+    wchar_t value[2]{};
+    return GetEnvironmentVariableW(L"VITRA_TEST_DESKTOP", value, 2) == 1 && value[0] == L'1';
+}
+
 dock::Displays::Screens scriptedDisplays()
 {
     wchar_t value[2]{};

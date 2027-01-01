@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod desktop_store;
 mod dock;
 mod editing;
 mod materials;
@@ -137,11 +138,16 @@ fn run(with_dock: bool) -> Result<(), i32> {
         // command-line options to a running instance.
         if sys::display_key() == 0 && !sys::claim_dock_instance()? { return Ok(()); }
     }
+    // Inspect before Startup creates its lock and pending marker.
+    let desktop = with_dock.then(desktop_store::discover).flatten();
     let flag = |name: &str| std::env::args_os().skip(1).any(|arg| arg == name);
     let Some(startup) = startup::Startup::begin(with_dock, flag("--safe-mode")) else {
         return Ok(());
     };
     let dock = with_dock.then(dock::Dock::load);
+    if let (Some(desktop), Some(model)) = (desktop, &dock) {
+        desktop.install(startup.solid || model.safe_start);
+    }
     let solid = startup.solid || flag("--solid") || sys::display_key() != 0
         || dock.as_ref().is_some_and(|d| d.safe_start);
     let mut host = match &dock {

@@ -2,6 +2,7 @@
 
 #include "experience.h"
 #include <algorithm>
+#include <array>
 
 namespace vitra::e15::u {
 
@@ -33,6 +34,7 @@ struct Control {
     Row row;
     RECT box{};
     HWND window{};
+    bool changed{true}, moved{true};
 };
 struct Visit {
     Page page;
@@ -41,7 +43,7 @@ struct Visit {
 };
 
 struct Experience::Impl {
-    HWND owner{}, bar{}, panel{}, returnTo{}, barReturn{};
+    HWND owner{}, bar{}, panel{}, returnTo{}, barReturn{}, hovered{};
     Routes routes;
     Snapshot state;
     std::optional<Command> pending, reveal;
@@ -61,6 +63,9 @@ struct Experience::Impl {
     unsigned dpi{};
     int capacity{}, count{};
     bool rendering{};
+    bool restyle{};
+    std::array<COLORREF, 13> palette{};
+    static std::array<COLORREF, 13> currentPalette();
 
     ~Impl();
     bool create(HWND parent);
@@ -83,6 +88,7 @@ struct Experience::Impl {
     bool keyDown(HWND child, WPARAM key, LPARAM flags);
     int px(int dip) const { return MulDiv(dip, int(dpi), 96); }
     void renderBar();
+    bool shapeBar(const std::vector<Control>& controls, int height);
     void renderPanel(Key focusKey = {}, bool activate = false);
     bool sync(HWND parent, std::vector<Control>& current, std::vector<Control> next);
     void draw(const DRAWITEMSTRUCT& item) const;

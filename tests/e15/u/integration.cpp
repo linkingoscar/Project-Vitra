@@ -74,6 +74,6 @@ int main()
     Fixture dev(false);
     REQUIRE(dev.ui.openCenter());
     click(dev.panel, Item::Integration);
-    REQUIRE(find(dev.panel, Item::Note, L"开发中"));
+    REQUIRE(find(dev.panel, Item::Note, L"此屏幕无法接管任务栏"));
     REQUIRE(!IsWindowEnabled(find(dev.panel, Item::Immersive)));
 }

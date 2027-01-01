@@ -1,6 +1,7 @@
 #include "internal.h"
 #include <atomic>
 #include <cwchar>
+#include <tuple>
 #include <utility>
 
 namespace vitra::e15::u {
@@ -62,6 +63,23 @@ std::wstring appearance(const Placement& p)
 {
     return std::wstring(p.visible ? L"显示　·　" : L"隐藏　·　") +
            (p.style == Style::Solid ? L"纯色" : p.style == Style::Glass ? L"玻璃" : L"跟随主题");
+}
+
+// Repeated health polls must not cancel a press or rebuild window regions.
+// A changed target, endpoint or layout still invalidates the old gesture.
+bool sameSnapshot(const Snapshot& a, const Snapshot& b)
+{
+    const auto display = [](const Display& x, const Display& y) {
+        return x.context == y.context && x.writable == y.writable &&
+               x.canUndoReset == y.canUndoReset && x.name == y.name;
+    };
+    const auto fields = [](const Snapshot& s) {
+        return std::tie(s.suspended, s.dpi, s.fresh, s.dockHandoff, s.audioEndpoint,
+            s.system.preference, s.system.effective, s.system.issue, s.system.guarded, s.system.reveals,
+            s.app, s.time, s.date, s.power, s.network, s.sound, s.captureStatus, s.committed);
+    };
+    return EqualRect(&a.work, &b.work) && display(a.here, b.here) && fields(a) == fields(b) &&
+           std::equal(a.others.begin(), a.others.end(), b.others.begin(), b.others.end(), display);
 }
 } // namespace
 
@@ -163,6 +181,8 @@ bool Experience::Impl::visible() const
 
 void Experience::Impl::update(Snapshot next)
 {
+    if (available() && !pending && !review && palette == currentPalette() &&
+        bool(IsWindowVisible(bar)) == visible() && sameSnapshot(state, next)) return;
     const bool changed = state.here.context.screen != next.here.context.screen ||
                          state.here.context.topology != next.here.context.topology;
     // Do not turn a press into a command against a replacement snapshot.
@@ -218,7 +238,7 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
          !sys.reveals && sys.issue == ShellIssue::None);
     const bool toggle = writable && (top() || state.committed.size() < maxPlacements) &&
                         (!visible() || handoff);
-    const auto actual = !routes.shellAvailable ? L"接管开发中" : starting ? L"启动中" :
+    const auto actual = !routes.shellAvailable ? L"此屏幕不可接管" : starting ? L"启动中" :
         sys.issue == ShellIssue::Unconfirmed ||
         sys.issue == ShellIssue::RecoveryPending ? L"未确认" : name(sys.effective);
     switch (pages.back().page) {
@@ -337,7 +357,7 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
         note(std::wstring(sys.guarded ? L"守护已就绪" : L"守护未就绪") +
              L"　·　临时显示 " + std::to_wstring(sys.reveals));
         if (!starting && sys.issue != ShellIssue::None) note(issue(sys.issue));
-        if (!routes.shellAvailable) note(L"任务栏接管开发中，可立即恢复 Windows");
+        if (!routes.shellAvailable) note(L"此屏幕无法接管任务栏，可立即恢复 Windows");
         const bool choose = writable && routes.shellAvailable && !starting;
         add(Item::Show, L"临时显示任务栏", choose && !reveal);
         add(Item::Return, L"归还临时显示", reveal.has_value());

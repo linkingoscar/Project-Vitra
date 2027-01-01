@@ -6,6 +6,7 @@ namespace vitra {
 // Only the synthetic host links a screen source. Preflight and the live
 // coordinator must see the same routes, including in satellite processes.
 dock::Displays::Screens scriptedDisplays();
+int desktopRuntime(); // disabled / synthetic surfaces / production
 dock::Tray::Notify scriptedTray();
 void scriptedDisplayPanel(HWND input);
 LONG scriptedReceipt(HWND input, LONG request);

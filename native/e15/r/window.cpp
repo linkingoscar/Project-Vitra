@@ -1,4 +1,5 @@
 #include "window.h"
+#include "theme.h"
 #include <windowsx.h>
 #include <array>
 
@@ -17,6 +18,20 @@ PCWSTR finish(Result result)
     }
 }
 bool down(int key) { return (GetKeyState(key) & 0x8000) != 0; }
+
+HBRUSH tint(HDC dc, COLORREF color)
+{
+    SetDCBrushColor(dc, color);
+    return static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+}
+
+void box(HDC dc, RECT r, COLORREF face, COLORREF edge, int diameter)
+{
+    SelectObject(dc, tint(dc, face));
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCPenColor(dc, edge);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, diameter, diameter);
+}
 } // namespace
 
 EditorWindow::~EditorWindow() { if (window) close(false); }
@@ -148,7 +163,10 @@ void EditorWindow::refresh(PCWSTR notice, bool publish)
     const bool edit = active && p && editor.area(p->screen);
     const bool move = edit && !p->locked;
     const bool room = active && editor.draft().size() < maxPlacements;
-    auto enable = [&](int id, bool enabled) { EnableWindow(GetDlgItem(window, id), enabled); };
+    auto enable = [&](int id, bool enabled) {
+        const auto child = GetDlgItem(window, id);
+        if (enabled != bool(IsWindowEnabled(child))) EnableWindow(child, enabled);
+    };
     enable(Clock, room);
     enable(Calendar, room);
     enable(Copy, room && edit);
@@ -183,22 +201,23 @@ void EditorWindow::paint(HDC dc) const
     const int saved = SaveDC(dc);
     RECT rc{};
     GetClientRect(window, &rc);
-    FillRect(dc, &rc, GetSysColorBrush(COLOR_BTNFACE));
+    const auto& c = theme::colors();
+    FillRect(dc, &rc, tint(dc, c.panel));
     if (font) SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+    SetTextColor(dc, c.accent);
     RECT title{dip(16), 0, canvas.left, canvas.top};
     constexpr UINT line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
     DrawTextW(dc, L"桌面组件", -1, &title, line);
     title.left = canvas.left;
     title.right = canvas.right;
+    SetTextColor(dc, c.secondary);
     DrawTextW(dc, L"拖动移动 · 四角缩放 · 方向键移动 · Ctrl 取消吸附 · ＋ / － 缩放", -1, &title, line);
     for (const auto& a : editor.areas()) {
         auto work = project(a.work);
-        FillRect(dc, &work, GetSysColorBrush(COLOR_WINDOW));
-        FrameRect(dc, &work, GetSysColorBrush(COLOR_WINDOWTEXT));
+        box(dc, work, c.card, c.outline, c.contrast ? 0 : dip(20));
         InflateRect(&work, -dip(6), -dip(6));
-        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+        SetTextColor(dc, c.secondary);
         DrawTextW(dc, a.label.c_str(), -1, &work, DT_BOTTOM | DT_SINGLELINE | DT_RIGHT | DT_NOPREFIX);
     }
     // Draw selected last. Hit testing visits this exact order in reverse.
@@ -210,11 +229,10 @@ void EditorWindow::paint(HDC dc) const
             const int state = SaveDC(dc);
             IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
             const bool solid = p.style == Style::Solid;
-            const auto fg = chosen ? COLOR_HIGHLIGHTTEXT : solid ? COLOR_WINDOW : COLOR_BTNTEXT;
-            const auto bg = chosen ? COLOR_HIGHLIGHT : solid ? COLOR_WINDOWTEXT : COLOR_BTNFACE;
-            FillRect(dc, &r, GetSysColorBrush(bg));
-            FrameRect(dc, &r, GetSysColorBrush(chosen ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
-            SetTextColor(dc, GetSysColor(fg));
+            const auto fg = chosen ? GetSysColor(COLOR_HIGHLIGHTTEXT) : solid ? c.panel : c.text;
+            const auto bg = chosen ? GetSysColor(COLOR_HIGHLIGHT) : solid ? c.text : c.panel;
+            box(dc, r, bg, chosen ? fg : c.accent, c.contrast ? 0 : dip(12));
+            SetTextColor(dc, fg);
             const auto text = std::wstring(name(p.kind)) + (p.locked ? L" · 锁定" : solid ? L" · 纯色" : L"");
             DrawTextW(dc, text.c_str(), -1, &r, line | DT_CENTER);
             if (chosen && !p.locked) {
@@ -222,7 +240,7 @@ void EditorWindow::paint(HDC dc) const
                 for (auto x : {r.left, r.right - d})
                     for (auto y : {r.top, r.bottom - d}) {
                         RECT grip{x, y, x + d, y + d};
-                        FillRect(dc, &grip, GetSysColorBrush(fg));
+                        FillRect(dc, &grip, tint(dc, fg));
                     }
             }
             RestoreDC(dc, state);
@@ -367,7 +385,7 @@ LRESULT EditorWindow::message(UINT msg, WPARAM w, LPARAM l)
         for (int id = List; id <= Status; ++id) {
             const auto type = id == List ? L"LISTBOX" : id == Status ? L"STATIC" : L"BUTTON";
             const DWORD style = id == List ? WS_TABSTOP | WS_VSCROLL | WS_BORDER | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT :
-                                id == Status ? SS_NOPREFIX : WS_TABSTOP | BS_PUSHBUTTON;
+                                id == Status ? SS_NOPREFIX : WS_TABSTOP | BS_OWNERDRAW;
             const auto child = CreateWindowExW(0, type, labels[id - List], WS_CHILD | WS_VISIBLE | style,
                 0, 0, 1, 1, window, HMENU(INT_PTR(id)), instance, nullptr);
             if (!child) return -1;
@@ -393,6 +411,43 @@ LRESULT EditorWindow::message(UINT msg, WPARAM w, LPARAM l)
         return 0;
     }
     case WM_DISPLAYCHANGE: invalidate(); return 0;
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLORSTATIC: {
+        const auto& c = theme::colors();
+        const auto dc = HDC(w);
+        const auto face = msg == WM_CTLCOLORLISTBOX ? c.card : c.panel;
+        SetTextColor(dc, msg == WM_CTLCOLORLISTBOX ? c.text : c.secondary);
+        SetBkColor(dc, face);
+        return LRESULT(tint(dc, face));
+    }
+    case WM_DRAWITEM: {
+        const auto& d = *reinterpret_cast<const DRAWITEMSTRUCT*>(l);
+        if (d.CtlType != ODT_BUTTON) break;
+        const auto& c = theme::colors();
+        const auto dc = d.hDC;
+        const int saved = SaveDC(dc);
+        const bool disabled = (d.itemState & ODS_DISABLED) != 0;
+        const bool focused = (d.itemState & ODS_FOCUS) != 0;
+        const bool pressed = (d.itemState & ODS_SELECTED) != 0;
+        const bool primary = d.CtlID == Apply && !disabled && !c.contrast;
+        const auto face = pressed ? c.press : focused ? c.selection : primary ? c.accent : c.card;
+        const auto ink = (pressed || focused) && c.contrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) :
+            disabled ? c.muted : primary && !pressed && !focused ? c.panel :
+            d.CtlID == Remove ? c.destructive : c.text;
+        FillRect(dc, &d.rcItem, tint(dc, c.panel));
+        box(dc, d.rcItem, face, focused ? c.accent : c.outline, c.contrast ? 0 : dip(16));
+        if (font) SelectObject(dc, font);
+        SetTextColor(dc, ink);
+        SetBkMode(dc, TRANSPARENT);
+        RECT text = d.rcItem;
+        InflateRect(&text, -dip(4), -dip(3));
+        wchar_t label[80]{};
+        GetWindowTextW(d.hwndItem, label, ARRAYSIZE(label));
+        DrawTextW(dc, label, -1, &text, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (focused) DrawFocusRect(dc, &text);
+        RestoreDC(dc, saved);
+        return TRUE;
+    }
     case WM_COMMAND:
         if ((LOWORD(w) == List && HIWORD(w) == LBN_SELCHANGE) ||
             (LOWORD(w) != List && HIWORD(w) == BN_CLICKED)) action(LOWORD(w));
@@ -401,13 +456,16 @@ LRESULT EditorWindow::message(UINT msg, WPARAM w, LPARAM l)
     case WM_LBUTTONDOWN: press({GET_X_LPARAM(l), GET_Y_LPARAM(l)}); return 0;
     case WM_MOUSEMOVE: case WM_LBUTTONUP:
         if (editor.dragging() && GetCapture() == window) {
+            const auto old = tile(selected);
             const bool ok = editor.update(physical({GET_X_LPARAM(l), GET_Y_LPARAM(l)}), !down(VK_CONTROL));
             if (msg == WM_LBUTTONUP) {
                 editor.end(ok);
                 ReleaseCapture();
                 refresh(ok ? nullptr : L"目标工作区不可用，已取消移动");
             } else if (ok) {
-                InvalidateRect(window, nullptr, FALSE);
+                const auto now = tile(selected);
+                InvalidateRect(window, &old, FALSE);
+                InvalidateRect(window, &now, FALSE);
                 if (hooks.preview) hooks.preview(editor.context(), editor.draft());
             }
         }
