@@ -77,6 +77,9 @@ the exact source files, blob IDs and local destinations.
 
 ## Atrium Desktop
 
+E15 uses the unmodified native/core/shell/taskbar_visibility.h for nested
+temporary reveals. Vitra scopes the state to a single Shell generation.
+
 Copyright (c) 2026 wynter-yaxley and Atrium Desktop contributors. MIT.
 See third-party/atrium/LICENSE or Atrium-LICENSE.txt.
 
@@ -88,6 +91,11 @@ and third-party/atrium-dock.json. Vitra also uses the touch gesture and capture
 bounds headers verbatim and adapts the hover calculation for an independent row.
 
 ## MacDock
+
+The E15 recovery tests use the unmodified MIT file
+src/windowing/taskbar/recovery.rs at the pinned revision below, including
+its original tests. The Vitra fixture supplies an isolated temporary path.
+The record stores the original Shell flags only.
 
 Copyright (c) 2026 Jayson Christopher Lim. MIT.
 See third-party/licenses/MacDock.txt or MacDock-LICENSE.txt.

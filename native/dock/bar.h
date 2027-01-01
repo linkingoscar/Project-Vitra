@@ -40,6 +40,7 @@ public:
     bool show();
     void hide(bool keepIcons = false);
     bool interacting() const;
+    bool focusFromLaunch();
     void notice(const wchar_t* text);
     void groupStatus(const std::wstring& text) {
         tray.groupStatus(text);
