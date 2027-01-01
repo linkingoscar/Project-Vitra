@@ -2,7 +2,9 @@
 // neither the shortcut nor any installed application is launched.
 #include "app_index.h"
 #include "shell_tools/repair.h"
+#include "e13/s/programs_fixture.h"
 
+#include <aclapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
@@ -11,6 +13,8 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+
+#pragma comment(lib, "advapi32.lib")
 
 namespace {
 using namespace vitra::dock;
@@ -115,6 +119,116 @@ void snapshots(const fs::path& root, const std::wstring& target, const std::wstr
     std::puts("S4: owned COM links, bounded Programs, name collision, argument case, denial, timeout, cancel and caps passed");
 }
 
+// Restrict only the newly created Common directory, without inheritance.
+// Keep the handle open to restore its original DACL even on assertion failure.
+struct DenyListing {
+    HANDLE folder{INVALID_HANDLE_VALUE};
+    PSECURITY_DESCRIPTOR descriptor{};
+    PACL before{}, after{};
+    bool installed{};
+
+    void apply(const dock_fixture::PrivatePrograms& fixture)
+    {
+        folder = CreateFileW(fixture.second.parent_path().c_str(), READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        require(folder != INVALID_HANDLE_VALUE && GetSecurityInfo(folder, SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION, nullptr, nullptr, &before, nullptr, &descriptor) == ERROR_SUCCESS &&
+            before, "read private directory permissions");
+        BYTE world[SECURITY_MAX_SID_SIZE]{};
+        DWORD bytes = sizeof(world);
+        require(CreateWellKnownSid(WinWorldSid, nullptr, world, &bytes), "fixture trustee");
+        EXPLICIT_ACCESS rule{};
+        rule.grfAccessMode = DENY_ACCESS;
+        rule.grfAccessPermissions = FILE_LIST_DIRECTORY;
+        BuildTrusteeWithSidW(&rule.Trustee, world);
+        require(SetEntriesInAclW(1, &rule, before, &after) == ERROR_SUCCESS &&
+                SetSecurityInfo(folder, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                nullptr, nullptr, after, nullptr) == ERROR_SUCCESS, "deny private listing");
+        installed = true;
+    }
+    ~DenyListing()
+    {
+        if (installed) SetSecurityInfo(folder, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                      nullptr, nullptr, before, nullptr);
+        if (after) LocalFree(after);
+        if (descriptor) LocalFree(descriptor);
+        if (folder != INVALID_HANDLE_VALUE) CloseHandle(folder);
+    }
+};
+
+void rechecks(const fs::path& root, const fs::path& target)
+{
+    using namespace vitra::dock::repair;
+    using Fixture = dock_fixture::PrivatePrograms;
+    unsigned number{};
+    for (const auto& expected : Fixture::rechecks) {
+        Fixture fixture(root / (L"Programs-" + std::to_wstring(++number)), target);
+        const auto pin = resolveLaunch(fixture.original.native());
+        require(pin && pin->args == L"--profile=Work", "seed private pin");
+        fixture.moveOriginal();
+        std::atomic<bool> cancel{false};
+        const auto scan = [&] {
+            return repair::detail::verifiedPrograms(*pin, cancel, fixture.roots(), GetTickCount64() + 10000);
+        };
+        const auto review = [&](const VerifiedCatalog& links) {
+            return inspect(*pin, {links.entries, links.coverage});
+        };
+        const auto offered = scan();
+        const auto first = review(offered);
+        require(first.coverage == Coverage::Complete && first.status == Status::Review &&
+                first.candidates.size() == 1, "first review requires a unique complete match");
+        const auto& prior = first.candidates.front();
+        require(prior.evidence == Evidence::CachedShortcut && prior.binding.source == fixture.candidate.native() &&
+                prior.changed.source && !prior.changed.target && !prior.changed.args && !prior.changed.workdir &&
+                !prior.changed.model && prior.binding.label == pin->label, "incorrect first diff");
+
+        if (expected.change == Fixture::Change::ReturnOriginal) {
+            // Cancellation and a restored source both stop verifiedLinks
+            // before it looks up any Windows known folders.
+            cancel = true;
+            for (const auto& stopped : {scan(), verifiedLinks(*pin, cancel)}) {
+                require(stopped.coverage == Coverage::Cancelled && stopped.entries.empty() &&
+                        review(stopped).status == Status::Incomplete, "cancel retained the offered link");
+            }
+            cancel = false;
+        }
+        fixture.changeBeforeConfirmation(expected.change);
+        if (expected.change == Fixture::Change::AddSecond) {
+            DenyListing denied;
+            denied.apply(fixture);
+            const auto partial = review(scan());
+            require(partial.coverage == Coverage::Denied && partial.status == Status::Denied &&
+                    partial.candidates.size() == 1 && partial.candidates.front().binding.source == prior.binding.source,
+                    "losing access turned a partial scan into approval");
+        }
+        const auto fresh = scan();
+        const auto checked = review(fresh);
+        require(checked.coverage == Coverage::Complete && checked.status == expected.status &&
+                checked.candidates.size() == expected.count, "wrong recheck result");
+        if (expected.change == Fixture::Change::ReturnOriginal) {
+            const auto live = verifiedLinks(*pin, cancel);
+            require(fresh.coverage == Coverage::Failed && fresh.entries.empty() &&
+                    live.coverage == Coverage::Failed && live.entries.empty() &&
+                    review(offered).status == Status::Intact && review(live).status == Status::Intact,
+                    "returned original lost precedence to the old offer");
+        } else if (expected.change == Fixture::Change::AddSecond) {
+            require(checked.candidates[0].binding.source != checked.candidates[1].binding.source &&
+                    sameLaunch(checked.candidates[0].binding, checked.candidates[1].binding),
+                    "different links to one target collapsed after ACL restore");
+        } else {
+            const auto& changed = checked.candidates.front();
+            require(changed.evidence == Evidence::CachedShortcut && changed.binding.source == prior.binding.source &&
+                    changed.changed.args && changed.binding.args == L"--profile=work" &&
+                    !sameLaunch(changed.binding, prior.binding), "changed args reused original confirmation");
+        }
+        require(prior.binding.args == L"--profile=Work" && fs::exists(fixture.candidate) &&
+                fs::exists(fixture.original) == (expected.change == Fixture::Change::ReturnOriginal),
+                "inspection changed a private link or mutated an earlier report");
+    }
+    std::puts("S6 Programs: unique to intact, denied to ambiguous, changed arguments and cancelled recheck passed");
+}
+
 // Cases from Lumedesktop 1883ecf dock_target_repair_test.cpp, adapted for
 // review-only results. All files including the PE copies belong to this test.
 void repairs(const fs::path& root)
@@ -143,6 +257,7 @@ void repairs(const fs::path& root)
     install(L"编辑器\\app-1.9\\bin\\Edit.exe");
     const auto newest = install(L"编辑器\\app-1.10\\bin\\Edit.exe");
     snapshots(root, newest, other);
+    rechecks(root, newest);
     auto found = inspect(*pin);
     require(found.status == Status::Review && found.candidates.size() == 1 &&
             found.candidates[0].evidence == Evidence::VersionDirectory &&
