@@ -12,4 +12,6 @@ LONG scriptedReceipt(HWND input, LONG request);
 void observePresentation(HWND input, UINT_PTR epoch, bool live, bool joined, LONG request, LONG receipt,
                          unsigned ready, unsigned stopped, unsigned total);
 void observeStaleFrame(HWND input, UINT_PTR stale);
+enum class ActivationResult : UINT_PTR { Focus = 1, Protected, Expired, Fullscreen, Busy, Ready, Received };
+void observeActivation(HWND input, ActivationResult result);
 } // namespace vitra

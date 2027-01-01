@@ -1,0 +1,21 @@
+function(vitra_e15_test line scenario)
+    if(NOT line MATCHES "^[ipgur]$" OR
+       NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL "${PROJECT_SOURCE_DIR}/tests/e15/${line}")
+        message(FATAL_ERROR "Register tests in their own E15 line")
+    endif()
+    vitra_register_test(e15 "${line}" "${scenario}" ${ARGN})
+    target_include_directories(vitra_e15_${line}_${scenario} PRIVATE "${PROJECT_SOURCE_DIR}/native")
+endfunction()
+
+foreach(line IN ITEMS i p g u r)
+    if(line STREQUAL "i" OR EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${line}"
+       OR EXISTS "${PROJECT_SOURCE_DIR}/native/e15/${line}")
+        add_subdirectory(${line})
+        get_property(cases DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/${line}" PROPERTY TESTS)
+        list(FILTER cases INCLUDE REGEX "^e15[.]${line}[.][a-z][a-z0-9_]*$")
+        if(NOT cases)
+            message(FATAL_ERROR "Missing tests for E15 line ${line}")
+        endif()
+        message(STATUS "E15 ${line}: ${cases}")
+    endif()
+endforeach()

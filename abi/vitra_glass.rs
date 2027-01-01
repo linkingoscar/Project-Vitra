@@ -199,6 +199,7 @@ unsafe extern "C" {
     pub fn vg_confirm_recovery(dock: u32) -> u32;
     pub fn vg_display_key() -> u64;
     pub fn vg_prepare_displays() -> i32;
+    pub fn vg_claim_dock_instance() -> i32;
     pub fn vg_profile_scope(key: *mut u64) -> i32;
     pub fn vg_create(abi: u32, out: *mut *mut VgHost) -> i32;
     pub fn vg_create_dock(abi: u32, initial: *const VgDockScene, out: *mut *mut VgHost) -> i32;
