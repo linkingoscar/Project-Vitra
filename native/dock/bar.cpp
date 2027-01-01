@@ -1115,6 +1115,10 @@ void Bar::perform(Row row)
     case Action::Presentation: PostMessageW(input, WM_KEYDOWN, VK_F4, 0); break;
     case Action::RetryGlass: PostMessageW(input, WM_KEYDOWN, VK_F5, 0); break;
     case Action::Tray: {
+        if (trayAccess && displays.satellite()) {
+            notice(trayAccess() ? L"请在主屏操作系统托盘" : L"主屏尚未就绪，请稍后重试");
+            break;
+        }
         if (trayAccess && !trayAccess()) {
             notice(L"尚未确认系统托盘可用，请立即恢复 Windows 任务栏");
             break;

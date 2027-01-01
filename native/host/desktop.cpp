@@ -1009,7 +1009,7 @@ struct Panel {
         const bool nearby = demo || choosingBinding || displays.isolated() || (!live && session && !session->cancelled()) ||
             !known || edge || PtInRect(&zone, local) ||
             GetTickCount64() < keepVisibleUntil || bar->interacting() || editor.visible() || finishing ||
-            (desktop && desktop->interacting());
+            (!tucked && desktop && desktop->interacting());
         const bool retract = host.activity((nearby ? VG_DOCK_NEAR : 0) |
                                             (maximized ? VG_DOCK_MAXIMIZED : 0));
         if (tucked) {
@@ -1156,7 +1156,7 @@ struct Panel {
     {
         if (desktop && !closing)
             desktop->tick(epoch, view.geometry.dockEdge, live || (session && !session->cancelled()),
-                          restricted(), demo, satellitesReady);
+                          suspended() || hidden, full, demo, satellitesReady);
     }
 
     void check()
@@ -1173,6 +1173,12 @@ struct Panel {
     LRESULT handle(UINT msg, WPARAM w, LPARAM l)
     {
         if (desktop && !closing) {
+            if (msg == e15::DesktopRuntime::present) {
+                if (!demo) presentation(true);
+                if (displays.satellite()) displays.present(true);
+                syncPresentation();
+                return 0;
+            }
             if (msg == e15::DesktopRuntime::wake) { projectDesktop(); return 0; }
             if (msg == dock::Bar::restoreWindows) { desktop->restore(); return 0; }
             if (msg == dock::Bar::openDesktop || (msg == WM_KEYDOWN && w == VK_F8)) {
@@ -1410,6 +1416,17 @@ struct Panel {
                 if (bar && live && session && !session->cancelled()) session->submit(renderView());
             }
             if (w != SPI_SETWORKAREA) break;
+            // A taskbar change may broadcast synchronously during temporary
+            // reveal. Only reflow the same verified monitor. Never grant or
+            // renew capture here, and keep the requesting menu alive.
+            if (desktop && monitor && !closing && !suspended() && displays.screen() == monitor &&
+                !displays.isolated() && verifyDisplayScope()) {
+                MONITORINFO info{sizeof(info)};
+                if (GetMonitorInfoW(monitor, &info) && EqualRect(&screen, &info.rcMonitor)) {
+                    if (!layout()) pause(L"工作区更新失败", VG_DEVICE, E_FAIL);
+                    return 0;
+                }
+            }
             [[fallthrough]];
         case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:

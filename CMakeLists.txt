@@ -64,13 +64,13 @@ if(CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION VERSION_GREATER_EQUAL "10.0.26100.0"
 endif()
 target_link_libraries(vitra_capture PRIVATE vitra_glass windowsapp)
 add_library(vitra_desktop STATIC native/host/desktop_session.cpp
-    native/host/desktop_chrome.cpp)
-target_include_directories(vitra_desktop PRIVATE native/capture)
+    native/host/desktop_chrome.cpp native/e15/g/layers.cpp)
+target_include_directories(vitra_desktop PRIVATE native/capture native)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
 add_library(vitra_host STATIC native/host/host.cpp native/host/desktop.cpp native/host/dock_visibility.cpp
     native/e15/i/instance.cpp
     native/e15/i/desktop_runtime.cpp native/e15/i/widgets.cpp native/e15/i/shell_manager.cpp
-    native/e15/g/time_view.cpp native/e15/g/paint.cpp native/e15/g/layers.cpp native/e15/g/timing.cpp
+    native/e15/g/time_view.cpp native/e15/g/paint.cpp native/e15/g/timing.cpp
     native/e15/u/experience.cpp native/e15/u/window.cpp
     native/e15/r/editor.cpp native/e15/r/window.cpp
     native/host/material_editor.cpp

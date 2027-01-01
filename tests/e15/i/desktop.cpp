@@ -68,6 +68,13 @@ struct Desktop : Child {
     void widgets() const
     {
         require(!visible(L"VitraTimeSurface"), "unexpected widgets on a fresh profile");
+        const auto top = surface(L"VitraDesktopControls", L"琉境顶栏");
+        click(top, int(Item::Calendar), "top bar calendar unavailable");
+        HWND calendar{};
+        wait([&] { return (calendar = surface(L"VitraTimeSurface", L"月历 ")) != nullptr; },
+             "top bar did not open calendar");
+        send(calendar, WM_KEYDOWN, VK_ESCAPE);
+        wait([&] { return !visible(L"VitraTimeSurface"); }, "calendar did not dismiss");
         click(center(), int(Item::Widgets), "component center unavailable");
         HWND popup{};
         wait([&] { return (popup = surface(L"VitraDesktopControls", L"组件中心")) != nullptr; },
@@ -142,6 +149,18 @@ void exercise(const wchar_t* path)
         Desktop again(path, profile);
         again.bothVisible();
         require(again.layout(again.center(), true) == ids, "restart changed widget identity or order");
+        const auto top = again.surface(L"VitraDesktopControls", L"琉境顶栏");
+        again.click(top, int(Item::Center), "top bar control center unavailable");
+        HWND popup{};
+        again.wait([&] { return (popup = again.surface(L"VitraDesktopControls", L"控制中心")) != nullptr; },
+                   "top bar failed to open center");
+        again.click(popup, int(Item::Editor), "reopen layout for F4");
+        HWND editor{};
+        again.wait([&] { return (editor = again.visible(L"VitraDesktopLayout")) != nullptr; }, "missing F4 editor");
+        again.send(editor, WM_KEYDOWN, VK_F4);
+        again.wait([&] { return !again.visible(L"VitraDesktopLayout") && again.caption(L"已停采 1/1"); },
+                   "layout F4 did not reach group stop");
+        again.checkSolid(0);
         again.finish();
     }
     require(dock_fixture::clearProfile(profile.root, profile.tag), "unsafe or incomplete profile cleanup");

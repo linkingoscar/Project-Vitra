@@ -94,6 +94,7 @@ inline DWORD session()
 inline constexpr auto primaryClass = L"VitraGuardFixtureBar";
 inline constexpr auto leaseName = L"Local\\VitraFixtureI8-Lease";
 inline constexpr auto emergencyName = L"Local\\VitraFixtureI8-Recover";
+inline constexpr auto restoredName = L"Local\\VitraFixtureI8-Restored";
 inline constexpr auto heartbeatLimit = 2200ull;
 inline HWND primary()
 {
@@ -106,6 +107,7 @@ inline HWND primary()
 inline constexpr auto primaryClass = L"Shell_TrayWnd";
 inline constexpr auto leaseName = L"Local\\Vitra-Shell-Owner-v1";
 inline constexpr auto emergencyName = L"Local\\Vitra-Shell-Restore-v1";
+inline constexpr auto restoredName = L"Local\\Vitra-Shell-Restored-v1";
 inline constexpr auto heartbeatLimit = 15000ull;
 inline HWND primary() { return FindWindowW(primaryClass, nullptr); }
 #endif
@@ -116,8 +118,11 @@ struct Bar {
     bool operator==(const Bar&) const = default;
 };
 struct Snapshot {
-    uint64_t schema{0x31524c4853415456ull}, generation{}, explorer{};
+    uint64_t schema{0x32524c4853415456ull}, generation{}, explorer{};
     DWORD sessionId{}, pid{}, count{}, original{}, target{}, hide{};
+    // Write-ahead ownership. Unarmed fields in a preflight record cannot
+    // authorize any recovery, even if a third party picked our target.
+    DWORD autoArmed{}, barsArmed{};
     std::array<Bar, 32> bars{};
     bool operator==(const Snapshot&) const = default;
 };

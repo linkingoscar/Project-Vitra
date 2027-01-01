@@ -3,6 +3,8 @@
 #include "capture_area.h"
 #include "monitor.h"
 #include "material_apartment.h"
+#include "e15/g/layers.h"
+#include "e15/g/timing.h"
 
 #include <optional>
 #include <utility>
@@ -87,6 +89,10 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
     const auto openSource = [&] { source.emplace(lens.gpu(), monitor, extent.cx, extent.cy, stop->get()); };
     openSource();
     LastFrame cache;
+    // Each worker owns a single monitor and consent epoch. Never carry
+    // redraw or retry state across a cancelled source.
+    e15::g::LayerTrace layer(e15::Layer::Glass);
+    const e15::Context generation{0, 0, 0, epoch};
     DesktopView latest{};
     CaptureArea region{};
     bool initialized = false;
@@ -121,10 +127,10 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
                 std::lock_guard lock(mutex);
                 latest = view;
             }
-            region = captureArea(latest.geometry, extent);
+            region = e15::g::region(latest.geometry, extent, true);
             initialized = true;
         }
-        bool redraw = submitted || busySince || !presented.load();
+        CopyResult copies{};
         if (reason == WAIT_OBJECT_0 + 1 && !cancelled()) {
             source->take([&](ID3D11Texture2D* frame, const VgDamage& damage) {
                 if (cancelled()) return false;
@@ -137,17 +143,19 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
                 }
                 const auto update = cache.copy(lens.gpu(), frame, region.storage, plan);
                 if (!plan.valid) lastComplete = now;
-                redraw |= update.redraw;
+                copies.pixels += update.pixels;
+                copies.redraw |= update.redraw;
                 return update.pixels != 0;
             });
         }
-        if (!redraw || !cache.get() || cancelled()) continue;
+        if (!cache.get() || cancelled()) continue;
         if (source->lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
         if (!cache.covers(region.view)) {
             // Switching edges can leave the one cached strip on the other
             // side of a static desktop. Ask the same monitor for a fresh
             // seed without extending this session's cancellation scope.
             cache.clear();
+            layer.cancel();
             busySince = lastComplete = 0;
             seedDeadline = GetTickCount64() + 1500;
             source.reset();
@@ -157,7 +165,17 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
         }
         seedDeadline = 0;
         if (cancelled()) return;
+        // Coalesce equal motion submissions. An unacknowledged command,
+        // including a visually equal one, still needs a successful present.
+        const e15::g::LayerState target{generation, latest.geometry, {{}, latest.material, latest.params}};
+        const auto plan = layer.begin(target, copies, e15::Reason::Idle,
+            !presented.load() || latest.params.seq != lastPresented.load());
+        if (!plan.draw()) {
+            layer.finish(plan.frame, generation, e15::g::nowUs(), e15::g::Outcome::Skipped);
+            continue;
+        }
         if (!lens.drawDesktop(latest.geometry, latest.material, cache.get(), latest.params, cache.origin())) {
+            layer.finish(plan.frame, generation, e15::g::nowUs(), e15::g::Outcome::Busy);
             const auto now = GetTickCount64();
             if (!busySince) busySince = now;
             if (now - busySince >= 1000) throw winrt::hresult_error(DXGI_ERROR_WAIT_TIMEOUT);
@@ -168,6 +186,7 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
         if (cancelled()) return;
         // Only a successful, non-busy present may acknowledge a command. Further
         // frames for the same command (motion or desktop updates) need no receipt.
+        layer.finish(plan.frame, generation, e15::g::nowUs(), e15::g::Outcome::Submitted);
         const auto previous = lastPresented.exchange(latest.params.seq);
         const bool first = !presented.exchange(true);
         if ((first || previous != latest.params.seq) && !cancelled() && !source->lost())

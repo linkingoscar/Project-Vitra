@@ -26,14 +26,11 @@ int recoverNow()
     if (owned) return journal.restore() ? 0 : 1;
     // Never race an active guard, even for the independent recovery command.
     Handle request(OpenEventW(EVENT_MODIFY_STATE, FALSE, emergencyName));
-    if (!request || !SetEvent(request.value)) return 1;
+    Handle restored(OpenEventW(SYNCHRONIZE, FALSE, restoredName));
+    if (!request || !restored || !SetEvent(request.value)) return 1;
+    if (WaitForSingleObject(restored.value, 3500) != WAIT_OBJECT_0) return 1;
     Snapshot saved{};
-    const auto limit = GetTickCount64() + 3500;
-    do {
-        Sleep(60);
-        if (journal.read(saved) == Load::Missing) return 0;
-    } while (GetTickCount64() < limit);
-    return 1;
+    return journal.read(saved) == Load::Missing ? 0 : 1;
 }
 
 int entry(VgShellPlan callback)
@@ -79,7 +76,7 @@ int entry(VgShellPlan callback)
 }
 
 struct Connection {
-    Handle lease, mapping, request, reply, emergency, parent, child;
+    Handle lease, mapping, request, reply, emergency, restored, parent, child;
     Channel* bus{};
     ~Connection() { if (bus) UnmapViewOfFile(bus); }
 
@@ -97,6 +94,9 @@ struct Connection {
         SetLastError(ERROR_SUCCESS);
         emergency.reset(CreateEventW(&sa, TRUE, FALSE, emergencyName));
         if (!emergency || GetLastError() == ERROR_ALREADY_EXISTS) return false;
+        SetLastError(ERROR_SUCCESS);
+        restored.reset(CreateEventW(&sa, TRUE, FALSE, restoredName));
+        if (!restored || GetLastError() == ERROR_ALREADY_EXISTS) return false;
         mapping.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(Channel), nullptr));
         request.reset(CreateEventW(&sa, FALSE, FALSE, nullptr));
         reply.reset(CreateEventW(&sa, FALSE, FALSE, nullptr));
@@ -110,14 +110,16 @@ struct Connection {
         bus->request = request.value;
         bus->reply = reply.value;
         bus->emergency = emergency.value;
+        bus->restored = restored.value;
         bus->lease = lease.value;
         beat();
         child.reset(launch(mapping.value, *bus));
         if (!child || !wait(false)) {
             if (child) {
                 abort();
-                if (WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0 && !Journal{}.restore())
-                    issue = Issue::RecoveryPending;
+                Snapshot record{};
+                if (WaitForSingleObject(child.value, 0) != WAIT_OBJECT_0 ||
+                    Journal{}.read(record) != Load::Missing) issue = Issue::RecoveryPending;
             }
             return false;
         }
@@ -208,8 +210,34 @@ struct ShellManager::Impl {
             if (peer.alive() && !peer.wait(true)) restored = false;
             // The guard's process handle must be signalled before this
             // process can take over its recovery role.
-            if (restored) restored = Journal{}.restore();
+            if (restored && WaitForSingleObject(peer.child.value, 0) == WAIT_OBJECT_0) {
+                const auto& backup = peer.bus->backup;
+                if (read(peer.bus->pending))
+                    restored = Journal{}.restore(peer.bus->generation, &backup);
+                else {
+                    Journal journal;
+                    Snapshot leftover{};
+                    const auto found = journal.read(leftover);
+                    restored = found == Load::Missing ||
+                        (found == Load::Valid && journal.restore(peer.bus->generation));
+                }
+                if (restored) SetEvent(peer.restored.value);
+            } else restored = false;
             connection.reset();
+        } else if (state.issue == Issue::UnknownOwner || state.issue == Issue::RecoveryPending) {
+            // A second "restore" must not acknowledge a timed-out child or
+            // claim another instance's work was undone. Only the independent
+            // emergency command may notify a different owner.
+            SetLastError(ERROR_SUCCESS);
+            Handle lease(CreateMutexW(nullptr, FALSE, leaseName));
+            restored = lease && GetLastError() != ERROR_ALREADY_EXISTS;
+            if (restored) {
+                Journal journal;
+                Snapshot pending{};
+                const auto found = journal.read(pending);
+                restored = found == Load::Missing ||
+                    (found == Load::Valid && journal.restore(birth(GetCurrentProcess())));
+            }
         }
         state.guarded = false;
         state.effective = restored ? Mode::Coexist : Mode::Unknown;
@@ -279,7 +307,7 @@ bool ShellManager::start(HWND owner, Mode preference, bool ready)
 bool ShellManager::select(Mode preference)
 {
     auto& m = *impl;
-    if (!m.endRequested && !m.tokens.empty() && preference != Mode::Unknown) {
+    if (!m.endRequested && !m.tokens.empty() && (preference == Mode::Fusion || preference == Mode::Immersive)) {
         // A profile update can arrive through the nested menu loop. Keep
         // Explorer visible until the last popup releases its own token.
         // tick() applies the latest preference, never the old hidden mode.
@@ -312,7 +340,12 @@ void ShellManager::tick(bool ready)
         }
         m.connection->beat();
         m.sync();
-        if (!ready) { m.close(Issue::UnreadyScreen); return; }
+        if (!ready) {
+            // An external preference edit cancels automatic resumption for
+            // this session, including after sleep or a display transition.
+            m.close(m.state.issue == Issue::UserOverride ? Issue::UserOverride : Issue::UnreadyScreen);
+            return;
+        }
         if (m.rearm && m.visibility && m.visibility->shouldHide(m.generation)) {
             m.rearm = false;
             if (m.state.issue == Issue::None) m.apply(m.state.preference);

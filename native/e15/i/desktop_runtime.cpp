@@ -10,6 +10,7 @@
 #include "profile_directory.h"
 #include "vitra_desktop_store.h"
 #include <algorithm>
+#include <map>
 #include <utility>
 
 extern "C" void __cdecl vg_register_desktop_store(VgDesktopCallback cb)
@@ -55,8 +56,10 @@ struct DesktopRuntime::Impl {
     dock::Displays& displays;
     const bool production, primary;
     bool started{}, busy{}, stopped{}, pending{}, writable{}, fresh{}, dirty{true}, geometry{true};
-    bool capture{}, suspended{true}, demo{}, trayHeld{}, controlsReady{};
-    uint64_t nextId{}, observedScan{}, retryRead{}, releaseAt{}, resetScreen{};
+    bool capture{}, suspended{true}, demo{}, trayHeld{}, controlsReady{}, desktopReady{};
+    uint64_t firstScreen{};
+    uint64_t nextId{}, observedScan{}, routeEpoch{}, retryRead{}, releaseAt{}, resetScreen{}, nextStatus{};
+    std::map<uint64_t, unsigned> edges;
     unsigned edge{}, dpi{96}, readyCount{};
     VgDesktopStore store{};
     Layout items;
@@ -93,7 +96,7 @@ struct DesktopRuntime::Impl {
                   if (next && current(ctx)) draft.emplace(next->begin(), next->end());
                   changed();
               },
-              [this] { stopCapture(); }
+              [this] { enterPresentation(); }
           }) {}
 
     void changed()
@@ -102,6 +105,7 @@ struct DesktopRuntime::Impl {
         if (!stopped && !pending) pending = PostMessageW(owner, wake, 0, 0) != FALSE;
     }
     void stopCapture() { PostMessageW(owner, WM_KEYDOWN, '3', 0); }
+    void enterPresentation() { PostMessageW(owner, present, 0, 0); }
     void defer(Action action, Context ctx, uint64_t id = 0)
     {
         after = Deferred{action, ctx, id};
@@ -119,7 +123,8 @@ struct DesktopRuntime::Impl {
     bool current(Context ctx) const
     {
         return !stopped && !suspended && !geometry && !displays.isolated() &&
-               observedScan == displays.topology().revision && ctx == context(ctx.screen) &&
+               routeEpoch == displays.identityEpoch() && observedScan == displays.topology().revision &&
+               ctx == context(ctx.screen) &&
                ctx.screen && scan.resolve(0, ctx.screen);
     }
     bool top(uint64_t id) const
@@ -165,6 +170,10 @@ struct DesktopRuntime::Impl {
     Result save(r::Items next, unsigned mode)
     {
         if (!writable || !current(here) || !validLayout(next)) return Result::Blocked;
+        uint64_t scope{};
+        if (vg_profile_scope(&scope) < 0) return Result::Stale;
+        for (const auto& [screen, side] : edges)
+            if (screen != here.screen && displays.desktopEdgeFor(screen) != side) return Result::Stale;
         VgDesktopStore out{};
         out.revision = store.revision;
         out.mode = mode;
@@ -189,7 +198,9 @@ struct DesktopRuntime::Impl {
 
     Result mode(ShellMode requested)
     {
-        if (!primary || !production) return Result::Blocked;
+        if (!primary) return requested == ShellMode::Coexist && displays.requestHub(dock::Displays::Hub::Restore)
+            ? Result::Accepted : Result::Blocked;
+        if (!production) return Result::Blocked;
         const bool restore = requested == ShellMode::Coexist;
         if (restore) {
             trayHeld = false;
@@ -210,7 +221,8 @@ struct DesktopRuntime::Impl {
     }
     bool revealTray()
     {
-        if (!primary || !production || (!shell.status().guarded && shell.status().effective == ShellMode::Coexist))
+        if (!primary) return displays.requestHub(dock::Displays::Hub::Tray);
+        if (!production || (!shell.status().guarded && shell.status().effective == ShellMode::Coexist))
             return true;
         if (!trayHeld && !shell.reveal(trayToken)) return false;
         trayHeld = true;
@@ -272,7 +284,7 @@ struct DesktopRuntime::Impl {
             if (cmd.action == Action::RestoreWindows) return mode(ShellMode::Coexist);
             if (cmd.action == Action::Exit) PostMessageW(owner, WM_CLOSE, 0, 0);
             else if (cmd.action == Action::StopCapture) stopCapture();
-            else PostMessageW(owner, dock::Displays::stopForPresentation, 0, 0);
+            else enterPresentation();
             return Result::Accepted;
         }
         if (!ui.current(cmd)) return Result::Stale;
@@ -321,7 +333,7 @@ struct DesktopRuntime::Impl {
         SetWindowDisplayAffinity(ui.bar(), WDA_EXCLUDEFROMCAPTURE);
         SetWindowDisplayAffinity(ui.panel(), WDA_EXCLUDEFROMCAPTURE);
         WidgetRoutes callbacks;
-        callbacks.stopCapture = [this] { stopCapture(); };
+        callbacks.stopCapture = [this] { enterPresentation(); };
         callbacks.timeChanged = [this] { changed(); };
         callbacks.pin = [this] { defer(Action::AddCalendar, here); };
         callbacks.hide = [this](uint64_t id) { defer(Action::Update, here, id); };
@@ -337,6 +349,8 @@ struct DesktopRuntime::Impl {
     void dispatch(Deferred d)
     {
         if (!current(d.context)) return;
+        if ((d.action == Action::OpenSettings || d.action == Action::RevealTaskbar) &&
+            !IsWindowVisible(owner) && !SendMessageW(owner, dock::Bar::reveal, 0, 0)) return;
         bool ok = true;
         switch (d.action) {
         case Action::OpenCalendar:
@@ -364,37 +378,59 @@ struct DesktopRuntime::Impl {
         if (!ok) dockBar.notice(L"未完成操作，请检查窗口保护或重新打开组件中心");
     }
 
-    void areas()
+    bool areas()
     {
         const auto& source = displays.topology();
         observedScan = source.revision;
         auto next = source;
+        edges.clear();
         uint64_t key{};
         label = L"当前屏幕";
         work = {};
         const auto monitor = displays.screen();
         for (auto& match : next.matches) {
             auto& s = match.screen;
-            if (match.identity != dock::ScreenIdentity::Unique || !s.handle || !s.key || !s.dpi ||
-                (s.handle != monitor && (!displays.enabled() || readyCount + 1 < source.matches.size()))) {
+            const auto side = s.handle == monitor ? std::optional{edge} : displays.desktopEdgeFor(s.key);
+            if (match.identity != dock::ScreenIdentity::Unique || !s.handle || !s.key || !s.dpi || !side) {
                 match.identity = dock::ScreenIdentity::Incomplete;
                 continue;
             }
             MONITORINFO info{sizeof(info)};
             if (GetMonitorInfoW(s.handle, &info)) s.work = info.rcWork;
-            const auto margin = MulDiv(92, int(s.dpi), 96);
-            if (s.handle == monitor) {
-                switch (dock::layout::popupEdge(edge)) {
-                case lume_dock::Edge::Top: s.work.top += margin; break;
-                case lume_dock::Edge::Left: s.work.left += margin; break;
-                case lume_dock::Edge::Right: s.work.right -= margin; break;
-                default: s.work.bottom -= margin; break;
+            // During a manual reveal keep the original editor projection
+            // until the token is released. A monitor change still wins.
+            if (shell.status().reveals && s.handle == monitor && here.screen == s.key &&
+                routeEpoch == displays.identityEpoch()) {
+                for (const auto& old : scan.matches) {
+                    if (old.screen.key == s.key && old.screen.dpi == s.dpi &&
+                        EqualRect(&old.screen.monitor, &s.monitor)) {
+                        s.work = old.screen.work;
+                        s.work.top -= MulDiv(52, int(s.dpi), 96);
+                        work = s.work;
+                        key = s.key;
+                        label = s.label.empty() ? L"当前屏幕" : s.label;
+                        dpi = s.dpi;
+                        edges[s.key] = *side;
+                        s.work = old.screen.work;
+                        break;
+                    }
                 }
+                if (key) continue;
+            }
+            const auto margin = MulDiv(92, int(s.dpi), 96);
+            edges[s.key] = *side;
+            switch (dock::layout::popupEdge(*side)) {
+            case lume_dock::Edge::Top: s.work.top += margin; break;
+            case lume_dock::Edge::Left: s.work.left += margin; break;
+            case lume_dock::Edge::Right: s.work.right -= margin; break;
+            default: s.work.bottom -= margin; break;
+            }
+            if (s.handle == monitor) {
                 work = s.work;
                 key = s.key;
                 label = s.label.empty() ? L"当前屏幕" : s.label;
                 dpi = s.dpi;
-            } else s.work.bottom -= margin;
+            }
             // Stable widget origin even if the user toggles the top bar.
             s.work.top += MulDiv(52, int(s.dpi), 96);
         }
@@ -408,11 +444,23 @@ struct DesktopRuntime::Impl {
                 next.matches[0].screen.work.top += MulDiv(52, int(dpi), 96);
             }
         }
+        geometry = false;
+        dirty = true;
+        // A scan number is not a layout generation. Keep a live editor
+        // across equivalent five-second rescans and clock/theme changes.
+        if (here.topology && here.screen == key && routeEpoch == displays.identityEpoch() &&
+            std::ranges::equal(scan.matches, next.matches, [](const auto& a, const auto& b) {
+                const auto& x = a.screen;
+                const auto& y = b.screen;
+                return a.identity == b.identity && x.key == y.key && x.handle == y.handle &&
+                    x.dpi == y.dpi && x.primary == y.primary && x.label == y.label &&
+                    EqualRect(&x.work, &y.work) && EqualRect(&x.monitor, &y.monitor);
+            })) return false;
+        routeEpoch = displays.identityEpoch();
         next.revision = ++here.topology;
         scan = std::move(next);
         here.screen = key;
-        geometry = false;
-        dirty = true;
+        return true;
     }
 
     void publish()
@@ -421,8 +469,10 @@ struct DesktopRuntime::Impl {
         u::Snapshot state;
         const bool visible = top(here.screen);
         auto status = shell.status();
-        if (!primary || !production)
+        if (!production)
             status = {ShellMode::Coexist, ShellMode::Coexist, ShellIssue::None};
+        else if (!primary)
+            status = {ShellMode(store.mode), ShellMode::Unknown, ShellIssue::UnknownOwner};
         published = status;
         const auto view = draft ? r::Items(*draft) : r::Items(items);
         auto area = work;
@@ -439,7 +489,7 @@ struct DesktopRuntime::Impl {
         state.work = work;
         state.dpi = dpi;
         state.system = status;
-        state.fresh = fresh;
+        state.fresh = fresh && firstScreen == here.screen;
         state.suspended = suspended;
         state.committed = items;
         state.dockHandoff = !primary || dockBar.trayReady();
@@ -453,7 +503,7 @@ struct DesktopRuntime::Impl {
         controlsReady = controlsReady && IsWindow(ui.panel()) && (!visible || IsWindowVisible(ui.bar()));
     }
 
-    void tick(uint64_t epoch, unsigned side, bool active, bool blocked, bool presenting, unsigned count)
+    void tick(uint64_t epoch, unsigned side, bool active, bool unavailable, bool fullscreen, bool presenting, unsigned count)
     {
         if (stopped || busy) return;
         busy = true;
@@ -474,21 +524,32 @@ struct DesktopRuntime::Impl {
             retryRead = now + (watch == INVALID_HANDLE_VALUE ? 3000 : 60000);
             load();
         }
-        blocked = blocked || displays.isolated();
+        const bool blocked = unavailable || fullscreen || displays.isolated();
         if (observedScan != displays.topology().revision || side != edge || readyCount != count) geometry = true;
-        if (geometry || suspended != blocked || here.epoch != epoch || demo != presenting) {
+        if (primary && displays.enabled() && !geometry) {
+            for (const auto& match : displays.topology().matches) {
+                auto key = match.screen.key;
+                if (key == here.screen || match.identity != dock::ScreenIdentity::Unique) continue;
+                auto it = edges.find(key);
+                if (displays.desktopEdgeFor(key) != (it == edges.end() ? std::nullopt : std::optional{it->second}))
+                    geometry = true;
+            }
+        }
+        edge = side;
+        readyCount = count;
+        const bool changedArea = geometry && areas();
+        if (changedArea || unavailable || displays.isolated()) desktopReady = false;
+        if (changedArea || suspended != blocked || here.epoch != epoch || demo != presenting) {
             invalidate();
-            edge = side;
-            readyCount = count;
             here.epoch = epoch;
             suspended = blocked;
             demo = presenting;
-            if (geometry) areas();
         }
         if (capture != active) { capture = active; dirty = true; }
         if (store.fresh && writable && current(here)) {
             const Layout initial{{allocate(), here.screen, Surface::TopBar, 0, 0, 160, 40}};
             fresh = save(initial, store.mode) == Result::Accepted;
+            firstScreen = here.screen;
             if (!fresh) writable = false;
         }
         const auto window = GetForegroundWindow();
@@ -497,11 +558,22 @@ struct DesktopRuntime::Impl {
             auto name = foregroundName(window);
             if (name != app) { app = std::move(name); dirty = true; }
         }
+        if (now >= nextStatus && IsWindowVisible(ui.panel())) { dirty = true; nextStatus = now + 2000; }
         if (dirty) publish();
         if (stopped) return;
+        // A fullscreen app suppresses visuals, not an already validated
+        // session. A lock, loss of route or unready surface still disarms it.
+        if (!suspended) desktopReady = current(here) && controlsReady;
+        const bool eligible = writable && desktopReady && IsWindow(ui.panel()) &&
+                              (fullscreen || !top(here.screen) || IsWindowVisible(ui.bar()));
+        if (!primary) displays.desktopEdge(eligible ? std::optional{edge} : std::nullopt);
         if (primary && production) {
+            if (auto intent = displays.takeHub()) {
+                if (*intent == dock::Displays::Hub::Restore) mode(ShellMode::Coexist);
+                else if (!suspended && !demo) dispatch({Action::RevealTaskbar, here});
+            }
             const auto total = displays.topology().matches.size();
-            const bool ready = writable && current(here) && controlsReady && dockBar.trayReady() &&
+            const bool ready = eligible && dockBar.trayReady() &&
                 !store.fresh && total && (total == 1 || (displays.enabled() && count + 1 == total)) &&
                 std::ranges::all_of(scan.matches, [](auto& m) { return m.identity == dock::ScreenIdentity::Unique; });
             if (!started) {
@@ -517,6 +589,7 @@ struct DesktopRuntime::Impl {
     {
         if (stopped) return;
         stopped = true;
+        if (!primary) displays.desktopEdge({});
         dockBar.desktopRoutes({});
         shell.stop();
         invalidate();
@@ -529,9 +602,9 @@ DesktopRuntime::DesktopRuntime(HWND owner, dock::Bar& bar, dock::Displays& displ
     : impl(std::make_unique<Impl>(owner, bar, displays, production)) {}
 DesktopRuntime::~DesktopRuntime() { stop(); }
 bool DesktopRuntime::create() { return impl->create(); }
-void DesktopRuntime::tick(uint64_t epoch, unsigned edge, bool capture, bool suspended, bool demo, unsigned count)
+void DesktopRuntime::tick(uint64_t epoch, unsigned edge, bool capture, bool suspended, bool fullscreen, bool demo, unsigned count)
 {
-    impl->tick(epoch, edge, capture, suspended, demo, count);
+    impl->tick(epoch, edge, capture, suspended, fullscreen, demo, count);
 }
 void DesktopRuntime::refresh() { impl->geometry = true; impl->widgets.refresh(); impl->changed(); }
 void DesktopRuntime::invalidate() { impl->invalidate(); }

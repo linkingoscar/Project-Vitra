@@ -89,15 +89,44 @@ void exercise(std::wstring_view role)
     if (role == L"--contender") {
         require(!shell.start(owner.hwnd, ShellMode::Immersive, true) &&
                 shell.status().issue == ShellIssue::UnknownOwner && !shown(bar), "lease stolen");
+        require(!shell.select(ShellMode::Coexist) &&
+                shell.status().issue == ShellIssue::RecoveryPending && !shown(bar),
+                "second instance acknowledged or changed the first owner's state");
         return;
     }
     require(bar && shown(bar), "test bar missing");
     const auto original = bits(bar);
+    if (role == L"--partial") {
+        require(SetPropW(bar, L"VitraFixturePreHideChange", HANDLE(UINT_PTR(1))) != FALSE, "test injection");
+        require(!shell.start(owner.hwnd, ShellMode::Immersive, true), "partial takeover accepted");
+        RemovePropW(bar, L"VitraFixturePreHideChange");
+        shell.stop();
+        require(!shown(bar) && bits(bar) == original, "partial rollback touched an unowned field");
+        guard::Snapshot fake{};
+        require(guard::collect(fake) && guard::visible(fake, 0, true), "reset owned fixture");
+        return;
+    }
+    if (role == L"--preflight") {
+        require(SetPropW(bar, L"VitraFixturePreflightChange", HANDLE(UINT_PTR(1))) != FALSE, "test injection");
+        require(!shell.start(owner.hwnd, ShellMode::Immersive, true), "raced takeover accepted");
+        RemovePropW(bar, L"VitraFixturePreflightChange");
+        shell.stop();
+        require(shown(bar) && bits(bar) == (original | 1u), "preflight reverted an external edit");
+        return;
+    }
     require(shell.start(owner.hwnd, ShellMode::Immersive, true), "guard handshake or immersion failed");
     require(shell.status().guarded && shell.status().effective == ShellMode::Immersive &&
             bits(bar) == (original | 1u) && !shown(bar), "unconfirmed hide");
     if (role == L"--owner-crash") ExitProcess(67); // No owner cleanup.
-    if (role == L"--guard-loss" || role == L"--both") {
+    if (role == L"--lost-record" || role == L"--guard-lost-record") {
+        wchar_t name[MAX_PATH]{};
+        const auto n = GetEnvironmentVariableW(L"VITRA_GUARD_TEMP", name, ARRAYSIZE(name));
+        require(n && n < ARRAYSIZE(name) && fs::path(name).filename().wstring().starts_with(L"VitraGuard-"),
+                "missing private path");
+        require(fs::remove(fs::path(name) / (L"shell-restore-" + std::to_wstring(guard::session()) + L".bin")),
+                "lost journal simulation");
+    }
+    if (role == L"--guard-loss" || role == L"--both" || role == L"--guard-lost-record") {
         require(TerminateProcess(shell.child(), 68) &&
                 WaitForSingleObject(shell.child(), 2000) == WAIT_OBJECT_0, "guard loss simulation");
         if (role == L"--both") ExitProcess(67);
@@ -114,7 +143,10 @@ void exercise(std::wstring_view role)
             return shell.status().issue == ShellIssue::UserOverride;
         }, "guard missed user edit");
         require(shown(bar) && bits(bar) == 0, "user edit overwritten");
-    } else if (role == L"--emergency") {
+        shell.tick(false);
+        shell.tick(true);
+        require(!shell.status().guarded && shown(bar) && bits(bar) == 0, "resume overrode user edit");
+    } else if (role == L"--emergency" || role == L"--lost-record") {
         run(L"--restore-taskbar");
         waitFor([&] {
             shell.tick(true);
@@ -151,14 +183,17 @@ void verify()
     require(SetEnvironmentVariableW(L"VITRA_GUARD_TEMP", dir.c_str()) &&
             SetEnvironmentVariableW(L"VITRA_GUARD_BAR", std::to_wstring(UINT_PTR(fixture.hwnd)).c_str()),
             "test configuration");
-    for (const auto role : {L"--normal", L"--owner-crash", L"--guard-loss", L"--hang", L"--user", L"--emergency"}) {
+    for (const auto role : {L"--normal", L"--owner-crash", L"--guard-loss", L"--hang", L"--user",
+                            L"--emergency", L"--lost-record", L"--guard-lost-record", L"--preflight",
+                            L"--partial"}) {
         const DWORD original = !wcscmp(role, L"--normal") ? 3u : 2u;
         setBits(fixture.hwnd, original);
         run(role, !wcscmp(role, L"--owner-crash") ? 67 : 0);
         waitFor([&] {
             guard::Handle lease(OpenMutexW(SYNCHRONIZE, FALSE, guard::leaseName));
-            return !lease && shown(fixture.hwnd) &&
-                   bits(fixture.hwnd) == (!wcscmp(role, L"--user") ? 0u : original) && fs::is_empty(dir);
+            const DWORD expected = !wcscmp(role, L"--user") ? 0u :
+                                   !wcscmp(role, L"--preflight") ? (original | 1u) : original;
+            return !lease && shown(fixture.hwnd) && bits(fixture.hwnd) == expected && fs::is_empty(dir);
         }, "guard left a hidden bar, settings, lease or journal");
     }
     setBits(fixture.hwnd, 2);
@@ -172,7 +207,7 @@ void verify()
     require(shown(fixture.hwnd) && bits(fixture.hwnd) == 2 && fs::file_size(corrupt) == 6,
             "corrupt record accepted");
     require(fs::remove(corrupt) && fs::remove(dir), "fixture cleanup");
-    std::puts("I8 owned taskbar: immersive/fusion, nested tray, lease, owner crash, guard loss, hang, external edit, emergency, cold recovery and corrupt record passed");
+    std::puts("I8 owned taskbar: immersive/fusion, nested tray, lease, owner crash, guard loss, hang, external edit, preflight race, partial rollback, lost record, emergency, cold recovery and corrupt record passed");
 }
 } // namespace
 

@@ -11,12 +11,15 @@ add_test(NAME e15.p.compare COMMAND Python3::Interpreter -B -X utf8
     "${CMAKE_CURRENT_SOURCE_DIR}/compare.py" --config "$<CONFIG>"
     --matrix "$<TARGET_FILE:vitra_e15_p_matrix>")
 set_tests_properties(e15.p.compare PROPERTIES LABELS "e15;e15.p" RUN_SERIAL TRUE TIMEOUT 240)
-set_tests_properties(e15.p.trace e15.p.matrix e15.p.load e15.p.compare PROPERTIES FIXTURES_SETUP p_measurements)
+add_test(NAME e15.p.widgets COMMAND "$<TARGET_FILE:vitra_e15_i_widgets>" --events)
+set_tests_properties(e15.p.widgets PROPERTIES LABELS "e15;e15.p" RUN_SERIAL TRUE TIMEOUT 45)
+set_tests_properties(e15.p.trace e15.p.matrix e15.p.load e15.p.compare e15.p.widgets
+    PROPERTIES FIXTURES_SETUP p_measurements)
 
 add_test(NAME e15.p.budget COMMAND Python3::Interpreter -B -X utf8
     "${CMAKE_CURRENT_SOURCE_DIR}/test_budget.py")
 add_test(NAME e15.p.report COMMAND Python3::Interpreter -B -X utf8
     "${CMAKE_CURRENT_SOURCE_DIR}/report.py" --config "$<CONFIG>"
-    --perf "$<TARGET_FILE:vitra_perf>")
+    --perf "$<TARGET_FILE:vitra_perf>" --events widget-events.json)
 set_tests_properties(e15.p.budget e15.p.report PROPERTIES LABELS "e15;e15.p" TIMEOUT 90)
 set_tests_properties(e15.p.report PROPERTIES RUN_SERIAL TRUE FIXTURES_REQUIRED p_measurements)

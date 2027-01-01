@@ -147,6 +147,7 @@ jobs:
             Project-Vitra/build/tests/e15/p/trials.csv
             Project-Vitra/build/tests/e15/p/resources.csv
             Project-Vitra/build/tests/e15/p/immersive.csv
+            Project-Vitra/build/tests/e15/p/widget-events.json
           if-no-files-found: error
           retention-days: 14
       - name: Repeat Dock restart, repair, launcher conflicts and presentation recovery

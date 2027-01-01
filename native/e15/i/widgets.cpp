@@ -160,6 +160,19 @@ struct Widgets::Impl final : g::TimeHost {
         if (restore && local(target) && IsWindowVisible(target) && IsWindowEnabled(target)) SetFocus(target);
     }
 
+    // Retracting the Dock retires capture, not the same screen's local
+    // clock controls. No old gesture, popup, frame or wake can cross epochs.
+    void retire()
+    {
+        dismiss(false);
+        for (auto& [id, pane] : panes) {
+            pane->pressed = {};
+            if (pane->hwnd && GetCapture() == pane->hwnd) ReleaseCapture();
+            pane->trace.cancel();
+        }
+        feed.refresh();
+    }
+
     void suspend()
     {
         paused = true;
@@ -299,7 +312,7 @@ LRESULT CALLBACK Widgets::Impl::Pane::procedure(HWND window, UINT msg, WPARAM w,
             break;
         case WM_KEYDOWN:
             if (w == VK_F4 && !(l & (1LL << 30))) {
-                host.dismiss(false);
+                host.retire();
                 if (host.routes.stopCapture) host.routes.stopCapture();
             } else pane->act(pane->view.key(w, GetKeyState(VK_SHIFT) < 0));
             return 0;
@@ -345,7 +358,8 @@ bool Widgets::update(Context ctx, RECT work, unsigned dpi, std::span<const Place
         return suspended;
     }
     if (s.context.screen != ctx.screen || s.context.topology != ctx.topology ||
-        s.context.epoch != ctx.epoch || s.area.dpi != dpi || !EqualRect(&s.area.work, &work)) s.suspend();
+        s.area.dpi != dpi || !EqualRect(&s.area.work, &work)) s.suspend();
+    else if (s.context.epoch != ctx.epoch) s.retire();
     if (!topBar) s.dismiss(false);
     s.context = ctx;
     s.area = {ctx.screen, work, dpi, {}};

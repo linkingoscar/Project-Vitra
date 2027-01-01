@@ -117,9 +117,19 @@ def layer_streams(streams):
         events = [Event(**e) for e in stream["events"]]
         r = intervals(w, events, stream["layer"], stream["kind"],
                       lost=stream.get("lost", 0), stopped=stream.get("stopped", False))
-        require(stream["scene"] in (*SCENES, "hover", "drag", "combo"), "unknown trace")
+        require(stream["scene"] in (*SCENES, "hover", "drag", "combo", "clock-format", "calendar-page"),
+                "unknown trace")
         rows.append(dict(scene=stream["scene"], screen=w.screen, epoch=w.epoch, round=w.round,
                          start_us=w.start_us, end_us=w.end_us, hz=w.hz, **r))
+    widgets = [r for r in rows if r["scene"] in ("clock-format", "calendar-page")]
+    if widgets:
+        expected = {(name, layer, i) for i in (1, 2, 3)
+                    for name, layer in (("clock-format", "clock"), ("calendar-page", "calendar"))}
+        require(len(widgets) == len(expected) and
+                {(r["scene"], r["layer"], r["round"]) for r in widgets} == expected and
+                all(r["kind"] == "submit" and r["events"] == r["samples"] == 32 and
+                    not (r["stale"] or r["invalid"] or r["missing_records"] or r["frame_gaps"]) and
+                    r["hz"] is None for r in widgets), "incomplete widget submissions")
     return rows
 
 
@@ -174,8 +184,11 @@ def summary(report):
                  f"（悬停 {fmt(a['hover_ms'])}、拖动 {fmt(a['drag_ms'])}）· 20 ms 冒烟目标{a['status']}。"
                  f"输入驱动每步等待 8 ms，运行器周期 {fmt(a['target_ms'])} ms，"
                  f"超周期比例 {fmt(a['over_pct'])}%。此观察器缺少玻璃提交与可关联的显示事件。")
-    if not report["streams"]:
+    if not any(s["kind"] == "display" for s in report["streams"]):
         lines.append("五档显示间隔、精确漏刷与输入到显示时延均未测。")
+    if any(s["scene"] in ("clock-format", "calendar-page") for s in report["streams"]):
+        lines.append("时钟切换时制和月历翻页使用自有分层窗口，按 125% 缩放绘制，每轮预热 4 次，"
+                     "再连续输入 32 次。只测提交间隔，无固定刷新率，不能推断显示帧率或档位达标。")
     for r in report["streams"]:
         lines.append(f"- {r['scene']} {r['layer']} {r['kind']} · 第 {r['round']} 轮 · "
                      f"{r['events']} 帧 · P95 {fmt(r['metrics']['p95_ms'])} ms · "
@@ -247,6 +260,7 @@ def main():
         data["d01"] = {k: float(v) for k, v in sample.items()}
     data["comparison"] = json.loads(Path("comparison.json").read_text(encoding="utf-8"))
     extra = json.loads(args.events.read_text(encoding="utf-8")) if args.events else {}
+    require(not args.events or extra.get("streams"), "empty layer trace")
     data["streams"] = layer_streams(extra.get("streams", []))
     md = summary(data)
     Path("performance.json").write_text(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")

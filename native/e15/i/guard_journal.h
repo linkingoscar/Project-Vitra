@@ -57,14 +57,15 @@ public:
         std::memcpy(&s, decoded.data.pbData, sizeof(s));
         if (s.schema != Snapshot{}.schema || !s.generation || !s.explorer || !s.pid ||
             !s.sessionId || s.sessionId != session() || !s.count || s.count > s.bars.size() ||
-            s.original > 3 || s.target > 3 || ((s.original ^ s.target) & ~1u) || s.hide > 1)
+            s.original > 3 || s.target > 3 || ((s.original ^ s.target) & ~1u) || s.hide > 1 ||
+            s.autoArmed > 1 || (!s.hide && s.barsArmed) || (uint64_t(s.barsArmed) >> s.count))
             return Load::Failed;
         for (DWORD i = 0; i < s.count; ++i)
             if (s.bars[i].visible > 1 || !s.bars[i].hwnd) return Load::Failed;
         return Load::Valid;
     }
 
-    bool create(const Snapshot& s) const
+    bool create(const Snapshot& s, const Snapshot* previous = nullptr) const
     {
         if (path.empty()) return false;
         DATA_BLOB src{sizeof(s), reinterpret_cast<BYTE*>(const_cast<Snapshot*>(&s))};
@@ -79,8 +80,11 @@ public:
         const bool synced = WriteFile(file.value, encoded.data.pbData, encoded.data.cbData, &count, nullptr) &&
                             count == encoded.data.cbData && FlushFileBuffers(file.value);
         file.reset();
-        // A stale or competing record must never be overwritten.
-        if (!synced || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        // Only advance the exact record we read back under this session's lease.
+        Snapshot prior{};
+        if (!synced || (previous && (read(prior) != Load::Valid || prior != *previous)) ||
+            !MoveFileExW(temp.c_str(), path.c_str(),
+                         MOVEFILE_WRITE_THROUGH | (previous ? MOVEFILE_REPLACE_EXISTING : 0))) {
             DeleteFileW(temp.c_str());
             return false;
         }
@@ -97,21 +101,35 @@ public:
 
     // At most one writer is alive in a session. Existing taskbar windows
     // are still validated separately. Never restore by PID or HWND alone.
-    bool restore(uint64_t expected = 0) const
+    bool restore(uint64_t expected = 0, const Snapshot* memory = nullptr) const
     {
         Snapshot saved{};
         const auto loaded = read(saved);
-        if (loaded == Load::Missing) return true;
-        if (loaded != Load::Valid || (expected && expected != saved.generation)) return false;
+        if (loaded == Load::Missing) {
+            if (!memory) return !expected;
+            saved = *memory;
+        } else if (loaded != Load::Valid) return false;
+        if (expected && expected != saved.generation) return false;
+        const auto disk = saved;
+        if (memory) {
+            // The live writer may know that a prepared write was cancelled
+            // even if a disk error prevented disarming it. Its copy may
+            // narrow ownership, never authorize a different record.
+            saved.autoArmed &= memory->autoArmed;
+            saved.barsArmed &= memory->barsArmed;
+            if (saved != *memory) return false;
+        }
+        auto retire = [&] { return loaded == Load::Missing || clear(disk); };
+        if (!saved.autoArmed && !saved.barsArmed) return retire();
         Snapshot live{};
         if (!collect(live)) return false;
         // Once Explorer has been recreated, the window changes no longer
         // exist. An old record cannot authorize a write to a new generation.
-        if (live.explorer != saved.explorer || live.pid != saved.pid) return clear(saved);
+        if (live.explorer != saved.explorer || live.pid != saved.pid) return retire();
         bool restored = true;
         if (saved.hide) {
             for (DWORD i = saved.count; i-- > 0;) {
-                if (!saved.bars[i].visible || !validBar(saved, i)) continue;
+                if (!(saved.barsArmed & (1u << i)) || !saved.bars[i].visible || !validBar(saved, i)) continue;
                 DWORD j{};
                 while (j < live.count && live.bars[j].hwnd != saved.bars[i].hwnd) ++j;
                 if (j == live.count || !visible(live, j, true)) restored = false;
@@ -119,14 +137,14 @@ public:
         }
         const auto bits = flags(live);
         if (!bits) return false;
-        if ((saved.target ^ saved.original) & 1) {
+        if (saved.autoArmed && ((saved.target ^ saved.original) & 1)) {
             // A user change to any other Shell bit must survive rollback.
             if (!((*bits ^ saved.target) & 1)) {
                 const auto original = (*bits & ~1u) | (saved.original & 1u);
                 if (flags(live, original) != original) restored = false;
             }
         }
-        return restored && clear(saved);
+        return restored && retire();
     }
 };
 } // namespace vitra::e15::guard

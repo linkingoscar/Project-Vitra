@@ -13,9 +13,12 @@ inline LONG read(volatile LONG& v) { return InterlockedCompareExchange(&v, 0, 0)
 struct Channel {
     uint64_t generation;
     HWND owner;
-    HANDLE process, request, reply, emergency, lease;
+    HANDLE process, request, reply, emergency, lease, restored;
     volatile LONG64 heartbeat;
     volatile LONG sequence, command, receipt, status, abort;
+    // The owner may consume this copy only after the child has exited.
+    Snapshot backup;
+    volatile LONG pending;
 };
 
 inline LONG pack(Mode mode, Issue issue)
@@ -46,7 +49,7 @@ class Writer {
     Channel& bus;
     Journal journal;
     Snapshot saved{};
-    bool active{};
+    bool active{}, reverting{};
     Order requested{Order::Coexist};
     unsigned retries{};
     uint64_t retryAt{}, lastHide{};
@@ -60,13 +63,22 @@ class Writer {
     bool rollback(Issue issue)
     {
         if (active) {
-            if (!journal.restore(bus.generation)) {
+            if (!journal.restore(bus.generation, &saved)) {
+                reverting = true;
                 publish(Mode::Unknown, Issue::RecoveryPending);
                 return false;
             }
-            active = false;
+            active = reverting = false;
+            InterlockedExchange(&bus.pending, 0);
         }
         publish(Mode::Coexist, issue);
+        return true;
+    }
+
+    bool advance(const Snapshot& next)
+    {
+        if (!journal.create(next, &saved)) return false;
+        saved = next;
         return true;
     }
 
@@ -103,10 +115,25 @@ class Writer {
             return false;
         }
         saved = fresh;
+        bus.backup = saved;
+        InterlockedExchange(&bus.pending, 1);
         active = true;
         auto fail = [&] { rollback(Issue::Unconfirmed); return false; };
+#ifdef VITRA_GUARD_FIXTURE
+        if (GetPropW(saved.bars[0].hwnd, L"VitraFixturePreflightChange")) flags(saved, saved.target);
+#endif
         if (expired(bus) || !sameBars(saved) || flags(saved) != saved.original) return fail();
-        if (saved.original != saved.target && flags(saved, saved.target) != saved.target) return fail();
+        if (saved.original != saved.target) {
+            auto next = saved;
+            next.autoArmed = 1;
+            if (!advance(next)) return fail();
+            if (expired(bus) || flags(saved) != saved.original) {
+                saved = fresh;
+                return fail();
+            }
+            bus.backup.autoArmed = 1;
+            if (flags(saved, saved.target) != saved.target) return fail();
+        }
         if (!reveal) {
             const auto until = GetTickCount64() + 450;
             while (!released(saved) && GetTickCount64() < until) Sleep(15);
@@ -114,7 +141,21 @@ class Writer {
         }
         for (DWORD i = 0; i < saved.count; ++i) {
             if (expired(bus) || !validBar(saved, i)) return fail();
-            if (saved.hide && saved.bars[i].visible && !visible(saved, i, false)) return fail();
+            if (saved.hide && saved.bars[i].visible) {
+                const auto previous = saved;
+                auto next = saved;
+                next.barsArmed |= 1u << i;
+                if (!advance(next)) return fail();
+#ifdef VITRA_GUARD_FIXTURE
+                if (GetPropW(saved.bars[i].hwnd, L"VitraFixturePreHideChange")) visible(saved, i, false);
+#endif
+                if (expired(bus) || !validBar(saved, i) || !IsWindowVisible(saved.bars[i].hwnd)) {
+                    saved = previous;
+                    return fail();
+                }
+                bus.backup.barsArmed = saved.barsArmed;
+                if (!visible(saved, i, false)) return fail();
+            }
             if (reveal && saved.bars[i].visible && !visible(saved, i, true)) return fail();
         }
         if (expired(bus) || !sameBars(saved) || flags(saved) != saved.target ||
@@ -147,6 +188,12 @@ public:
 
     void check()
     {
+        if (reverting) {
+            // Once recovery has started, a half-restored bar must never
+            // be hidden again by the ordinary reappearance monitor.
+            rollback(Issue::Unconfirmed);
+            return;
+        }
         if (!active) {
             if (retries && GetTickCount64() >= retryAt) {
                 if (begin() || retries >= 4) retries = 0;
@@ -171,7 +218,7 @@ public:
             if (!validBar(saved, i) || !IsWindowVisible(saved.bars[i].hwnd)) continue;
             if (GetTickCount64() - lastHide > 5000) rehideCount = 0;
             lastHide = GetTickCount64();
-            if (!saved.bars[i].visible || ++rehideCount > 8 || expired(bus) ||
+            if (!(saved.barsArmed & (1u << i)) || ++rehideCount > 8 || expired(bus) ||
                 !visible(saved, i, false)) {
                 rollback(Issue::Unconfirmed);
                 return;
@@ -193,7 +240,7 @@ inline int runGuard(HANDLE mapping)
         !imageIs(process, ownImage()) ||
         !ownerWindow(bus->owner, GetProcessId(process)) || expired(*bus)) return 1;
     DWORD inherited{};
-    for (auto h : {mapping, process, bus->request, bus->reply, bus->lease, bus->emergency})
+    for (auto h : {mapping, process, bus->request, bus->reply, bus->lease, bus->emergency, bus->restored})
         if (!GetHandleInformation(h, &inherited) || !(inherited & HANDLE_FLAG_INHERIT)) return 1;
     HANDLE waits[]{process, bus->emergency, bus->request};
     Writer writer(*bus);
@@ -212,7 +259,10 @@ inline int runGuard(HANDLE mapping)
         } else writer.check();
     }
     for (int attempt = 0; attempt < 3; ++attempt) {
-        if (writer.finish()) return 0;
+        if (writer.finish()) {
+            SetEvent(bus->restored);
+            return 0;
+        }
         Sleep(200);
     }
     return 1;
@@ -225,7 +275,7 @@ inline HANDLE launch(HANDLE mapping, const Channel& s)
     const auto path = ownImage();
     if (path.empty()) return nullptr;
     std::wstring args = L"\"" + path + L"\" --vitra-guard=" + std::to_wstring(UINT_PTR(mapping));
-    HANDLE handles[]{mapping, s.process, s.request, s.reply, s.emergency, s.lease};
+    HANDLE handles[]{mapping, s.process, s.request, s.reply, s.emergency, s.lease, s.restored};
     SIZE_T length{};
     InitializeProcThreadAttributeList(nullptr, 1, 0, &length);
     if (!length) return nullptr;
