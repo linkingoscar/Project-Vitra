@@ -30,6 +30,21 @@
         "blob": "dd07ac40006f33722bd9c6e3b82b53c7bea120a9"
       },
       {
+        "source": "native/core/shell/launchpad_category_rules.h",
+        "copy": "native/modules/atrium/launchpad_category_rules.h",
+        "blob": "2da81d28e934e5418cae3d8d29fca03ae7bb6fd7"
+      },
+      {
+        "source": "native/core/shell/launchpad_categories.cpp",
+        "blob": "4911783009e669b5bde4bc185e5510dac1ec8b05",
+        "adapted": ["native/dock/launcher/categories.h"]
+      },
+      {
+        "source": "native/tests/launchpad_categories.cpp",
+        "blob": "8f83f94e6cd481d47624f73df0e4cc76368435b9",
+        "adapted": ["tests/e13/l/layout.cpp"]
+      },
+      {
         "source": "native/core/ui/folder_stack_layout.h",
         "copy": "native/modules/atrium/folder_stack_layout.h",
         "blob": "775b99de22a41155165b563af242108fdb9dd891"

@@ -13,7 +13,7 @@ namespace vitra::dock::repair {
 
 enum class Status { Intact, Review, Invalid, Ambiguous, Denied, Incomplete };
 enum class Evidence { CurrentShortcut, CachedShortcut, VersionDirectory, UserAppPath, MachineAppPath };
-enum class Coverage { Complete, Truncated, TimedOut, Denied, Failed };
+enum class Coverage { Complete, Truncated, TimedOut, Denied, Failed, Cancelled };
 
 struct Changes {
     bool source, target, args, workdir, model;
@@ -41,10 +41,24 @@ struct CatalogView {
     Coverage coverage{Coverage::Failed};
 };
 
+struct VerifiedCatalog {
+    std::vector<Launch> entries;
+    Coverage coverage{Coverage::Failed};
+};
+
+// On-demand COM worker only. Complete covers eligible .lnk files in both
+// Programs trees with the original link filename or the EXE stem + .lnk.
+// Depth 8, 8192 directory records, 2048 links, 64 parses, 450 ms cooperative.
+// No AppsFolder conversion, arbitrary renamed links, Desktop or disk search.
+VerifiedCatalog verifiedLinks(const Launch& original, const std::atomic<bool>& cancel);
+
 namespace detail {
 namespace fs = std::filesystem;
 using identity::same;
 using Text = std::wstring_view;
+
+VerifiedCatalog verifiedPrograms(const Launch& original, const std::atomic<bool>& cancel,
+                                 const dock::detail::ProgramRoots& roots, ULONGLONG deadline);
 
 inline Changes changes(const Launch& a, const Launch& b)
 {
@@ -99,6 +113,13 @@ inline void finish(Report& out)
     else out.status = Status::Review;
 }
 
+inline bool relatedLink(const Launch& pin, const Launch& item)
+{
+    return absolute(item.source) && !same(item.source, pin.source) &&
+           same(fs::path(item.source).extension().native(), L".lnk") &&
+           same(item.target, pin.target) && (pin.model.empty() || same(pin.model, item.model));
+}
+
 // The approved pin itself is the last known link identity. Unpinning forgets
 // it without a second cache. Never turn a desktop AUMID into an AppsFolder URI.
 inline Report missingLink(const Launch& pin, CatalogView links)
@@ -109,9 +130,7 @@ inline Report missingLink(const Launch& pin, CatalogView links)
     out.coverage = links.coverage;
     if (links.entries.size() > 4096 && out.coverage == Coverage::Complete) out.coverage = Coverage::Truncated;
     for (const auto& item : links.entries.first(std::min<size_t>(4096, links.entries.size()))) {
-        if (!absolute(item.source) || same(item.source, pin.source) ||
-            !same(fs::path(item.source).extension().native(), L".lnk") ||
-            !same(item.target, pin.target) || (!pin.model.empty() && !same(pin.model, item.model))) continue;
+        if (!relatedLink(pin, item)) continue;
         offer(out, item, Evidence::CachedShortcut);
     }
     finish(out);
@@ -167,6 +186,17 @@ inline void failure(Report& out, DWORD code)
 {
     if (code == ERROR_ACCESS_DENIED || code == ERROR_PRIVILEGE_NOT_HELD) out.coverage = Coverage::Denied;
     else if (out.coverage == Coverage::Complete) out.coverage = Coverage::Failed;
+}
+
+// resolveLaunch does not promise a last error. Distinguish inability to
+// read the file from a failed parse without assuming the source is missing.
+inline DWORD readAccess(const fs::path& path)
+{
+    const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                  FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return GetLastError();
+    CloseHandle(file);
+    return ERROR_SUCCESS;
 }
 
 // Check the parents in order before probing a missing pin or scanning siblings.
@@ -297,12 +327,7 @@ inline Report inspect(const Launch& pin, CatalogView links = {})
             if (!link) app->model = pin.model; // Same path-scoped hint as validLaunch.
             return detail::current(pin, *app);
         }
-        // resolveLaunch does not promise a last-error value. Check read access
-        // independently, without guessing that a failed parse means missing.
-        const auto file = CreateFileW(source.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
-                                      FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (file == INVALID_HANDLE_VALUE) detail::failure(out, GetLastError());
-        else CloseHandle(file);
+        if (const auto error = detail::readAccess(source)) detail::failure(out, error);
     } else if (detail::missing(code)) {
         if (link) out = detail::missingLink(pin, links);
         else if (!detail::unsafeHost(pin.target)) {

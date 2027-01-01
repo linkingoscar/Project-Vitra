@@ -1,8 +1,11 @@
-// Inspect our own windows only. Synthetic pinning uses a link-time picker
-// for the test executable. No screenshots, launcher clicks or OS prompts.
+// Inspect our own windows only. Pinning uses a synthetic picker. Repair uses
+// the owned default-No review dialog. No screenshots or launcher clicks.
 #include <windows.h>
 #include <wtsapi32.h>
 #include "bar.h"
+#include "desktop_prompt.h"
+#include "dock_pin_fixture.h"
+#include "shortcut_fixture.h"
 #include "visuals.h"
 #include <wincrypt.h>
 #include <dpapi.h>
@@ -13,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -122,7 +126,7 @@ std::string prefix(const std::filesystem::path& path)
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return {};
-    char bytes[2048]{};
+    char bytes[8192]{};
     DWORD n{};
     const auto ok = ReadFile(file, bytes, sizeof(bytes), &n, nullptr);
     CloseHandle(file);
@@ -165,6 +169,51 @@ bool iconSnapshot(const std::filesystem::path& profile, bool custom)
                          !std::memcmp(output.pbData, expected.data(), output.cbData);
     LocalFree(output.pbData);
     return matches;
+}
+
+void searchSettings(const PROCESS_INFORMATION& child, HWND panel, bool dockPage)
+{
+    using Editor = vitra::MaterialEditor;
+    constexpr auto requested = vitra::dock::Launcher::settingsRequested;
+    const auto pid = child.dwProcessId;
+    send(panel, requested, 0, 0);
+    require(!visible(pid, Editor::className), "empty settings message opened the editor");
+
+    // Live primary Dock, before any icon edit. Optional paging rows are
+    // above Search. No application result receives an activation message.
+    chooseSetting(child, panel, 19);
+    HWND launcher{};
+    waitFor(child.hProcess, [&] {
+        launcher = visible(pid, L"VitraDockLauncher");
+        return launcher && GetWindow(launcher, GW_OWNER) == panel && IsWindowVisible(GetDlgItem(launcher, 103));
+    }, "search launcher did not open");
+    send(GetDlgItem(launcher, 103), BM_CLICK, 0, 0);
+    wchar_t text[64]{};
+    GetWindowTextW(launcher, text, ARRAYSIZE(text));
+    require(std::wstring_view(text) == L"琉境 · 设置", "settings scope not selected");
+    const auto query = GetDlgItem(launcher, 101);
+    send(query, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(dockPage ? L"Dock" : L"材质"));
+    const auto tile = GetDlgItem(launcher, 110);
+    send(tile, WM_GETTEXT, ARRAYSIZE(text), reinterpret_cast<LPARAM>(text));
+    require(IsWindowVisible(tile) && !IsWindowVisible(GetDlgItem(launcher, 111)) &&
+            std::wstring_view(text) == (dockPage ? L"琉境 · Dock 设置" : L"琉境 · 材质设置"),
+            "settings result is not unique");
+    require(PostMessageW(query, WM_KEYDOWN, VK_RETURN, 0) != FALSE, "queue settings result");
+    HWND editor{};
+    waitFor(child.hProcess, [&] {
+        editor = visible(pid, Editor::className);
+        return !IsWindowVisible(launcher) && editor && GetWindow(editor, GW_OWNER) == panel &&
+               IsWindowVisible(GetDlgItem(editor, dockPage ? Editor::IconSize : Editor::Transparency)) &&
+               !IsWindowVisible(GetDlgItem(editor, dockPage ? Editor::Transparency : Editor::IconSize));
+    }, "settings request opened the wrong page");
+    excluded(editor);
+    require(PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0) != FALSE, "queue editor cancellation");
+    waitFor(child.hProcess, [&] { return !IsWindow(editor); }, "editor was not dismissed");
+    send(panel, requested, 0, 0);
+    require(!visible(pid, Editor::className) && visible(pid, L"VitraDockSurface") &&
+            reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == 1u,
+            "settings replay opened the editor or changed consent");
+    std::puts(dockPage ? "Search opened Dock settings" : "Search opened material settings");
 }
 
 void editSyntheticIcon(const PROCESS_INFORMATION& child, HWND panel, const std::filesystem::path& profile,
@@ -421,7 +470,10 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
 
     // Verify the complete UI -> Rust edit -> atomic commit path in this
     // child's private profile. Never click a launcher as part of this test.
-    if (synthetic) editSyntheticIcon(child, panel, profile, restart, original);
+    if (synthetic) {
+        searchSettings(child, panel, restart);
+        editSyntheticIcon(child, panel, profile, restart, original);
+    }
     const auto order = profile / L"Vitra" / L"dock-v1.txt";
     if (!restart && bar.right - bar.left >= MulDiv(216, height, 80)) {
         require(!std::filesystem::exists(order), "wrote settings without an edit");
@@ -486,18 +538,24 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
             GetExitCodeProcess(child.hProcess, &code) && code == 0, "unclean Dock exit");
 }
 
-void instance(const wchar_t* path, bool synthetic, const std::filesystem::path& profile,
-              bool restart, std::string& original)
+template<class Exercise>
+void withInstance(const wchar_t* path, bool solid, Exercise test, bool normalShow = false)
 {
     std::wstring command = L"\"" + std::wstring(path) + L"\"";
-    if (!synthetic) command += L" --solid";
+    if (solid) command += L" --solid";
     STARTUPINFOW startup{sizeof(STARTUPINFOW)};
+    if (normalShow) {
+        // The runner may hide a GUI process's first ShowWindow. The Dock
+        // layers use SetWindowPos, so the first show can be the modal.
+        startup.dwFlags = STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_SHOWNORMAL;
+    }
     PROCESS_INFORMATION child{};
     require(CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
                            &startup, &child) != FALSE, "Dock startup failed");
     CloseHandle(child.hThread);
     try {
-        exercise(child, synthetic, profile, restart, original);
+        test(child);
     } catch (...) {
         if (WaitForSingleObject(child.hProcess, 0) == WAIT_TIMEOUT) {
             TerminateProcess(child.hProcess, 1);
@@ -507,6 +565,248 @@ void instance(const wchar_t* path, bool synthetic, const std::filesystem::path& 
         throw;
     }
     CloseHandle(child.hProcess);
+}
+
+// Read only the static text of our child's own, default-No repair dialog.
+// Never find a confirmation by title alone or send desktop-wide keystrokes.
+HWND reviewDialog(const PROCESS_INFORMATION& child, HWND panel, bool second,
+                  const std::wstring& oldField, const std::wstring& newField)
+{
+    RemovePropW(panel, L"TestBindingStep");
+    require(PostMessageW(panel, WM_KEYDOWN, VK_HOME, 0) &&
+            (!second || PostMessageW(panel, WM_KEYDOWN, VK_RIGHT, 0)) &&
+            PostMessageW(panel, WM_KEYDOWN, VK_APPS, 0), "repair context menu");
+    HWND menu{};
+    waitFor(child.hProcess, [&] {
+        menu = visible(child.dwProcessId, L"VitraDockMenu");
+        return readyMenu(menu, panel);
+    }, "repair menu never took capture");
+    // Custom pins without an icon override end with Repair, Icon, Unpin.
+    for (auto key : {VK_END, VK_UP, VK_UP, VK_RETURN})
+        require(PostMessageW(menu, WM_KEYDOWN, key, 0) != FALSE, "queue repair choice");
+    HWND dialog{};
+    unsigned stage{};
+    const auto shown = [&] {
+        // This fixture owns the COM apartment that created the shortcut.
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        // Other owned windows (notably the icon layer) may precede the
+        // modal in Z order. Check every candidate on the panel's UI thread.
+        struct Search { HWND owner, found; unsigned& seen; } search{panel, nullptr, stage};
+        EnumThreadWindows(GetWindowThreadProcessId(panel, nullptr), [](HWND window, LPARAM data) -> BOOL {
+            auto& s = *reinterpret_cast<Search*>(data);
+            wchar_t type[64]{};
+            GetClassNameW(window, type, ARRAYSIZE(type));
+            if (std::wstring_view(type) != L"#32770" && GetClassLongPtrW(window, GCW_ATOM) != 32770) return TRUE;
+            s.seen |= 1;
+            if (GetWindow(window, GW_OWNER) != s.owner) return TRUE;
+            s.seen |= 2;
+            wchar_t title[128]{};
+            GetWindowTextW(window, title, ARRAYSIZE(title));
+            if (std::wstring_view(title) != L"琉境 · 修复启动绑定") return TRUE;
+            s.seen |= 4;
+            if (!GetDlgItem(window, IDYES) || !GetDlgItem(window, IDNO)) return TRUE;
+            s.seen |= 8;
+            s.found = window;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&search));
+        dialog = search.found;
+        DWORD pid{};
+        if (!dialog || !GetWindowThreadProcessId(dialog, &pid) || pid != child.dwProcessId) return false;
+        return IsWindowVisible(dialog) != FALSE;
+    };
+    try { waitFor(child.hProcess, shown, "missing repair review"); }
+    catch (...) {
+        std::fprintf(stderr, "Dock repair: step=%zu popup=%u second=%d\n",
+                     size_t(GetPropW(panel, L"TestBindingStep")), stage, int(second));
+        EnumThreadWindows(GetWindowThreadProcessId(panel, nullptr), [](HWND window, LPARAM data) -> BOOL {
+            if (IsWindowVisible(window) || GetClassLongPtrW(window, GCW_ATOM) == 32770)
+                std::fprintf(stderr, "Fixture window: atom=%u owner=%d enabled=%d yes=%d no=%d\n",
+                    unsigned(GetClassLongPtrW(window, GCW_ATOM)),
+                    int(GetWindow(window, GW_OWNER) == reinterpret_cast<HWND>(data)),
+                    int(IsWindowEnabled(window)), int(GetDlgItem(window, IDYES) != nullptr),
+                    int(GetDlgItem(window, IDNO) != nullptr));
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(panel));
+        throw;
+    }
+    DWORD_PTR button{};
+    require(SendMessageTimeoutW(dialog, DM_GETDEFID, 0, 0, SMTO_ABORTIFHUNG, 2000, &button) &&
+            HIWORD(button) == DC_HASDEFID && LOWORD(button) == IDNO, "unsafe repair default");
+    HWND label{};
+    while ((label = FindWindowExW(dialog, label, L"Static", nullptr))) {
+        wchar_t text[4096]{};
+        DWORD_PTR length{};
+        if (!SendMessageTimeoutW(label, WM_GETTEXT, ARRAYSIZE(text), reinterpret_cast<LPARAM>(text),
+                                 SMTO_ABORTIFHUNG, 2000, &length) || !length) continue;
+        const std::wstring_view review(text);
+        const auto split = review.find(L"新绑定（");
+        if (split != review.npos && review.substr(0, split).find(oldField) != review.npos &&
+            review.substr(split).find(newField) != review.npos) return dialog;
+    }
+    throw std::runtime_error("repair did not show old and new launch fields");
+}
+
+void repairScenario(const wchar_t* executable)
+{
+    namespace fs = std::filesystem;
+    using vitra::BindingOutcome;
+    using vitra::dock::Launch;
+    require(fs::path(executable).filename() == L"VitraDockSynthetic.exe", "expected synthetic Dock");
+    require(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "fixture COM");
+    struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
+    const auto tag = L"VitraRepair-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                     std::to_wstring(GetTickCount64());
+    const auto sandbox = fs::canonical(fs::current_path());
+    const auto root = sandbox / tag;
+    const auto dir = root / L"Vitra";
+    const auto profile = dir / L"dock-v1.txt";
+    require(fs::create_directory(root) && fs::create_directory(dir) &&
+            SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()), "isolate repair directory");
+    const auto signal = L"Local\\" + tag;
+    struct Guard {
+        HANDLE value;
+        ~Guard() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+    } guard{CreateEventW(nullptr, TRUE, FALSE, signal.c_str())};
+    require(guard.value && GetLastError() != ERROR_ALREADY_EXISTS &&
+            SetEnvironmentVariableW(L"VITRA_TEST_REPAIR_EVENT", signal.c_str()), "repair sentinel");
+    wchar_t self[1024]{};
+    const auto n = GetModuleFileNameW(nullptr, self, ARRAYSIZE(self));
+    require(n && n < ARRAYSIZE(self), "controller path");
+    const auto link = root / L"工作.lnk";
+    const auto target = root / L"LinkTarget.exe";
+    const auto old = root / L"app-1.9" / L"Editor.exe";
+    const auto next = root / L"app-1.10" / L"Editor.exe";
+    require(fs::create_directory(old.parent_path()) && fs::create_directory(next.parent_path()) &&
+            fs::copy_file(self, target) && fs::copy_file(self, old) && fs::copy_file(self, next),
+            "prepare private executable fixtures");
+    const auto writeLink = [&](const wchar_t* args) {
+        dock_fixture::shortcut(link, root, target.native(), args);
+    };
+    const auto resolved = [](const fs::path& path) {
+        auto app = vitra::dock::resolveLaunch(path.native());
+        require(app.has_value(), "resolve private fixture");
+        return *app;
+    };
+    const auto record = [](const Launch& shortcut, const Launch& editor) {
+        const auto encode = [](std::string& body, const Launch& app) {
+            for (const auto* field : {&app.label, &app.source, &app.target, &app.args, &app.workdir, &app.model}) {
+                const auto utf8 = fs::path(*field).u8string();
+                body.append(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+                body.push_back('\0');
+            }
+        };
+        std::string body("16\0", 3);
+        encode(body, shortcut);
+        body.append("17\0", 3);
+        encode(body, editor);
+        body.append("4\0", 2);
+        return body;
+    };
+    writeLink(L"--profile=Work");
+    const auto initial = resolved(link), prior = resolved(old), upgraded = resolved(next);
+    const auto original = record(initial, prior);
+    const auto cipher = dock_fixture::profileData(original);
+    {
+        std::ofstream file(profile, std::ios::binary);
+        file.write(cipher.data(), std::streamsize(cipher.size()));
+        file.close();
+        require(file.good(), "seed encrypted pins");
+    }
+    writeLink(L"--profile=work");
+    const auto revised = resolved(link);
+    require(fs::remove(old), "simulate application upgrade");
+    const auto stored = [&] { return dock_fixture::profileData(prefix(profile), false); };
+
+    for (const bool restart : {false, true}) {
+        withInstance(executable, true, [&](const PROCESS_INFORMATION& child) {
+            HWND panel{};
+            waitFor(child.hProcess, [&] {
+                panel = visible(child.dwProcessId, L"VitraDockPanel");
+                return panel && visible(child.dwProcessId, L"VitraDockArt") && GetPropW(panel, L"TestCyclePin");
+            }, "repair profile not loaded");
+            require(SetPropW(panel, L"TestBindingTrace", panel) != FALSE, "enable binding observer");
+            const auto waitOutcome = [&](BindingOutcome expected) {
+                waitFor(child.hProcess, [&] { return GetPropW(panel, L"TestBindingOutcome") != nullptr; },
+                        "repair action did not settle");
+                require(reinterpret_cast<UINT_PTR>(RemovePropW(panel, L"TestBindingOutcome")) == UINT_PTR(expected),
+                        "unexpected repair outcome");
+                std::printf("Dock repair: outcome %u\n", unsigned(expected));
+                require(WaitForSingleObject(guard.value, 0) == WAIT_TIMEOUT, "repair started an executable");
+            };
+            const auto answer = [&](HWND prompt, int button, BindingOutcome expected) {
+                require(PostMessageW(GetDlgItem(prompt, button), BM_CLICK, 0, 0) != FALSE, "review answer");
+                waitOutcome(expected);
+            };
+            const auto review = [&] {
+                return reviewDialog(child, panel, false, L"--profile=Work", L"--profile=work");
+            };
+            if (!restart) {
+                answer(review(), IDNO, BindingOutcome::Cancelled);
+                require(prefix(profile) == cipher, "cancellation rewrote the profile");
+                auto prompt = review();
+                writeLink(L"--profile=Changed");
+                answer(prompt, IDYES, BindingOutcome::Stale);
+                require(prefix(profile) == cipher, "late target change was committed");
+                writeLink(L"--profile=work");
+                {
+                    Guard lock{CreateFileW((dir / L"dock-v1.txt.lock").c_str(), GENERIC_READ, 0, nullptr,
+                                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)};
+                    require(lock.value != INVALID_HANDLE_VALUE, "hold profile lock");
+                    answer(review(), IDYES, BindingOutcome::Failed);
+                    require(prefix(profile) == cipher, "failed repair modified old file");
+                }
+                answer(review(), IDYES, BindingOutcome::Saved);
+                require(stored() == record(revised, prior), "case-only args or pin order lost");
+                // Queue the keys behind the binding publication and relayout.
+                // As with the repair action, do not interleave cross-thread
+                // synchronous sends with an active SetWindowPos or menu show.
+                RemovePropW(panel, L"TestBindingStep");
+                queueSettings(panel);
+                HWND menu{};
+                waitFor(child.hProcess, [&] {
+                    menu = visible(child.dwProcessId, L"VitraDockMenu");
+                    return readyMenu(menu, panel);
+                }, "missing settings menu for binding undo");
+                require(PostMessageW(menu, WM_KEYDOWN, VK_END, 0) != FALSE, "queue End");
+                for (int i = 0; i < 14; ++i)
+                    require(PostMessageW(menu, WM_KEYDOWN, VK_UP, 0) != FALSE, "queue undo row");
+                require(PostMessageW(menu, WM_KEYDOWN, VK_RETURN, 0) != FALSE, "queue undo");
+                waitFor(child.hProcess, [&] { return GetPropW(panel, L"TestBindingStep") != nullptr; },
+                        "undo menu did not dispatch");
+                const auto command = UINT_PTR(GetPropW(panel, L"TestBindingStep"));
+                std::printf("Dock repair: undo dispatch %zu\n", size_t(command));
+                require(command == UINT_PTR(BindingOutcome::Undo), "binding undo not selected or busy");
+                waitOutcome(BindingOutcome::Saved);
+                require(stored() == original, "binding undo changed another pin");
+                answer(review(), IDYES, BindingOutcome::Saved);
+                answer(reviewDialog(child, panel, true, old.native(), next.native()), IDYES, BindingOutcome::Saved);
+                require(stored() == record(revised, upgraded), "numeric upgrade or order changed");
+                std::puts("Dock repair: actual menu, cancel, late change, busy writer, retry, undo and upgrade passed");
+            } else {
+                require(stored() == record(revised, upgraded), "repair did not survive restart");
+                writeLink(L"--profile=AfterRestart");
+                answer(reviewDialog(child, panel, false, L"--profile=work", L"--profile=AfterRestart"),
+                       IDNO, BindingOutcome::Cancelled);
+                require(stored() == record(revised, upgraded), "reloaded binding replaced on cancel");
+            }
+            require(!GetPropW(panel, L"TestConsentRequests"), "binding change requested capture");
+            require(PostMessageW(panel, WM_CLOSE, 0, 0) != FALSE, "close repair fixture");
+            DWORD status{};
+            require(WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0 &&
+                    GetExitCodeProcess(child.hProcess, &status) && !status, "repair child failed to exit");
+        }, true);
+    }
+    require(WaitForSingleObject(guard.value, 0) == WAIT_TIMEOUT, "repair launched a test target");
+    std::puts("Dock repair: restart readback, pin order, no launch and no capture passed");
+    // Both synthetic processes have exited. Include all their profile locks
+    // and backups, but never follow a redirected fixture root.
+    require(root.parent_path() == sandbox && root.filename() == tag && fs::canonical(root) == root &&
+            !(GetFileAttributesW(root.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT), "unexpected repair root");
+    require(fs::remove_all(root) != 0 && !fs::exists(root), "repair fixture cleanup failed");
 }
 
 void run(const wchar_t* path, bool synthetic)
@@ -525,9 +825,9 @@ void run(const wchar_t* path, bool synthetic)
         require(SetEnvironmentVariableW(L"VITRA_TEST_ICON_FIXTURE", L"1") != FALSE, "opt into icon fixture");
     }
     std::string original;
-    instance(path, synthetic, profile, false, original);
+    withInstance(path, !synthetic, [&](const auto& child) { exercise(child, synthetic, profile, false, original); });
     if (synthetic) {
-        instance(path, true, profile, true, original);
+        withInstance(path, false, [&](const auto& child) { exercise(child, true, profile, true, original); });
         std::puts("Synthetic Dock pin, protected profile, restart, unpin and order recovery passed");
     }
     const auto settings = profile / L"Vitra";
@@ -550,17 +850,32 @@ void run(const wchar_t* path, bool synthetic)
 
 int wmain(int argc, wchar_t** argv)
 {
+    // Both fixture executables are copies of this controller. An accidental
+    // launch signals the parent, then exits before any other action.
+    wchar_t event[128]{};
+    const auto count = GetEnvironmentVariableW(L"VITRA_TEST_REPAIR_EVENT", event, ARRAYSIZE(event));
+    if (count && count < ARRAYSIZE(event) && std::wstring_view(event).starts_with(L"Local\\VitraRepair-")) {
+        if (HANDLE trigger = OpenEventW(EVENT_MODIFY_STATE, FALSE, event)) {
+            SetEvent(trigger);
+            CloseHandle(trigger);
+        }
+        return 3;
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc != 3) return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
+        if (std::wstring_view(argv[1]) == L"--repair") {
+            repairScenario(argv[2]);
+            return 0;
+        }
         run(argv[1], false);
         std::puts("Solid Dock placement, hover input, menu and shutdown passed");
         run(argv[2], true);
         std::puts("Synthetic Dock glass, overlay, menu and shutdown passed");
         return 0;
-    } catch (const std::filesystem::filesystem_error&) {
-        std::fputs("Dock window: could not prepare test profile\n", stderr);
+    } catch (const std::filesystem::filesystem_error& e) {
+        std::fprintf(stderr, "Dock window: private filesystem operation failed (%d)\n", e.code().value());
         return 1;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "Dock window: %s\n", e.what());

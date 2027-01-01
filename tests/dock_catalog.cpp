@@ -363,6 +363,8 @@ void run()
                   resolved.token == right->token;
         return false;
     }) && checked && IsIconic(b), "cancelled activation reached the minimized window");
+    require(!catalog.activate(right->token, {}, a) && IsIconic(b),
+            "mismatched preview receiver restored a window");
     const auto icons = catalog.iconSources(left->app);
     require(icons.size() == 2 && icons[0].token < icons[1].token, "missing or unordered icon sources");
     for (const auto& candidate : icons)

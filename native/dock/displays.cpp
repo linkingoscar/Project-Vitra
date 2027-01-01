@@ -557,7 +557,10 @@ Displays::Report Displays::poll(bool localStopped, bool allowStart)
             if (!child.process) retry();
         }
         ++it;
-        bool ready = child.process && !child.closingAt && read(child.channel->state->ready);
+        // A satellite can observe loss before the coordinator's next scan.
+        // Its old receipt must not cover a replug while it still owns the mutex.
+        const bool ready = child.process && !child.closingAt && read(child.channel->state->ready) &&
+                           !read(child.channel->state->detached);
         if (ready && now >= child.started + 15000) child.attempts = 0;
         if (child.process && !ready && !child.closingAt && now >= child.started + 12000) {
             // A slow or blocked child must really exit before retrying.
@@ -594,6 +597,8 @@ std::wstring Displays::Report::text() const
 Displays::~Displays()
 {
     for (auto& [_, child] : running) stop(*child);
+    if (!parent && input && generation && UINT_PTR(GetPropW(input, group)) == generation)
+        RemovePropW(input, group);
     if (instance) CloseHandle(instance);
     if (ownerProcess) CloseHandle(ownerProcess);
 }

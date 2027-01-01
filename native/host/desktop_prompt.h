@@ -11,6 +11,36 @@ CaptureGrant confirmCapture(HWND input);
 std::wstring pickProgram(HWND input, bool icon = false);
 bool confirmIcon(HWND input, HICON image, const std::wstring& name, const std::wstring& path);
 bool confirmPin(HWND input, const std::wstring& review);
+// The repair fixture drives the same default-No dialog as the product.
+inline constexpr UINT showBinding = WM_APP + 76;
+inline bool reviewBinding(HWND input, const std::wstring& review, const wchar_t* title)
+{
+    // The dialog's modal pump receives this after initialization, even if
+    // the owner is busy enough to starve idle-show and timer messages.
+    PostMessageW(input, showBinding, 0, 0);
+    return MessageBoxW(input, review.c_str(), title,
+                       MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES;
+}
+
+inline void revealBinding(HWND input)
+{
+    if (IsWindowEnabled(input)) return;
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND box, LPARAM owner) -> BOOL {
+        if (GetWindow(box, GW_OWNER) != reinterpret_cast<HWND>(owner) ||
+            GetClassLongPtrW(box, GCW_ATOM) != 32770 || !GetDlgItem(box, IDYES) || !GetDlgItem(box, IDNO))
+            return TRUE;
+        wchar_t caption[128]{};
+        GetWindowTextW(box, caption, ARRAYSIZE(caption));
+        if (lstrcmpW(caption, L"琉境 · 修复启动绑定") && lstrcmpW(caption, L"固定到 Vitra Dock")) return TRUE;
+        if (!IsWindowVisible(box) && LOWORD(SendMessageW(box, DM_GETDEFID, 0, 0)) == IDNO)
+            ShowWindow(box, SW_SHOWNORMAL);
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(input));
+}
+enum class BindingOutcome : UINT_PTR {
+    Cancelled = 1, Stale, Saved, Failed, Selected, Checking, Reviewing, Choosing, Undo, Busy, Other
+};
+void observeBinding(HWND input, BindingOutcome outcome);
 // Synthetic tests can exercise edge reveal without moving the system cursor.
 bool dockPointer(HWND input, POINT& point);
 bool scriptedDockMotion(HWND input);

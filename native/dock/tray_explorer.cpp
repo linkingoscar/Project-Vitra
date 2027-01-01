@@ -1,6 +1,7 @@
 // On-demand, read-only enumeration of Explorer's visible notification area.
 // Never inspect the desktop tree, overflow flyout or other processes' controls.
 #include "tray_organizer.h"
+#include "reliability/tray_resolution.h"
 
 #include <ole2.h>
 #include <UIAutomation.h>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <optional>
 #include <cstring>
+#include <string_view>
 
 #pragma comment(lib, "crypt32.lib")
 
@@ -91,46 +93,65 @@ uint64_t preferenceKey(Element* element, const std::wstring& label)
     return key;
 }
 
-bool inspect(Element* element, const TrayIdentity& area, TrayButton& button,
+enum class Item { Usable, Skip, Stale, Failed };
+
+Item failed(HRESULT hr)
+{
+    return hr == UIA_E_ELEMENTNOTAVAILABLE ? Item::Stale : Item::Failed;
+}
+
+Item inspect(Element* element, const TrayIdentity& area, TrayButton& button,
              ComPtr<IUIAutomationInvokePattern>& invoke)
 {
-    BOOL enabled{};
+    int pid{};
+    BOOL enabled{}, offscreen{};
     RECT bounds{}, allowed{}, clipped{};
     CONTROLTYPEID kind{};
-    if (!explorerElement(element, area.pid) || FAILED(element->get_CurrentControlType(&kind)) ||
-        kind != UIA_ButtonControlTypeId || FAILED(element->get_CurrentIsEnabled(&enabled)) || !enabled ||
-        FAILED(element->get_CurrentBoundingRectangle(&bounds)) || !GetWindowRect(area.area, &allowed) ||
-        !IntersectRect(&clipped, &bounds, &allowed) || !EqualRect(&clipped, &bounds) ||
-        !MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) ||
-        FAILED(element->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(invoke.GetAddressOf()))) ||
-        !invoke) return false;
+    HRESULT hr{};
+    if (!element) return Item::Failed;
+    if (FAILED(hr = element->get_CurrentProcessId(&pid))) return failed(hr);
+    if (DWORD(pid) != area.pid) return Item::Skip;
+    if (FAILED(hr = element->get_CurrentIsOffscreen(&offscreen))) return failed(hr);
+    if (offscreen) return Item::Skip;
+    if (FAILED(hr = element->get_CurrentControlType(&kind))) return failed(hr);
+    if (kind != UIA_ButtonControlTypeId) return Item::Skip;
+    if (FAILED(hr = element->get_CurrentIsEnabled(&enabled))) return failed(hr);
+    if (!enabled) return Item::Skip;
+    if (FAILED(hr = element->get_CurrentBoundingRectangle(&bounds))) return failed(hr);
+    if (!GetWindowRect(area.area, &allowed)) return Item::Stale;
+    if (!IntersectRect(&clipped, &bounds, &allowed) || !EqualRect(&clipped, &bounds) ||
+        !MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL)) return Item::Skip;
+    hr = element->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(invoke.GetAddressOf()));
+    if (hr == UIA_E_NOTSUPPORTED || hr == E_NOINTERFACE) return Item::Skip;
+    if (FAILED(hr)) return failed(hr);
+    if (!invoke) return Item::Skip;
     Runtime runtime;
     LONG lo{}, hi{};
-    if (FAILED(element->GetRuntimeId(&runtime.value)) || !runtime.value ||
-        SafeArrayGetDim(runtime.value) != 1 || SafeArrayGetElemsize(runtime.value) != sizeof(int) ||
+    if (FAILED(hr = element->GetRuntimeId(&runtime.value))) return failed(hr);
+    if (!runtime.value || SafeArrayGetDim(runtime.value) != 1 || SafeArrayGetElemsize(runtime.value) != sizeof(int) ||
         FAILED(SafeArrayGetLBound(runtime.value, 1, &lo)) || lo != 0 ||
-        FAILED(SafeArrayGetUBound(runtime.value, 1, &hi)) || hi < 0 || hi >= 32) return false;
+        FAILED(SafeArrayGetUBound(runtime.value, 1, &hi)) || hi < 0 || hi >= 32) return Item::Stale;
     button.key = area;
     for (LONG i = 0; i <= hi; ++i) {
         int part{};
-        if (FAILED(SafeArrayGetElement(runtime.value, &i, &part))) return false;
+        if (FAILED(SafeArrayGetElement(runtime.value, &i, &part))) return Item::Failed;
         button.key.runtime.push_back(part);
     }
     // Read a name only after validating scope, visibility and invoke support.
     Name name;
-    if (FAILED(element->get_CurrentName(&name.value))) return false;
+    if (FAILED(hr = element->get_CurrentName(&name.value))) return failed(hr);
     const auto n = SysStringLen(name.value);
-    if (!n || n > 128) return false;
-    button.label.assign(name.value, n);
-    for (const auto ch : button.label)
+    if (!n || n > 128) return Item::Stale;
+    for (const auto ch : std::wstring_view(name.value, n))
         if (ch < 0x20 || ch == 0x7f || (ch >= 0x2028 && ch <= 0x202e) ||
-            (ch >= 0x2066 && ch <= 0x2069)) return false;
+            (ch >= 0x2066 && ch <= 0x2069)) return Item::Stale;
+    button.label.assign(name.value, n);
     button.preference = preferenceKey(element, button.label);
-    return true;
+    return Item::Usable;
 }
 }
 
-std::vector<TrayButton> explorerTray(HWND owner, const std::atomic_bool& cancelled, const TrayButton* target)
+TrayResult queryExplorerTray(HWND owner, const std::atomic_bool& cancelled, const TrayButton* target)
 {
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return {};
     struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
@@ -139,10 +160,14 @@ std::vector<TrayButton> explorerTray(HWND owner, const std::atomic_bool& cancell
         return !cancelled && GetTickCount64() < deadline && owned(owner, GetCurrentProcessId()) &&
                !IsIconic(owner);
     };
-    if (!valid()) return {};
+    const auto interrupted = [&] {
+        return TrayResult{cancelled ? TrayStatus::Cancelled : TrayStatus::ReadFailed};
+    };
+    if (!valid()) return interrupted();
     const auto area = notificationArea();
-    if (!area || (target && (target->key.area != area->area || target->key.pid != area->pid ||
-                             target->key.started != area->started))) return {};
+    if (!area) return {target ? TrayStatus::Stale : TrayStatus::ReadFailed};
+    if (target && tray_resolution::session(target->key) != tray_resolution::session(*area))
+        return {TrayStatus::Stale};
     ComPtr<IUIAutomation2> automation;
     ComPtr<Element> root;
     ComPtr<IUIAutomationCondition> buttons;
@@ -157,27 +182,43 @@ std::vector<TrayButton> explorerTray(HWND owner, const std::atomic_bool& cancell
         FAILED(automation->ElementFromHandle(area->area, &root)) || !explorerElement(root.Get(), area->pid) ||
         FAILED(automation->CreatePropertyCondition(UIA_ControlTypePropertyId, type, &buttons)) || !buttons ||
         !valid() || FAILED(root->FindAll(TreeScope_Descendants, buttons.Get(), &array)) || !array ||
-        FAILED(array->get_Length(&count)) || count < 1 || count > VG_TRAY_LIMIT) return {};
+        FAILED(array->get_Length(&count)) || count < 0 || count > VG_TRAY_LIMIT) return {};
 
     std::vector<TrayButton> result;
     ComPtr<Element> selected;
-    for (int i = 0; i < count && valid(); ++i) {
+    for (int i = 0; i < count; ++i) {
+        if (!valid()) return interrupted();
         ComPtr<Element> item;
         ComPtr<IUIAutomationInvokePattern> invoke;
-        TrayButton button;
-        if (FAILED(array->GetElement(i, &item)) || !inspect(item.Get(), *area, button, invoke)) continue;
-        if (!button.uniqueIn(result)) return {}; // Ambiguous runtime identity.
-        if (target && button.matchesInvocation(*target)) selected = item;
+        TrayButton button{*area};
+        const auto hr = array->GetElement(i, &item);
+        const auto state = FAILED(hr) ? failed(hr) : inspect(item.Get(), *area, button, invoke);
+        if (state == Item::Skip) continue;
+        if (state == Item::Failed) return {}; // Never authorize a partial scan.
+        if (state == Item::Usable && target && button.matchesInvocation(*target)) selected = item;
         result.push_back(std::move(button));
     }
-    if (!valid() || notificationArea() != area) return {};
-    if (!target) return result;
+    if (notificationArea() != area) return {TrayStatus::Stale};
+    if (!valid()) return interrupted();
+    if (!target) return {result.empty() ? TrayStatus::Empty : TrayStatus::Ready, std::move(result)};
+    const auto match = tray_resolution::Scan(result).resolve(*target, *area);
+    if (match.status != TrayStatus::Ready) return {match.status};
     // Do not cache a COM pointer across menu visits or retry a failed Invoke.
     TrayButton fresh;
     ComPtr<IUIAutomationInvokePattern> invoke;
-    if (selected && inspect(selected.Get(), *area, fresh, invoke) && fresh.matchesInvocation(*target) &&
-        notificationArea() == area && valid()) invoke->Invoke();
-    return {};
+    if (!selected) return {TrayStatus::Stale};
+    const auto state = inspect(selected.Get(), *area, fresh, invoke);
+    if (state == Item::Failed) return {};
+    if (state != Item::Usable || !fresh.matchesInvocation(*target) || notificationArea() != area)
+        return {TrayStatus::Stale};
+    if (!valid()) return interrupted();
+    return {SUCCEEDED(invoke->Invoke()) ? TrayStatus::Invoked : TrayStatus::InvokeFailed};
+}
+
+std::vector<TrayButton> explorerTray(HWND owner, const std::atomic_bool& cancelled, const TrayButton* target)
+{
+    unsigned ambiguous{}, stale{};
+    return tray_resolution::usable(queryExplorerTray(owner, cancelled, target), ambiguous, stale).items;
 }
 
 } // namespace vitra::dock

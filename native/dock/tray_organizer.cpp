@@ -1,4 +1,5 @@
 #include "tray_organizer.h"
+#include "reliability/tray_resolution.h"
 
 #include <shellapi.h>
 #include <algorithm>
@@ -28,7 +29,7 @@ extern "C" void __cdecl vg_register_tray_preferences(VgTrayPreferences callback)
 namespace vitra::dock {
 namespace {
 constexpr auto promoted = VG_TRAY_PROMOTED;
-enum Command : uint32_t { Manage = 1, Expand, Read, Waiting, Settings, Details, Toggle, Up, Down, Invoke, Back };
+enum Command : uint32_t { Manage = 1, Expand, Read, Waiting, Settings, Details, Toggle, Up, Down, Invoke, Back, Notice };
 constexpr struct { const wchar_t* label; Action action; } defaults[] = {
     {L"清透玻璃", Action::Clear}, {L"磨砂玻璃", Action::Frost}, {L"纯色 · 停止采集", Action::Pause},
     {L"聚焦 Dock", Action::Focus}, {L"固定应用…", Action::Apps}, {L"Windows 任务栏设置", Action::Tray},
@@ -44,17 +45,28 @@ bool arrange(std::vector<uint32_t>& entries, uint32_t id = 0, uint32_t edit = VG
 
 struct TrayOrganizer::Job {
     std::atomic_bool cancelled{}, done{};
-    std::vector<TrayButton> result;
+    TrayResult result;
     uint32_t ticket{};
     bool invoking{};
 };
 
 TrayOrganizer::TrayOrganizer(TrayProbe read) : probe(read)
 {
+    if (read == explorerTray) query = queryExplorerTray;
     for (uint32_t id = 1; id <= std::size(defaults); ++id)
         shortcuts.push_back(id <= 3 ? id | promoted : id);
     preferences(false);
     arrange(shortcuts);
+}
+
+TrayOrganizer::TrayOrganizer(TrayQuery read) : TrayOrganizer(TrayProbe{})
+{
+    query = read;
+}
+
+bool TrayOrganizer::isNotice(const Row& row)
+{
+    return row.action == Action::Tray && ((row.value >> 16) & 0xffff) == Notice;
 }
 
 bool TrayOrganizer::preferences(bool save)
@@ -87,6 +99,7 @@ void TrayOrganizer::cancel()
     if (request) request->cancelled = true;
     request.reset();
     buttons.clear();
+    ambiguous = stale = 0;
     system = false;
     ++generation;
 }
@@ -102,7 +115,29 @@ void TrayOrganizer::menuClosed()
 {
     // Losing focus closes the popup without a selection or Escape. Release
     // transient names, but allow a command explicitly chosen to finish.
-    if (system || (request && (!request->invoking || request->done))) cancel();
+    collectFailure();
+    if (system || (request && !request->invoking)) cancel();
+}
+
+void TrayOrganizer::collectFailure()
+{
+    // Menu::select closes before dispatch. Bar can miss ready while hidden.
+    // Remember only the failure reason for the next explicit tray visit.
+    if (!request || !request->invoking || !request->done) return;
+    const auto status = request->result.status;
+    if (status != TrayStatus::Invoked && status != TrayStatus::Cancelled) lastFailure = status;
+    request.reset();
+}
+
+std::vector<Row> TrayOrganizer::fallback(TrayStatus status) const
+{
+    const auto text = status == TrayStatus::Empty ? L"当前没有可用的系统托盘项" :
+                      status == TrayStatus::Ambiguous ? L"托盘项身份重复，无法安全选择" :
+                      status == TrayStatus::Stale ? L"托盘项已失效，请重新读取" :
+                      status == TrayStatus::InvokeFailed ? L"系统托盘操作未能确认，请检查结果" :
+                      L"读取系统托盘失败";
+    return {link(text, Notice), link(L"重新读取系统托盘", Read),
+            link(L"打开 Windows 任务栏设置", Settings), link(L"返回 Vitra 快捷项", Manage)};
 }
 
 Row TrayOrganizer::link(std::wstring label, uint32_t command, uint32_t id) const
@@ -119,8 +154,13 @@ Row TrayOrganizer::shortcut(uint32_t id) const
 
 std::vector<Row> TrayOrganizer::quick()
 {
+    collectFailure();
     cancel();
     std::vector<Row> rows;
+    if (lastFailure != TrayStatus::Ready) {
+        rows = fallback(std::exchange(lastFailure, TrayStatus::Ready));
+        rows.pop_back(); // Already on the shortcuts page.
+    }
     bool more{};
     for (const auto entry : shortcuts) {
         if (entry & promoted) rows.push_back(shortcut(entry & ~promoted));
@@ -149,6 +189,12 @@ std::vector<Row> TrayOrganizer::list(bool expand)
         }
     }
     if (folded) rows.push_back(link(L"展开已折叠的系统项…", Expand));
+    if (system) {
+        if (ambiguous) rows.push_back(link(std::to_wstring(ambiguous) + L" 个托盘项身份重复，已停用", Notice));
+        if (stale) rows.push_back(link(std::to_wstring(stale) + L" 个托盘项已失效", Notice));
+        rows.push_back(link(L"重新读取系统托盘", Read));
+        rows.push_back(link(L"打开 Windows 任务栏设置", Settings));
+    }
     if (system) rows.push_back(link(L"返回 Vitra 快捷项", Manage));
     else if (expand) rows.push_back(link(L"整理托盘…", Manage));
     return rows;
@@ -177,11 +223,18 @@ bool TrayOrganizer::start(HWND owner, const TrayButton* target)
     job->invoking = target != nullptr;
     if (busy.test_and_set()) return false;
     try {
-        std::thread([job, owner, read = probe, selected = target ? std::optional(*target) : std::nullopt] {
+        std::thread([job, owner, read = probe, check = query,
+                     selected = target ? std::optional(*target) : std::nullopt] {
             try {
-                job->result = read(owner, job->cancelled, selected ? &*selected : nullptr);
+                const auto* choice = selected ? &*selected : nullptr;
+                if (check) job->result = check(owner, job->cancelled, choice);
+                else if (read) {
+                    auto items = read(owner, job->cancelled, choice);
+                    // Legacy probes have no separate error or action result.
+                    job->result = {choice ? TrayStatus::Invoked : TrayStatus::Ready, std::move(items)};
+                }
             } catch (...) {
-                job->result.clear();
+                job->result = {};
             }
             job->done = true;
             busy.clear();
@@ -200,17 +253,15 @@ bool TrayOrganizer::start(HWND owner, const TrayButton* target)
 std::vector<Row> TrayOrganizer::complete(WPARAM ticket)
 {
     if (!request || request->ticket != ticket || ticket != generation || !request->done) return {};
-    if (request->invoking) {
-        request.reset();
-        return {};
-    }
-    buttons = std::move(request->result);
+    const bool invoking = request->invoking;
+    auto result = std::move(request->result);
     request.reset();
     ++generation;
-    if (buttons.empty() || buttons.size() > VG_TRAY_LIMIT) {
-        buttons.clear();
-        return {link(L"未读到托盘项 · 打开任务栏设置", Settings), link(L"返回 Vitra 快捷项", Manage)};
-    }
+    if (result.status == TrayStatus::Cancelled || result.status == TrayStatus::Invoked) return {};
+    if (invoking) return fallback(result.status);
+    result = tray_resolution::usable(std::move(result), ambiguous, stale);
+    if (result.status != TrayStatus::Ready) return fallback(result.status);
+    buttons = std::move(result.items);
     // Keep only identities and preferences between visits. A different
     // Explorer process or notification area cannot inherit an old action.
     std::vector<uint32_t> next;
@@ -225,7 +276,7 @@ std::vector<Row> TrayOrganizer::complete(WPARAM ticket)
             next.push_back(promoted | uint32_t(i + 1));
     if (!arrange(next)) {
         buttons.clear();
-        return {link(L"打开 Windows 任务栏设置", Settings), link(L"返回 Vitra 快捷项", Manage)};
+        return fallback(TrayStatus::ReadFailed);
     }
     previous = std::move(keys);
     order = std::move(next);
@@ -237,7 +288,9 @@ std::vector<Row> TrayOrganizer::complete(WPARAM ticket)
 std::vector<Row> TrayOrganizer::select(HWND owner, uint64_t command)
 {
     if (!command) {
+        collectFailure();
         cancel();
+        if (lastFailure != TrayStatus::Ready) return fallback(std::exchange(lastFailure, TrayStatus::Ready));
         return list();
     }
     if ((command >> 32) != generation) return {};
@@ -252,7 +305,10 @@ std::vector<Row> TrayOrganizer::select(HWND owner, uint64_t command)
     case Read:
         cancel();
         if (start(owner, nullptr)) return {link(L"正在读取托盘 · 取消", Waiting)};
-        return {link(L"托盘忙 · 打开任务栏设置", Settings), link(L"返回 Vitra 快捷项", Manage)};
+        return fallback(TrayStatus::ReadFailed);
+    case Notice:
+        cancel();
+        return {};
     case Settings:
         cancel();
         ShellExecuteW(owner, L"open", L"ms-settings:taskbar", nullptr, nullptr, SW_SHOWNORMAL);
@@ -270,9 +326,10 @@ std::vector<Row> TrayOrganizer::select(HWND owner, uint64_t command)
         return list();
     case Invoke:
         if (system && id && id <= buttons.size()) {
-            start(owner, &buttons[id - 1]);
+            const bool started = start(owner, &buttons[id - 1]);
             buttons.clear();
             system = false;
+            if (!started) return fallback(TrayStatus::ReadFailed);
         }
         return {};
     case Back: return list();

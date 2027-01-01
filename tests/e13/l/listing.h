@@ -9,6 +9,7 @@ enum class Error { None, Offline };
 struct Entry {
     Kind kind;
     std::wstring name, path;
+    uint64_t request{17};
 };
 struct Batch {
     std::wstring root, directory;
@@ -18,6 +19,7 @@ struct Batch {
     bool more;
     Error error{};
     unsigned identity{4};
+    unsigned rootIdentity{5};
 };
 
 inline void run()
@@ -47,7 +49,7 @@ inline void run()
     view.begin(18, root, root, entries);
     check(view.accept(make(2), 64, entries) == Result::Stale && entries.empty());
     check(view.accept({root, root, 18, 0, {}, false}, 64, entries) == Result::Complete);
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 8; ++i) {
         view.begin(17, root, dir, entries);
         check(view.accept(make(0), 64, entries) == Result::More);
         auto bad = make(1);
@@ -57,8 +59,10 @@ inline void run()
         if (i == 3) bad.entries.back().path = root;
         if (i == 4) bad.entries.clear();
         if (i == 5) bad.error = Error::Offline;
+        if (i == 6) ++bad.rootIdentity;
+        if (i == 7) ++bad.entries.front().request;
         check(view.accept(std::move(bad), 64, entries) == (i == 5 ? Result::Failed : Result::Invalid));
-        check(!view.snapshot && entries.empty() && !view.request);
+        check(!view.snapshot && entries.empty() && !view.request && !view.entry(0));
     }
     view.begin(0, {}, {}, entries);
     check(view.accept(make(0), 64, entries) == Result::Stale && !view.snapshot);

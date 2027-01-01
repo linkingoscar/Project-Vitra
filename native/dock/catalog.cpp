@@ -5,6 +5,7 @@
 #include "catalog.h"
 #include "app_index.h"
 #include "identity.h"
+#include "preview_recipient.h"
 #include "vitra_grouping.h"
 
 #include <appmodel.h>
@@ -580,16 +581,19 @@ std::optional<IconSource> Catalog::resolve(HWND window) const
     return {};
 }
 
-bool Catalog::activate(Id token, const std::function<bool(const IconSource&)>& approve)
+bool Catalog::activate(Id token, const std::function<bool(const IconSource&)>& approve, HWND expectedRecipient)
 {
     const auto source = resolve(token);
-    if (!source || (approve && !approve(*source)) || !state->lookup(token)) return false;
+    if (!source || (expectedRecipient && previewRecipient(*source) != expectedRecipient) ||
+        (approve && !approve(*source)) || !state->lookup(token)) return false;
     const auto hwnd = source->hwnd;
-    if (IsIconic(hwnd) && !ShowWindowAsync(hwnd, SW_RESTORE)) return false;
-    const auto target = activationTarget(hwnd, source->pid);
-    if (pid(target) != source->pid || !IsWindowEnabled(target) || !IsWindowVisible(target) ||
-        !state->lookup(token))
-        return false;
+    if (IsIconic(hwnd)) {
+        if (expectedRecipient && previewRecipient(*source) != expectedRecipient) return false;
+        if (!ShowWindowAsync(hwnd, SW_RESTORE)) return false;
+    }
+    const auto target = expectedRecipient ? previewRecipient(*source) : activationTarget(hwnd, source->pid);
+    if (!target || (expectedRecipient && target != expectedRecipient) || pid(target) != source->pid ||
+        !IsWindowEnabled(target) || !IsWindowVisible(target) || !state->lookup(token)) return false;
     return SetForegroundWindow(target) != FALSE || GetForegroundWindow() == target;
 }
 

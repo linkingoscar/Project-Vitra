@@ -21,6 +21,7 @@ bool vitra::scriptedMaximized(HWND) { return false; }
 void vitra::observeDockFrame(HWND, bool) {}
 void vitra::observeDock(HWND, uint64_t, uint32_t, bool, uint64_t) {}
 void vitra::observePreview(HWND, PreviewStep, INT_PTR) {}
+void vitra::observeBinding(HWND, BindingOutcome) {}
 void vitra::observeMaterial(HWND, float) {}
 void vitra::observeStyle(HWND, uint32_t) {}
 void vitra::observeSavedVisibility(HWND, uint32_t) {}
@@ -60,8 +61,7 @@ std::wstring vitra::pickProgram(HWND input, bool icon)
 
 bool vitra::confirmPin(HWND input, const std::wstring& review)
 {
-    return MessageBoxW(input, review.c_str(), L"固定到 Vitra Dock",
-                       MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST) == IDYES;
+    return reviewBinding(input, review, L"固定到 Vitra Dock");
 }
 
 // Some native-only consumers run without a v6 activation context.

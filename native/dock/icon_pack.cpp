@@ -120,16 +120,16 @@ atrium::IconImage decodePng(const std::vector<BYTE>& data, int pixels)
     return atrium::IconImage::FromBgra(pixels, pixels, std::move(bgra));
 }
 
-void drawTime(Graphics& g, Style style, int pixels)
+// A queued decode may finish on another day. Draw the instant in the cache
+// key, even when the worker crosses midnight or the local clock rolls back.
+void drawTime(Graphics& g, Style style, uint64_t revision, int pixels)
 {
-    SYSTEMTIME time{};
-    GetLocalTime(&time);
     g.ScaleTransform(pixels / 48.f, pixels / 48.f);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     if (style == Style::Calendar) {
         box(g, {2, 2, 44, 44}, 10, ink(0xffffff), ink(0xf1f4fb));
         box(g, {2, 2, 44, 12}, 5, ink(0xff7766), ink(0xe33842));
-        const auto text = std::to_wstring(time.wDay);
+        const auto text = std::to_wstring(revision % 100);
         const SolidBrush blue(ink(0x192849));
         const Font font(FontFamily::GenericSansSerif(), 24.f, FontStyleBold, UnitPixel);
         StringFormat format;
@@ -147,8 +147,9 @@ void drawTime(Graphics& g, Style style, int pixels)
             line(g, 24 + from * x, 24 + from * y, 24 + to * x, 24 + to * y, width, color);
         };
         for (int i = 0; i < 12; ++i) hand(i / 12.f, 17, 19, 1.6f, ink(0x455c84));
-        hand((time.wHour % 12 + time.wMinute / 60.f) / 12.f, 0, 11, 3.5f, ink(0x153660));
-        hand(time.wMinute / 60.f, 0, 15, 2.5f, ink(0x153660));
+        const auto minute = unsigned(revision % 1440);
+        hand((minute % 720) / 720.f, 0, 11, 3.5f, ink(0x153660));
+        hand((minute % 60) / 60.f, 0, 15, 2.5f, ink(0x153660));
         disc(g, 24, 24, 2.5f, ink(0xff6033));
     }
 }
@@ -285,7 +286,8 @@ bool IconPack::load(std::wstring folder)
     return true;
 }
 
-void IconPack::decorate(IconSource& source, const std::wstring& label, const Launch* pin) const
+void IconPack::decorate(IconSource& source, const std::wstring& label, const Launch* pin,
+                        const SYSTEMTIME* localTime) const
 {
     static constexpr const wchar_t* names[]{L"", L"explorer", L"msedge", L"notepad", L"calc", L"mspaint",
                                            L"settings", L"wt", L"taskmgr"};
@@ -335,8 +337,10 @@ void IconPack::decorate(IconSource& source, const std::wstring& label, const Lau
         source.style = Style::Calendar;
     else return;
     SYSTEMTIME now{};
-    GetLocalTime(&now);
-    source.revision = source.style == Style::Clock ? now.wHour * 60u + now.wMinute : now.wDay;
+    if (localTime) now = *localTime;
+    else GetLocalTime(&now);
+    const uint64_t date = now.wYear * 10000u + now.wMonth * 100u + now.wDay;
+    source.revision = source.style == Style::Clock ? date * 1440 + now.wHour * 60u + now.wMinute : date;
 }
 
 atrium::IconImage loadDecoratedIcon(const IconSource& source, int pixels)
@@ -356,7 +360,7 @@ atrium::IconImage loadDecoratedIcon(const IconSource& source, int pixels)
         Bitmap canvas(pixels, pixels, pixels * 4, PixelFormat32bppPARGB, data.data());
         Graphics g(&canvas);
         g.SetPageUnit(UnitPixel);
-        drawTime(g, source.style, pixels);
+        drawTime(g, source.style, source.revision, pixels);
     }
     return atrium::IconImage::FromBgra(pixels, pixels, std::move(data));
 }

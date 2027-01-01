@@ -100,7 +100,7 @@ void setText(HWND parent, int id, PCWSTR text)
 } // namespace
 
 bool MaterialEditor::open(HWND owner, const VgCmd& current, const VgCmd& defaults,
-                          const VgDockStyle* dock, bool capturing)
+                          const VgDockStyle* dock, bool capturing, bool preferDock)
 {
     if (window) {
         if (live && !excluded()) {
@@ -123,7 +123,7 @@ bool MaterialEditor::open(HWND owner, const VgCmd& current, const VgCmd& default
     panel = owner;
     live = capturing;
     hasDock = dock != nullptr;
-    dockPage = !live;
+    dockPage = !live || (hasDock && preferDock);
     original = draft = effectiveProfile(current);
     preset = effectiveProfile(defaults);
     draftStyle = savedStyle = dock ? *dock : dockDefaults;

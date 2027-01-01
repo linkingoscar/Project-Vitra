@@ -7,6 +7,7 @@
 #include "icons.h"
 #include "identity.h"
 #include "shell_tools/directory.h"
+#include "shell_tools/repair.h"
 
 #include <appmodel.h>
 #include <shellapi.h>
@@ -29,6 +30,37 @@ using identity::same;
 using Text = std::wstring_view;
 constexpr wchar_t appsFolder[] = L"shell:AppsFolder\\";
 constexpr size_t maxEntries = 2048;
+constexpr size_t maxRecords = 8192;
+constexpr ULONGLONG indexBudgetMs = 5000;
+using repair::Coverage;
+
+struct Scan {
+    const std::atomic<bool>& cancel;
+    ULONGLONG deadline;
+    Coverage coverage{Coverage::Complete};
+    size_t records{};
+
+    void fail(DWORD code)
+    {
+        if (code == ERROR_SUCCESS) return;
+        if (code == ERROR_ACCESS_DENIED || code == ERROR_PRIVILEGE_NOT_HELD) coverage = Coverage::Denied;
+        else if (coverage == Coverage::Complete)
+            coverage = code == ERROR_TIMEOUT ? Coverage::TimedOut : Coverage::Failed;
+    }
+    void truncate()
+    {
+        if (coverage == Coverage::Complete) coverage = Coverage::Truncated;
+    }
+    bool stopped()
+    {
+        if (cancel) { coverage = Coverage::Cancelled; return true; }
+        if (GetTickCount64() >= deadline) {
+            fail(ERROR_TIMEOUT);
+            return true;
+        }
+        return records > maxRecords;
+    }
+};
 
 struct ShellString {
     PWSTR value{};
@@ -46,7 +78,7 @@ std::wstring labelOf(Text name)
 // Both the bounded legacy index and the streaming reader skip reparse
 // points, hidden entries and files that could hydrate on access.
 template<class Stop, class Visit>
-DWORD walk(const std::wstring& dir, Stop stop, Visit visit)
+DWORD walk(const std::wstring& dir, Stop stop, Visit visit, bool* truncated = nullptr)
 {
     WIN32_FIND_DATAW data{};
     struct Search {
@@ -64,7 +96,11 @@ DWORD walk(const std::wstring& dir, Stop stop, Visit visit)
                                      FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
             continue;
         const Text name = data.cFileName;
-        if (name.empty() || name.back() == L'.' || name.back() == L' ' || dir.size() + name.size() + 1 > 1023) continue;
+        if (name == L"." || name == L"..") continue;
+        if (name.empty() || name.back() == L'.' || name.back() == L' ' || dir.size() + name.size() + 1 > 1023) {
+            if (truncated) *truncated = true;
+            continue;
+        }
         if (!visit(name, dir + L"\\" + data.cFileName, (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0))
             return ERROR_CANCELLED;
     } while (FindNextFileW(search.handle, &data));
@@ -75,26 +111,67 @@ DWORD walk(const std::wstring& dir, Stop stop, Visit visit)
 template<class Visit>
 bool listDirectory(const std::wstring& dir, size_t& inspected, Visit visit)
 {
-    const auto result = walk(dir, [&] { return ++inspected > 8192; }, visit);
+    const auto result = walk(dir, [&] { return ++inspected > maxRecords; }, visit);
     return result == ERROR_SUCCESS || result == ERROR_CANCELLED;
 }
 
 // Do not load arbitrary shell links or their external icon paths when listing
 // Programs. Only the chosen entry is passed to resolveLaunch.
-void collectLinks(const std::wstring& dir, std::vector<AppEntry>& out, const std::atomic<bool>& stopping,
-                  size_t& inspected, unsigned depth = 0)
+void collectLinks(const std::wstring& dir, std::vector<AppEntry>& out, Scan& scan, unsigned depth = 0)
 {
-    if (depth > 8 || stopping || out.size() >= maxEntries || inspected >= 8192) return;
-    listDirectory(dir, inspected, [&](Text name, const std::wstring& path, bool folder) {
-        if (stopping || out.size() >= maxEntries) return false;
+    if (scan.stopped()) return;
+    if (depth > 8 || out.size() >= maxEntries) { scan.truncate(); return; }
+    bool truncated{};
+    const auto result = walk(dir, [&] {
+        if (scan.stopped()) return true;
+        if (++scan.records > maxRecords || out.size() >= maxEntries) {
+            scan.truncate();
+            return true;
+        }
+        return false;
+    }, [&](Text name, const std::wstring& path, bool folder) {
         if (folder) {
-            if (!same(name, L"Startup")) collectLinks(path, out, stopping, inspected, depth + 1);
+            if (!same(name, L"Startup")) collectLinks(path, out, scan, depth + 1);
         } else if (name.size() > 4 && same(name.substr(name.size() - 4), L".lnk")) {
             auto label = labelOf(name.substr(0, name.size() - 4));
             if (!label.empty()) out.push_back({std::move(label), path});
+            else scan.fail(ERROR_INVALID_DATA);
         }
-        return true;
-    });
+        return !scan.stopped();
+    }, &truncated);
+    if (truncated) scan.truncate();
+    scan.fail(result);
+}
+
+detail::ProgramRoots knownPrograms(Scan& scan)
+{
+    detail::ProgramRoots roots;
+    for (const auto folder : {&FOLDERID_Programs, &FOLDERID_CommonPrograms}) {
+        if (scan.stopped()) break;
+        ShellString path;
+        const auto hr = SHGetKnownFolderPath(*folder, KF_FLAG_DONT_VERIFY, nullptr, &path.value);
+        if (SUCCEEDED(hr) && path.value && *path.value) roots.paths.emplace_back(path.value);
+        else if (roots.error != ERROR_ACCESS_DENIED)
+            roots.error = FAILED(hr) && HRESULT_CODE(hr) ? HRESULT_CODE(hr) : ERROR_PATH_NOT_FOUND;
+    }
+    return roots;
+}
+
+std::vector<AppEntry> programs(const detail::ProgramRoots& roots, Scan& scan)
+{
+    scan.fail(roots.error);
+    std::vector<AppEntry> entries;
+    if (roots.paths.empty()) scan.fail(ERROR_PATH_NOT_FOUND);
+    for (auto root : roots.paths) {
+        if (scan.stopped()) break;
+        if (!localProgramFolder(root)) {
+            const auto code = repair::detail::probe(root, true);
+            scan.fail(code ? code : ERROR_INVALID_NAME);
+            continue;
+        }
+        collectLinks(root, entries, scan);
+    }
+    return entries;
 }
 
 void arrange(std::vector<AppEntry>& apps)
@@ -135,24 +212,33 @@ std::wstring itemLabel(IShellItem* item)
     return labelOf(value.value);
 }
 
-void collectPackages(std::vector<AppEntry>& apps, const std::atomic<bool>& stopping)
+bool collectPackages(std::vector<AppEntry>& apps, Scan& scan)
 {
     ComPtr<IShellItem> folder;
-    if (stopping || FAILED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr,
-                                                   IID_PPV_ARGS(folder.GetAddressOf()))) || !folder) return;
+    if (scan.stopped() || FAILED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr,
+                                                    IID_PPV_ARGS(folder.GetAddressOf()))) || !folder) return false;
     ComPtr<IEnumShellItems> items;
-    if (FAILED(folder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(items.GetAddressOf()))) || !items) return;
-    for (int n = 0; !stopping && n < 4096 && apps.size() < maxEntries; ++n) {
+    if (FAILED(folder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(items.GetAddressOf()))) || !items) return false;
+    bool complete = true;
+    for (int n = 0; !scan.stopped() && n < 4096 && apps.size() < maxEntries; ++n) {
         ComPtr<IShellItem> item;
-        if (items->Next(1, item.GetAddressOf(), nullptr) != S_OK || !item) break;
+        const auto next = items->Next(1, item.GetAddressOf(), nullptr);
+        if (next == S_FALSE) return complete;
+        if (next != S_OK || !item) return false;
         ShellString parsed;
         if (FAILED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &parsed.value)) ||
-            !parsed.value || !modelSyntax(parsed.value)) continue;
+            !parsed.value || !*parsed.value) { complete = false; continue; }
+        if (!modelSyntax(parsed.value)) continue; // outside the package namespace
         ComPtr<IShellItem2> properties;
-        if (FAILED(item.As(&properties)) || !properties || !same(itemModel(properties.Get()), parsed.value)) continue;
+        if (FAILED(item.As(&properties)) || !properties || !same(itemModel(properties.Get()), parsed.value)) {
+            complete = false;
+            continue;
+        }
         auto label = itemLabel(item.Get());
         if (!label.empty()) apps.push_back({std::move(label), appsFolder + std::wstring(parsed.value)});
+        else complete = false;
     }
+    return false; // budget exhausted without observing the end of the enumerator
 }
 
 // Verify both a registered package family and the individual AppsFolder item.
@@ -224,19 +310,31 @@ IconImage bitmapImage(HBITMAP bitmap, int size)
     }
     return IconImage::FromBgra(size, size, std::move(out));
 }
+
+IndexSnapshot snapshot(Scan& scan, const detail::ProgramRoots& roots, bool packages)
+{
+    auto apps = programs(roots, scan);
+    arrange(apps);
+    if (packages) {
+        scan.records = 0; // AppsFolder has a separate enumeration cap.
+        if (!collectPackages(apps, scan)) scan.fail(ERROR_GEN_FAILURE);
+        arrange(apps);
+    }
+    const bool complete = !scan.stopped() && scan.coverage == Coverage::Complete;
+    if (scan.cancel) return {};
+    return {std::move(apps), complete};
+}
 } // namespace
+
+IndexSnapshot detail::programSnapshot(const ProgramRoots& roots, const std::atomic<bool>& stopping, ULONGLONG deadline)
+{
+    Scan scan{stopping, deadline};
+    return snapshot(scan, roots, false);
+}
 
 std::vector<AppEntry> detail::indexPrograms(const std::vector<std::wstring>& roots, const std::atomic<bool>& stopping)
 {
-    std::vector<AppEntry> apps;
-    size_t inspected{};
-    for (auto root : roots) {
-        if (stopping) return {};
-        if (localProgramFolder(root)) collectLinks(root, apps, stopping, inspected);
-    }
-    if (stopping) return {};
-    arrange(apps);
-    return apps;
+    return programSnapshot({roots}, stopping, GetTickCount64() + indexBudgetMs).entries;
 }
 
 std::optional<FolderItems> folderEntries(std::wstring directory)
@@ -252,26 +350,86 @@ std::optional<FolderItems> folderEntries(std::wstring directory)
             (folder ? result.folders : result.files).push_back({std::wstring(name), path});
             return true;
         })) return {};
-    result.truncated |= inspected > 8192;
+    result.truncated |= inspected > maxRecords;
     arrange(result.folders);
     arrange(result.files);
     return result;
 }
 
+IndexSnapshot indexSnapshot(const std::atomic<bool>& stopping)
+{
+    Scan scan{stopping, GetTickCount64() + indexBudgetMs};
+    return snapshot(scan, knownPrograms(scan), true);
+}
+
 std::vector<AppEntry> indexApps(const std::atomic<bool>& stopping)
 {
-    std::vector<std::wstring> roots;
-    for (const auto folder : {&FOLDERID_Programs, &FOLDERID_CommonPrograms}) {
-        if (stopping) return {};
-        ShellString path;
-        if (SUCCEEDED(SHGetKnownFolderPath(*folder, KF_FLAG_DONT_VERIFY, nullptr, &path.value)) && path.value)
-            roots.emplace_back(path.value);
+    return indexSnapshot(stopping).entries;
+}
+
+namespace {
+repair::VerifiedCatalog verify(const Launch& original, Scan& scan, const detail::ProgramRoots* roots)
+{
+    namespace fs = std::filesystem;
+    namespace rules = repair::detail;
+    repair::VerifiedCatalog result;
+    if (scan.stopped()) return {{}, scan.coverage};
+    const fs::path source(original.source), target(original.target);
+    if (!rules::absolute(original.source) || !rules::absolute(original.target) ||
+        !same(source.extension().native(), L".lnk") || !same(target.extension().native(), L".exe")) return result;
+    const auto missing = rules::probe(source, false);
+    if (!rules::missing(missing)) {
+        scan.fail(missing ? missing : ERROR_FILE_EXISTS);
+        return {{}, scan.coverage};
     }
-    auto apps = detail::indexPrograms(roots, stopping);
-    collectPackages(apps, stopping);
-    if (stopping) return {};
-    arrange(apps);
-    return apps;
+    // Only the full, untruncated names select which links to parse. Identity
+    // comes from the verified target and optional model of the approved pin.
+    const auto originalName = source.filename().native();
+    const auto targetName = target.stem().native() + L".lnk";
+    const auto links = roots ? programs(*roots, scan) : programs(knownPrograms(scan), scan);
+    size_t parsed{};
+    for (const auto& row : links) {
+        if (scan.stopped()) break;
+        const fs::path candidate(row.source);
+        const auto name = candidate.filename().native();
+        if (!same(name, originalName) && !same(name, targetName)) continue;
+        if (++parsed > 64) { scan.truncate(); break; }
+        const auto code = rules::probe(candidate, false);
+        if (code) { scan.fail(code); continue; }
+        auto item = resolveLaunch(row.source);
+        if (scan.stopped()) break;
+        if (!item || item->source != row.source) {
+            const auto error = rules::readAccess(candidate);
+            scan.fail(error ? error : ERROR_INVALID_DATA);
+            continue;
+        }
+        if (rules::relatedLink(original, *item)) result.entries.push_back(std::move(*item));
+    }
+    if (!scan.stopped()) {
+        const auto recheck = rules::probe(source, false);
+        if (!rules::missing(recheck)) {
+            result.entries.clear();
+            scan.fail(recheck ? recheck : ERROR_FILE_EXISTS);
+        }
+    }
+    scan.stopped();
+    if (scan.coverage == Coverage::Cancelled) result.entries.clear();
+    result.coverage = scan.coverage;
+    return result;
+}
+} // namespace
+
+repair::VerifiedCatalog repair::detail::verifiedPrograms(const Launch& original, const std::atomic<bool>& cancel,
+                                                        const dock::detail::ProgramRoots& roots, ULONGLONG deadline)
+{
+    Scan scan{cancel, deadline};
+    return verify(original, scan, &roots);
+}
+
+repair::VerifiedCatalog repair::verifiedLinks(const Launch& original, const std::atomic<bool>& cancel)
+{
+    Scan scan{cancel, GetTickCount64() + 450};
+    return verify(original, scan, nullptr);
 }
 
 std::optional<Launch> packagedLaunch(const std::wstring& source)
@@ -360,7 +518,30 @@ bool names(Text path)
     }
 }
 
-DWORD identify(const Batch& batch, DirectoryId& id)
+// Only inspect metadata. Open the literal last component without following
+// links, recalling offline data or interpreting a name as a DOS device.
+DWORD objectId(const std::wstring& path, Kind kind, DirectoryId& id)
+{
+    const auto handle = CreateFileW((L"\\\\?\\" + path).c_str(), FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT |
+                                    FILE_FLAG_OPEN_NO_RECALL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return GetLastError();
+    BY_HANDLE_FILE_INFORMATION info{};
+    const auto error = GetFileType(handle) != FILE_TYPE_DISK ? ERROR_INVALID_NAME :
+                       GetFileInformationByHandle(handle, &info) ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(handle);
+    if (error) return error;
+    const auto attrs = info.dwFileAttributes;
+    if ((attrs & unavailable) || bool(attrs & FILE_ATTRIBUTE_DIRECTORY) != (kind == Kind::Folder) ||
+        (kind == Kind::File && (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_DEVICE))))
+        return ERROR_DIRECTORY;
+    if (!info.nFileIndexHigh && !info.nFileIndexLow) return ERROR_FILE_INVALID;
+    id = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow};
+    return ERROR_SUCCESS;
+}
+
+DWORD identify(const Batch& batch, DirectoryId& id, DirectoryId& rootId)
 {
     const auto& root = batch.root;
     const auto& dir = batch.directory;
@@ -379,35 +560,45 @@ DWORD identify(const Batch& batch, DirectoryId& id)
         if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & unavailable) ||
             (pos > root.size() && (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))))
             return ERROR_DIRECTORY;
+        if (end == root.size()) {
+            if (const auto error = objectId(root, Kind::Folder, rootId)) return error;
+        }
         if (end == Text::npos) break;
         pos = end + 1;
     }
-    const auto handle = CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
-                                    FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return GetLastError();
-    BY_HANDLE_FILE_INFORMATION info{};
-    const auto error = GetFileInformationByHandle(handle, &info) ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(handle);
-    if (error) return error;
-    if ((info.dwFileAttributes & unavailable) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-        return ERROR_DIRECTORY;
-    id = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow};
-    return ERROR_SUCCESS;
+    if (const auto error = objectId(dir, Kind::Folder, id)) return error;
+    if (dir == root) rootId = id;
+    return rootId.volume == id.volume ? ERROR_SUCCESS : ERROR_FILE_INVALID;
 }
 
 DWORD check(const Batch& batch)
 {
-    DirectoryId now;
-    const auto error = identify(batch, now);
+    DirectoryId now, root;
+    const auto error = identify(batch, now, root);
     if (error) return error;
-    return now == batch.identity ? ERROR_SUCCESS : ERROR_FILE_INVALID;
+    return now == batch.identity && root == batch.rootIdentity ? ERROR_SUCCESS : ERROR_FILE_INVALID;
 }
 } // namespace
 
 bool currentDirectory(const Batch& batch)
 {
     return batch.error == Error::None && check(batch) == ERROR_SUCCESS;
+}
+
+Error validateFile(const Batch& batch, const Entry& entry)
+{
+    if (batch.error != Error::None) return batch.error;
+    if (batch.code) return directoryError(batch.code);
+    if (!batch.request || entry.request != batch.request) return Error::Changed;
+    if (entry.kind != Kind::File || !names(entry.name) || entry.name.find(L'\\') != Text::npos ||
+        entry.path.size() > 1023 || entry.path != batch.directory + L"\\" + entry.name)
+        return Error::Invalid;
+    if (entry.code) return directoryError(entry.code);
+    if (const auto error = check(batch)) return directoryError(error);
+    DirectoryId now;
+    if (const auto error = objectId(entry.path, Kind::File, now)) return directoryError(error);
+    if (now != entry.identity || now.volume != batch.identity.volume) return Error::Changed;
+    return directoryError(check(batch));
 }
 
 Reader::Reader(VolumeCheck monitor) : volumeCheck(monitor), worker([this] { run(); }) {}
@@ -500,13 +691,14 @@ void Reader::read(const Request& request)
 {
     Batch batch{request.root, request.root, request.id};
     if (!request.relative.empty()) batch.directory += L"\\" + request.relative;
-    batch.code = identify(batch, batch.identity);
+    batch.code = identify(batch, batch.identity, batch.rootIdentity);
     if (batch.code) {
         publish(batch);
         return;
     }
     const auto directory = batch.directory;
     const auto id = batch.identity;
+    const auto rootId = batch.rootIdentity;
     const auto cancelled = [&] { return generation != request.id; };
     bool ended = false;
     size_t number{};
@@ -520,8 +712,12 @@ void Reader::read(const Request& request)
             }
             batch = Batch{request.root, directory, request.id, ++number};
             batch.identity = id;
+            batch.rootIdentity = rootId;
         }
-        batch.entries.push_back({folder ? Kind::Folder : Kind::File, std::wstring(name), std::move(path)});
+        Entry entry{folder ? Kind::Folder : Kind::File, std::wstring(name), std::move(path)};
+        entry.request = request.id;
+        if (!folder) entry.code = objectId(entry.path, Kind::File, entry.identity);
+        batch.entries.push_back(std::move(entry));
         return true;
     });
     if (cancelled() || ended) return;

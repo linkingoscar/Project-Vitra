@@ -150,6 +150,9 @@ if(BUILD_TESTING)
     add_test(NAME dock.window COMMAND vitra_dock_window
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDock.exe"
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
+    add_test(NAME dock.repair COMMAND vitra_dock_window --repair
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
+    set_tests_properties(dock.repair PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
     add_executable(vitra_dock_cycle tests/dock_cycle.cpp)
     target_include_directories(vitra_dock_cycle PRIVATE native/host abi)
     target_link_libraries(vitra_dock_cycle PRIVATE vitra_modules crypt32 ole32 shell32 uuid propsys dwmapi)

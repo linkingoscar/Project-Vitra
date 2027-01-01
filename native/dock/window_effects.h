@@ -40,6 +40,9 @@ public:
                  bool reduced = false);
     bool previewKey(WPARAM key);
     bool minimize(HWND input, IconSource source, RECT tile, unsigned edge, float dpi);
+    // Visual only, for an already minimized window. False leaves normal
+    // restore to the owner. Success yields a new flightSession() to verify.
+    bool beginRestore(HWND input, IconSource source, RECT tile, unsigned edge, float dpi);
     // A restore can reverse a minimize while its DWM relationships exist.
     // The owner re-resolves the target before turning and again on landing.
     struct Restore {
@@ -51,7 +54,7 @@ public:
     bool turnBack(uint64_t session, const IconSource& current, RECT tile, unsigned edge);
     std::optional<Restore> tickMotion(); // use in place of tick when handling restore
     bool consumeSelection(WPARAM token);
-    bool consumeSelection(WPARAM token, LPARAM session);
+    bool consumeSelection(WPARAM token, LPARAM session, HWND* recipient = nullptr);
     void tick();
     bool active() const { return state != nullptr; }
     bool animating() const;
@@ -59,6 +62,7 @@ public:
     size_t livePreviews() const;
 
 private:
+    bool canAnimate(HWND input, RECT tile, unsigned edge, float dpi) const;
     struct State;
     std::unique_ptr<State> state;
     uint64_t lastSession{};

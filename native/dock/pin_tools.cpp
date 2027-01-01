@@ -17,6 +17,17 @@ bool exact(const Launch& a, const Launch& b)
            a.args == b.args && a.workdir == b.workdir && a.label == b.label;
 }
 
+repair::Report inspectPin(const Launch& before, const std::atomic<bool>& cancel)
+{
+    auto report = repair::inspect(before);
+    if (report.status != repair::Status::Incomplete || report.coverage != repair::Coverage::Failed ||
+        !identity::same(std::filesystem::path(before.source).extension().native(), L".lnk")) return report;
+    // Only a missing link needs a bounded, verified Programs scan. The
+    // display index contains untrusted names, not approved launch records.
+    const auto links = repair::verifiedLinks(before, cancel);
+    return repair::inspect(before, {links.entries, links.coverage});
+}
+
 const wchar_t* evidenceText(repair::Evidence source)
 {
     using enum repair::Evidence;
@@ -55,6 +66,8 @@ bool Bar::toolAllowed(uint64_t generation) const
 void Bar::cancelActions()
 {
     ++actionEpoch;
+    cancelTool = true;
+    organizer.cancel();
     pending.reset();
     cancelEffects();
     if (tool.valid()) dialog = false;
@@ -66,6 +79,7 @@ void Bar::runTool(std::function<ToolReply()> task)
 {
     if (tool.valid() || !toolAllowed(actionEpoch)) return;
     toolEpoch = ++actionEpoch;
+    cancelTool = false;
     dialog = true;
     try {
         tool = std::async(std::launch::async, [task = std::move(task)]() -> ToolReply {
@@ -93,21 +107,22 @@ void Bar::finishTool()
 
 void Bar::repairPin(uint64_t id, std::wstring source)
 {
+    observeBinding(input, BindingOutcome::Selected);
     if (!pins.contains(id) || !toolAllowed(actionEpoch)) return;
+    observeBinding(input, BindingOutcome::Checking);
     const auto before = pins.at(id);
     notice(L"正在检查绑定 · Esc 取消");
-    runTool([id, before, source = std::move(source)]() -> ToolReply {
+    runTool([id, before, source = std::move(source), cancel = &cancelTool]() -> ToolReply {
         if (!source.empty()) {
             const auto candidate = resolveLaunch(source);
             if (!candidate) return [](Bar& b) { b.notice(L"无法核对目标，请选择有效的本地程序或快捷方式"); };
             return [=](Bar& b) { b.reviewRepair(id, before, *candidate, L"手动选择"); };
         }
-        // The application index is a list of names, not a complete inventory
-        // of approved link targets. Missing links require explicit selection.
-        const auto report = repair::inspect(before);
+        const auto report = inspectPin(before, *cancel);
         if (report.status == repair::Status::Review && report.candidates.size() == 1) {
             return [id, before, item = report.candidates.front()](Bar& b) {
-                b.reviewRepair(id, before, item.binding, evidenceText(item.evidence));
+                b.reviewRepair(id, before, item.binding, evidenceText(item.evidence),
+                               item.evidence == repair::Evidence::CachedShortcut);
             };
         }
         return [id, before, status = report.status](Bar& b) {
@@ -120,6 +135,7 @@ void Bar::repairPin(uint64_t id, std::wstring source)
             const auto question = std::wstring(reason) +
                 L"\n\n选择“是”手动选择程序或快捷方式，“否”重试，“取消”保留原绑定。也可在菜单中取消固定。";
             const auto serial = b.actionEpoch;
+            observeBinding(b.input, BindingOutcome::Choosing);
             b.dialog = true;
             const auto answer = MessageBoxW(b.input, question.c_str(), L"琉境 · 检查绑定",
                 MB_YESNOCANCEL | MB_DEFBUTTON3 | MB_ICONWARNING | MB_TOPMOST);
@@ -132,7 +148,8 @@ void Bar::repairPin(uint64_t id, std::wstring source)
     });
 }
 
-void Bar::reviewRepair(uint64_t id, const Launch& before, const Launch& after, const wchar_t* evidence)
+void Bar::reviewRepair(uint64_t id, const Launch& before, const Launch& after, const wchar_t* evidence,
+                       bool verifyCatalog)
 {
     if (!pins.contains(id) || !exact(before, pins.at(id))) return;
     if (const auto builtin = catalog.builtin(after); builtin && pinned(builtin)) {
@@ -146,13 +163,25 @@ void Bar::reviewRepair(uint64_t id, const Launch& before, const Launch& after, c
     const auto text = L"替换「" + before.label + L"」的启动绑定？位置不变，不会启动应用。\n\n原绑定\n" +
         describe(before) + L"\n\n新绑定（" + evidence + L"）\n" + describe(after);
     dialog = true;
-    const bool accepted = confirmPin(input, text);
+    observeBinding(input, BindingOutcome::Reviewing);
+    const bool accepted = reviewBinding(input, text, L"琉境 · 修复启动绑定");
     dialog = false;
-    if (!accepted || !toolAllowed(serial)) return;
-    runTool([id, before, after]() -> ToolReply {
+    if (!toolAllowed(serial)) return;
+    if (!accepted) { observeBinding(input, BindingOutcome::Cancelled); return; }
+    runTool([id, before, after, verifyCatalog, cancel = &cancelTool]() -> ToolReply {
+        bool unique = true;
+        if (verifyCatalog) {
+            const auto check = inspectPin(before, *cancel);
+            unique = check.status == repair::Status::Review && check.candidates.size() == 1 &&
+                     check.candidates.front().evidence == repair::Evidence::CachedShortcut &&
+                     exact(check.candidates.front().binding, after);
+        }
         const auto current = after.target.empty() ? packagedLaunch(after.source) : resolveLaunch(after.source);
-        if (!current || !exact(*current, after))
-            return [](Bar& b) { b.notice(L"确认后目标已变化，未替换绑定"); };
+        if (!unique || !current || !exact(*current, after))
+            return [](Bar& b) {
+                b.notice(L"确认后目标已变化，未替换绑定");
+                observeBinding(b.input, BindingOutcome::Stale);
+            };
         return [id, before, after](Bar& b) {
             VgDockPin from{}, to{};
             if (b.pins.contains(id) && exact(before, b.pins.at(id)) &&

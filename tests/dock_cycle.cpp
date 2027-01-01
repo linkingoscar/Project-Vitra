@@ -4,6 +4,7 @@
 #include <wincrypt.h>
 #include <dpapi.h>
 #include <dwmapi.h>
+#include "dock_pin_fixture.h"
 #include "dock_fixture_model.h"
 #include "material_editor.h"
 
@@ -51,15 +52,7 @@ std::string profileBytes(bool grouped, fs::path& cleanup)
         record.append(field);
         record.push_back('\0');
     }
-    BYTE purpose[] = "Vitra:Dock:2";
-    DATA_BLOB entropy{sizeof(purpose) - 1, purpose};
-    DATA_BLOB data{static_cast<DWORD>(record.size()), reinterpret_cast<BYTE*>(record.data())}, cipher{};
-    require(CryptProtectData(&data, nullptr, &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &cipher),
-            "could not protect fixture profile");
-    std::string result("VITRA2\0", 7);
-    result.append(reinterpret_cast<const char*>(cipher.pbData), cipher.cbData);
-    LocalFree(cipher.pbData);
-    return result;
+    return dock_fixture::profileData(std::move(record));
 }
 
 struct Profile {
@@ -125,7 +118,14 @@ void post(HWND window, UINT msg, WPARAM w, LPARAM l)
     require(PostMessageW(window, msg, w, l) != FALSE, "could not queue fixture message");
 }
 
-void exercise(const wchar_t* executable, bool grouped)
+// Keep a foreground window of this controller alive between the two Dock
+// processes. It is destroyed before the next Dock can enumerate windows.
+struct FocusHandoff {
+    HWND window{};
+    ~FocusHandoff() { if (window) DestroyWindow(window); }
+};
+
+void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
 {
     require(fs::path(executable).filename() == L"VitraDockSynthetic.exe", "unexpected test executable");
     const auto directory = fs::current_path() / (L"cycle-" + std::to_wstring(GetCurrentProcessId()) +
@@ -158,10 +158,16 @@ void exercise(const wchar_t* executable, bool grouped)
         }
     } group;
     auto& windows = group.handles;
-    const auto createWindow = [&](int i) {
+    const auto retire = [&](HWND target) {
+        const auto slot = std::find(windows.begin(), windows.end(), target);
+        require(target && slot != windows.end() && (grouped || dock_fixture::setModel(target, {})) &&
+                DestroyWindow(target), "could not retire controlled fixture");
+        *slot = nullptr;
+    };
+    const auto createWindow = [&](int i, const wchar_t* caption = nullptr) {
         auto& window = windows[i];
         const wchar_t title[]{L'V', wchar_t(L'A' + i % 3), 0};
-        window = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW,
+        window = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, caption ? caption : title, WS_OVERLAPPEDWINDOW,
             40 + i % 8 * 42, 50 + i % 6 * 36, 260, 150, nullptr, nullptr, wc.hInstance, nullptr);
         require(window != nullptr, "fixture window");
         if (!grouped)
@@ -173,7 +179,18 @@ void exercise(const wchar_t* executable, bool grouped)
                 IsWindowVisible(window), "fixture window hidden");
     };
     for (int i = 0; i != 3; ++i) createWindow(i);
-    SetForegroundWindow(windows[0]);
+    const auto first = windows[0];
+    const auto initialFocus = SetForegroundWindow(first);
+    if (handoff.window) {
+        // Both windows belong to this UI thread. Do not leave a gap with
+        // no active fixture, or count the old window in the new group.
+        if (GetForegroundWindow() != first)
+            std::fprintf(stderr, "cycle: handoff accepted=%d previousActive=%d currentActive=%d\n",
+                         !!initialFocus, GetForegroundWindow() == handoff.window, GetActiveWindow() == first);
+        require(GetForegroundWindow() == first, "second fixture did not inherit foreground");
+        require(DestroyWindow(handoff.window), "could not retire foreground handoff");
+        handoff.window = nullptr;
+    }
 
     Child dock;
     STARTUPINFOW start{sizeof(start)};
@@ -190,9 +207,22 @@ void exercise(const wchar_t* executable, bool grouped)
         const auto marker = reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestCycleReady"));
         return (marker & 255) == count ? marker >> 8 : UINT_PTR{};
     };
-    const auto first = windows[0];
+    const auto waitForeground = [&](HWND target, const char* reason) {
+        try {
+            dock.wait([&] { return GetForegroundWindow() == target && !IsIconic(target); }, reason);
+        } catch (...) {
+            const auto front = GetForegroundWindow();
+            DWORD pid{};
+            if (front) GetWindowThreadProcessId(front, &pid);
+            std::fprintf(stderr, "cycle: grouped=%d initialFocus=%d controllerActive=%d dockActive=%d "
+                         "targetActive=%d visible=%d iconic=%d\n", grouped, !!initialFocus,
+                         pid == GetCurrentProcessId(), pid == dock.info.dwProcessId, GetActiveWindow() == target,
+                         !!IsWindowVisible(target), !!IsIconic(target));
+            throw;
+        }
+    };
     SetForegroundWindow(first);
-    dock.wait([&] { return GetForegroundWindow() == first; }, "fixture did not obtain foreground");
+    waitForeground(first, "fixture did not obtain foreground");
     dock.wait([&] { return GetPropW(panel, L"TestCyclePin") != nullptr; }, "fixture pin was not restored");
     // The property stores count + 1, since a count of zero is valid.
     const auto observed = [&] {
@@ -252,8 +282,7 @@ void exercise(const wchar_t* executable, bool grouped)
     const auto second = click(3);
     const auto third = click(3);
     require(third != first && click(3) == first, "cycle did not visit all three windows");
-    require((grouped || dock_fixture::setModel(second, {})) && DestroyWindow(second), "could not remove next target");
-    for (auto& hwnd : windows) if (hwnd == second) hwnd = nullptr;
+    retire(second);
     dock.wait([&] { return GetForegroundWindow() == first && token(2); }, "closed window retained in ring");
     require(click(2) == third && click(2) == first, "cycle did not skip closed window");
 
@@ -271,6 +300,7 @@ void exercise(const wchar_t* executable, bool grouped)
     dock.wait([&] { return !IsWindowVisible(menu); }, "chooser did not close");
     const auto key = [&](WPARAM code) { post(panel, WM_KEYDOWN, code, 0); };
     const auto popup = [&] { return dock.visible(L"VitraWindowEffects"); };
+    HWND keepFocus{};
     if (!grouped) {
         // Only VitraDockSynthetic's link-time preference honors this flag.
         // Do not change the runner's system animation or cursor settings.
@@ -278,11 +308,17 @@ void exercise(const wchar_t* executable, bool grouped)
         require(SetPropW(panel, L"TestPerfEnabled", panel) &&
                 SendMessageTimeoutW(panel, WM_SETTINGCHANGE, SPI_SETCLIENTAREAANIMATION, 0,
                                     SMTO_ABORTIFHUNG, 3000, &result), "test motion preference");
-        const auto minimize = [&] {
+        const auto minimize = [&](HWND only = nullptr) {
             post(panel, WM_RBUTTONUP, 0, point);
             dock.wait([&] { return IsWindowVisible(menu); }, "missing minimize menu");
-            // Two titles, then the first title's minimize command.
-            for (auto k : {VK_HOME, VK_DOWN, VK_DOWN, VK_RETURN}) post(menu, WM_KEYDOWN, k, 0);
+            // Move past all titles to the first minimize command.
+            post(menu, WM_KEYDOWN, VK_HOME, 0);
+            for (int i = 0; i < (only ? 1 : 2); ++i) post(menu, WM_KEYDOWN, VK_DOWN, 0);
+            post(menu, WM_KEYDOWN, VK_RETURN, 0);
+            if (only) {
+                dock.wait([&] { return IsIconic(only); }, "single window did not minimize");
+                return only;
+            }
             dock.wait([&] { return IsIconic(first) || IsIconic(third); }, "menu did not minimize");
             return IsIconic(first) ? first : third;
         };
@@ -294,12 +330,39 @@ void exercise(const wchar_t* executable, bool grouped)
             key(VK_HOME);
             key(VK_RETURN);
             dock.wait([&] { return !popup() && !IsIconic(minimized); }, "same-slot restore failed");
-            const auto stopped = minimize();
-            require(popup() != nullptr, "missing second flight");
+
+            // Leave exactly one target so the next Enter exercises the
+            // regular application activation path, with no pending reversal.
+            const auto other = minimized == first ? third : first;
+            retire(other);
+            dock.wait([&] { return observed() == 1; }, "single-window group did not settle");
+            minimize(minimized);
+            require(popup() != nullptr, "missing complete minimize flight");
+            dock.wait([&] { return !popup() && IsIconic(minimized); }, "minimize did not finish");
+            key(VK_HOME);
+            key(VK_RETURN);
+            dock.wait([&] {
+                const auto flight = popup();
+                BYTE alpha{};
+                return flight && IsIconic(minimized) &&
+                       GetLayeredWindowAttributes(flight, nullptr, &alpha, nullptr) && alpha;
+            }, "independent restore missing a visible frame before activation");
+            dock.wait([&] { return !popup() && !IsIconic(minimized); }, "independent restore did not land");
+            std::puts("Dock Genie: completed minimize, independent visual restore and real window landing passed");
+
+            const auto stopped = minimize(minimized);
+            require(popup() != nullptr, "missing flight before presentation");
             key(VK_F4);
             dock.wait([&] { return !popup(); }, "presentation left motion visible");
             require(IsIconic(stopped), "cancelled animation restored a user window");
             std::puts("Dock Genie: real menu, keyboard reversal, exact window restore and F4 passed");
+            // F4 correctly leaves the sole fixture minimized. A new explicit
+            // command can restore it without restarting any animation.
+            key(VK_HOME);
+            key(VK_RETURN);
+            waitForeground(stopped, "explicit restore did not return foreground to the controller");
+            require(!popup(), "presentation restarted the Genie overlay");
+            keepFocus = stopped;
         } else {
             std::puts("Dock Genie: DWM animation unavailable, system minimize only");
         }
@@ -355,7 +418,7 @@ void exercise(const wchar_t* executable, bool grouped)
         append(3, 4);
         append(5, 5);
         unsigned popups{}, captions{};
-        const auto position = [&](const wchar_t* value) {
+        const auto position = [&](const wchar_t* value, std::wstring_view detail = {}) {
             wchar_t name[96]{};
             const auto current = popup();
             if (!current) return false;
@@ -366,7 +429,8 @@ void exercise(const wchar_t* executable, bool grouped)
             if (!SendMessageTimeoutW(current, WM_GETTEXT, ARRAYSIZE(name), reinterpret_cast<LPARAM>(name),
                                      SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 500, &length) || !length) return false;
             ++captions;
-            return std::wstring_view(name).ends_with(value);
+            const std::wstring_view description(name);
+            return description.ends_with(value) && description.find(detail) != description.npos;
         };
         // A click can leave the first tile hot while the title chooser and
         // settings are open. A move inside that same tile is not an entry.
@@ -417,7 +481,105 @@ void exercise(const wchar_t* executable, bool grouped)
             for (int i = 0; i < 4; ++i) key(VK_RIGHT);
             key(VK_RETURN);
             dock.wait([&] { return !popup() && GetForegroundWindow() == windows[5]; }, "fifth window unreachable");
-            append(6, 31);
+
+            // A replacement takes the same title and screen coordinates but
+            // always gets a new token. Wait for both catalog publications.
+            const auto replaceFocused = [&](int index, int total) {
+                wchar_t caption[32]{};
+                require(GetWindowTextW(windows[index], caption, ARRAYSIZE(caption)) > 0, "fixture title");
+                const auto old = popup();
+                require(old != nullptr, "missing picker before retiring focused fixture");
+                retire(windows[index]);
+                const auto guarded = [&](int count) {
+                    const auto nearest = std::to_wstring(std::min(index, total - 1)) + L"/" + std::to_wstring(count);
+                    return position(L"请重新选择", nearest);
+                };
+                dock.wait([&] {
+                    return observed() == total - 1 && popup() != old && guarded(total - 1);
+                }, "closed target remained selectable");
+                if (index == total) {
+                    send(panel, WM_KEYDOWN, VK_END, 0);
+                    require(guarded(total - 1), "stationary End cleared the reselect guard");
+                }
+                const auto afterClose = popup();
+                createWindow(index, caption);
+                dock.wait([&] {
+                    return observed() == total && popup() != afterClose && guarded(total);
+                }, "replacement lost the reselect guard");
+                const auto refreshed = popup();
+                key(VK_RETURN);
+                // A real selection dismisses the picker and blocks further
+                // navigation. The same picker must acknowledge our next keys.
+                key(VK_HOME);
+                key(VK_END);
+                const auto last = std::to_wstring(total) + L"/" + std::to_wstring(total);
+                dock.wait([&] { return popup() == refreshed && position(last.c_str()); },
+                          "stale Enter consumed the picker");
+                require(GetForegroundWindow() != windows[index], "stale focus selected replacement");
+            };
+
+            // Establish token order independently of EnumWindows Z order.
+            // Keep window 5 in front as a witness to any unintended switch.
+            append(6, 6);
+            append(7, 7);
+            append(8, 12);
+            require(AllowSetForegroundWindow(dock.info.dwProcessId), "grant second-page switch");
+            key(VK_HOME);
+            require(open(), "missing twelve-window preview");
+            const auto sixth = [&] {
+                key(VK_HOME);
+                key(VK_NEXT);
+                key(VK_RIGHT);
+                dock.wait([&] { return position(L"6/12"); }, "second-page target unreachable");
+            };
+            sixth();
+            const auto beforeRename = popup();
+            wchar_t duplicate[32]{};
+            require(GetWindowTextW(windows[6], duplicate, ARRAYSIZE(duplicate)) > 0 &&
+                    SetWindowTextW(windows[7], duplicate), "duplicate neighboring title");
+            dock.wait([&] { return popup() != beforeRename && position(L"6/12"); },
+                      "sibling rename moved second-page focus");
+            replaceFocused(6, 12);
+            require(GetForegroundWindow() == windows[5], "stale Enter switched to another card");
+
+            // Window 7 moved into the vacated sixth slot. A fresh selection
+            // must resolve its enabled modal, never the disabled owner or
+            // the new same-title window at the original screen position.
+            sixth();
+            const auto owner = windows[7];
+            EnableWindow(owner, FALSE);
+            dock.wait([&] { return position(L"6/12", L"暂不可切换"); }, "disabled owner not announced");
+            const auto disabledPicker = popup();
+            key(VK_RETURN);
+            key(VK_RIGHT);
+            dock.wait([&] { return popup() == disabledPicker && position(L"7/12"); },
+                      "disabled selection consumed the picker");
+            require(GetForegroundWindow() == windows[5], "disabled owner redirected the switch");
+            key(VK_LEFT);
+            dock.wait([&] { return position(L"6/12", L"暂不可切换"); }, "disabled owner lost its slot");
+
+            const auto modal = CreateWindowExW(0, wc.lpszClassName, L"Vitra cycle dialog",
+                WS_POPUP | WS_CAPTION, 60, 60, 200, 96, owner, nullptr, wc.hInstance, nullptr);
+            require(modal != nullptr, "create owned dialog");
+            ShowWindow(modal, SW_SHOWNOACTIVATE);
+            dock.wait([&] {
+                DWORD cloaked{};
+                return GetWindow(owner, GW_ENABLEDPOPUP) == modal && IsWindowVisible(modal) &&
+                       SUCCEEDED(DwmGetWindowAttribute(modal, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+                       !cloaked && position(L"6/12", L"有对话框");
+            }, "owned dialog not ready for explicit selection");
+            require(GetForegroundWindow() == windows[5], "dialog took focus before explicit selection");
+            require(AllowSetForegroundWindow(dock.info.dwProcessId), "grant modal switch");
+            key(VK_RETURN);
+            dock.wait([&] { return !popup() && GetForegroundWindow() == modal; },
+                      "second-page selection missed the enabled modal");
+            EnableWindow(owner, TRUE);
+            SetForegroundWindow(windows[5]);
+            dock.wait([&] { return GetForegroundWindow() == windows[5]; }, "return from modal selection");
+            require(DestroyWindow(modal), "close owned dialog");
+            std::puts("Dock preview: 12 windows, second-page focus, same-title substitution, disabled and modal switch passed");
+
+            append(13, 31);
             append(32, 32);
             require(AllowSetForegroundWindow(dock.info.dwProcessId), "grant preview switch");
             key(VK_HOME);
@@ -433,16 +595,7 @@ void exercise(const wchar_t* executable, bool grouped)
             const auto priorTitle = popup();
             require(SetWindowTextW(windows[32], L"Renamed"), "rename fixture");
             dock.wait([&] { return position(L"32/32") && popup() != priorTitle; }, "rename lost keyboard focus");
-            const auto old = popup();
-            require(DestroyWindow(windows[32]), "retire last fixture");
-            windows[32] = nullptr;
-            dock.wait([&] { return observed() == 31 && popup() != old && position(L"请重新选择"); },
-                      "preview not refreshed");
-            append(32, 32);
-            key(VK_RETURN);
-            const auto before = GetTickCount64();
-            dock.wait([&] { return GetTickCount64() - before >= 300; }, "selection expiry");
-            require(popup() && GetForegroundWindow() != windows[32], "stale focus selected replacement");
+            replaceFocused(32, 32);
             key(VK_ESCAPE);
             dock.wait([&] { return !popup(); }, "stale picker remained");
             std::puts("Dock preview: 5th, 32nd, Escape, title changes and same-position replacement passed");
@@ -490,6 +643,13 @@ void exercise(const wchar_t* executable, bool grouped)
     DWORD code{};
     require(WaitForSingleObject(dock.info.hProcess, 5000) == WAIT_OBJECT_0 &&
             GetExitCodeProcess(dock.info.hProcess, &code) && !code, "unclean Dock exit");
+    if (keepFocus) {
+        const auto slot = std::find(windows.begin(), windows.end(), keepFocus);
+        require(slot != windows.end() && !handoff.window && GetForegroundWindow() == keepFocus &&
+                dock_fixture::setModel(keepFocus, {}), "lost foreground before fixture handoff");
+        handoff.window = keepFocus;
+        *slot = nullptr;
+    }
     std::ifstream after(file, std::ios::binary);
     using Reader = std::istreambuf_iterator<char>;
     require(std::string(Reader(after), Reader{}) == profile, "cycle mutated the profile");
@@ -503,9 +663,10 @@ int wmain(int argc, wchar_t** argv)
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
     struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
     try {
-        exercise(argv[1], false);
+        FocusHandoff handoff;
+        exercise(argv[1], false, handoff);
         std::puts("Dock cycle: live three-window ring, close, chooser and unchanged profile passed");
-        exercise(argv[1], true);
+        exercise(argv[1], true, handoff);
         std::puts("Dock grouping: Rust launcher hints, native window cycling and chooser passed");
     } catch (const fs::filesystem_error&) {
         std::fputs("Dock cycle: could not prepare isolated profile\n", stderr);

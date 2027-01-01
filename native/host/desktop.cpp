@@ -447,7 +447,7 @@ struct Panel {
         if (action == VG_EDIT_CANCEL) editor.close();
     }
 
-    void editKey(WPARAM key)
+    void editKey(WPARAM key, bool preferDock = false)
     {
         if (!canEdit()) {
             if (bar && !blocked() && (!visual || !registered)) bar->notice(L"窗口保护不可用，无法打开设置");
@@ -460,7 +460,7 @@ struct Panel {
             return;
         }
         const auto& initial = view.params.size ? view.params : *defaults;
-        if (!editor.open(input, initial, *defaults, bar ? &savedStyle : nullptr, live)) {
+        if (!editor.open(input, initial, *defaults, bar ? &savedStyle : nullptr, live, preferDock)) {
             if (bar) bar->notice(L"无法安全显示琉境设置");
             else MessageBeep(MB_ICONWARNING);
         } else if (captureFault && !live) {
@@ -1160,6 +1160,21 @@ struct Panel {
             }
             else if (!live && !session && !demo) request(view.material);
             else if (bar && demo) bar->notice(L"请先按 F4 退出演示模式");
+            return 0;
+        }
+        if (msg == dock::Launcher::settingsRequested) {
+            // The message carries no command. Consume one in-process choice
+            // synchronously, after the search window has relinquished focus.
+            if (!bar || w || l) return 0;
+            const auto page = bar->takeSettings();
+            if (!page || closing || demo || choosingBinding || displays.isolated() ||
+                editor.visible() || !verifyDisplayScope() || !canEdit()) return 0;
+            if (*page == dock::launcher::SettingsPage::Material && !live) {
+                bar->notice(L"材质设置需要实时玻璃 · 请按 F5 确认授权");
+                return 0;
+            }
+            bar->cancelActions();
+            editKey(VK_F2, *page == dock::launcher::SettingsPage::Dock);
             return 0;
         }
         if (msg == MaterialEditor::changed) {
