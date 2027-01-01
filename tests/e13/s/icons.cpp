@@ -1,11 +1,15 @@
 // Test only generated pixels, private PNGs and synthetic source identities.
 #include "icon_pack.h"
+#include "reader_fixture.h"
 #include "visuals.h"
 #include "vitra_preferences.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <semaphore>
 #include <stdexcept>
 
 namespace {
@@ -48,6 +52,121 @@ atrium::IconImage cachePixels(IconCache& cache, const IconSource& source)
 BYTE cached(IconCache& cache, const IconSource& source)
 {
     return red(cachePixels(cache, source));
+}
+
+// Order publication, not I/O, so a stale result really crosses the new
+// request. Bounded waits also release workers if a fixture assertion fails.
+struct Gate {
+    std::binary_semaphore arrived{0}, resume{0};
+    std::atomic_bool expired{};
+    void hold()
+    {
+        arrived.release();
+        if (!resume.try_acquire_for(std::chrono::seconds(10))) expired = true;
+    }
+    void wait() { require(arrived.try_acquire_for(std::chrono::seconds(5)), "worker did not reach gate"); }
+};
+
+void reconnect(const fs::path& tree)
+{
+    using namespace vitra::dock::stack;
+    using dock_fixture::waitBatch;
+    const auto root = tree / L"volume", child = root / L"icons", retired = tree / L"retired";
+    require(fs::create_directories(child), "reconnect tree");
+    const auto seed = tree / L"seed.png";
+    png(seed, 41);
+    for (size_t i = 0; i <= Reader::batchSize; ++i)
+        require(fs::copy_file(seed, child / (std::to_wstring(i) + L".png")), "private icon page");
+
+    static Gate pixels, page;
+    static std::atomic_bool holdNext{};
+    Reader reader([](const Batch& b) -> DWORD {
+        static bool unplug = true;
+        if (b.number == 1 && std::exchange(unplug, false)) return ERROR_DEVICE_NOT_CONNECTED;
+        if (holdNext.exchange(false)) page.hold();
+        return ERROR_SUCCESS;
+    });
+    const auto open = [&] { return reader.open(root.native(), L"icons"); };
+    const auto initial = open();
+    const auto first = waitBatch(reader, initial);
+    require(first.more && first.entries.size() == Reader::batchSize, "first icon page");
+    const auto selected = first.entries.front();
+    require(validateFile(first, selected) == Error::None, "initial selection");
+
+    IconPack pack;
+    IconSource source{31, 510, nullptr, 0, (tree / L"Item.lnk").native()};
+    const auto draft = pack.preview(source.file, selected.path, 32);
+    require(draft && pack.apply(source.file, *draft), "private override");
+    const auto pending = pack.preview(source.file, selected.path, 32);
+    pack.decorate(source, L"");
+    const auto revision = source.revision;
+    static std::atomic_uint loads{};
+    static BYTE heldRed{};
+    IconCache cache([](const IconSource& item, int size) {
+        auto image = loadDecoratedIcon(item, size);
+        if (++loads == 1) {
+            heldRed = red(image);
+            pixels.hold();
+        }
+        return image;
+    });
+    cache.start(nullptr);
+    const auto update = [&] { cache.update({&source, 1}, 32, GetTickCount64()); };
+    update();
+    pixels.wait();
+    const auto loss = waitBatch(reader, initial);
+    require(heldRed == 41 && loss.error == Error::Disconnected && !loss.more && loss.entries.empty() &&
+            validateFile(loss, selected) == Error::Disconnected, "disconnect authorized previous page");
+    pack.invalidate();
+    pack.decorate(source, L"");
+    update();
+    require(pending && !pack.apply(source.file, *pending) && source.revision != revision &&
+            pack.overrides().at(source.file) == selected.path, "disconnect lost override or kept draft");
+
+    // Keep the old file alive so the filesystem cannot reuse its ID.
+    fs::rename(selected.path, tree / L"saved.png");
+    png(selected.path, 203);
+    require(currentDirectory(first) && validateFile(first, selected) == Error::Changed, "same path aliased");
+    const auto reread = [&](uint64_t request) {
+        Batch batch;
+        std::optional<Entry> hit;
+        do {
+            batch = waitBatch(reader, request);
+            require(batch.request == request && batch.error == Error::None, "stale reconnect batch");
+            for (const auto& entry : batch.entries)
+                if (entry.path == selected.path) hit = entry;
+        } while (batch.more);
+        require(hit && validateFile(batch, *hit) == Error::None, "missing reselected file");
+        return std::pair{std::move(batch), *hit};
+    };
+    const auto [sameRoot, replaced] = reread(open());
+    require(sameRoot.rootIdentity == first.rootIdentity && replaced.identity != selected.identity &&
+            validateFile(sameRoot, selected) == Error::Changed, "old selection survived reconnect");
+
+    fs::rename(root, retired);
+    require(fs::create_directory(root), "new volume root");
+    fs::rename(retired / L"icons", child);
+    require(!currentDirectory(sameRoot) && validateFile(sameRoot, replaced) == Error::Changed,
+            "replacement root inherited prior selection");
+    holdNext = true;
+    const auto outdated = open();
+    page.wait();
+    const auto current = open();
+    page.resume.release();
+    const auto [fresh, latest] = reread(current);
+    require(!page.expired && !reader.take(outdated) && !reader.take(initial) &&
+            fresh.rootIdentity != sameRoot.rootIdentity && fresh.identity == sameRoot.identity &&
+            latest.identity == replaced.identity && validateFile(fresh, replaced) == Error::Changed &&
+            validateFile(loss, latest) == Error::Disconnected, "late batch or root identity reused");
+
+    pack.invalidate();
+    pack.decorate(source, L"");
+    update();
+    require(cache.busy() && cache.find(source.app).Empty(), "premature icon publication");
+    pixels.resume.release();
+    require(cached(cache, source) == 203 && !pixels.expired && loads == 2 && cache.bytes() == 4096 &&
+            pack.overrides().at(source.file) == latest.path, "late pixels replaced current override");
+    std::puts("S6 reconnect: disconnected, same-path file, replaced root, late batch and stale pixels 41->203 passed");
 }
 
 void midnight(IconCache& cache)
@@ -131,6 +250,7 @@ void exercise()
         fs::path path;
         ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
     } cleanup{root};
+    reconnect(root);
     const auto folder = root / L"pack";
     require(fs::create_directory(folder), "pack directory");
     const auto packed = folder / L"编辑器.png", chosen = root / L"个人.png", other = root / L"另一项.png";
