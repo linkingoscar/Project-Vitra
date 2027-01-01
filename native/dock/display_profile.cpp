@@ -1,4 +1,5 @@
 #include "display_profile.h"
+#include "display_probe.h"
 #include "profile_directory.h"
 #include "vitra_preferences.h"
 #include <algorithm>
@@ -174,6 +175,7 @@ bool profiles::Map::save(Map next)
 
 int profiles::prepare(std::vector<Screen> screens)
 {
+    if (const auto source = scriptedDisplays()) screens = source();
     const auto map = load();
     const auto satellite = displayKey();
     auto start = std::make_shared<Scope>();

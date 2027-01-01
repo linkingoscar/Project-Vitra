@@ -785,7 +785,11 @@ void Bar::startIndex()
         indexer = std::thread([this, generation = indexGeneration] {
             const auto hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             if (SUCCEEDED(hr)) {
-                try { pendingIndex = indexSnapshot(cancelIndex); }
+                try {
+                    const auto programs = scriptedPrograms();
+                    pendingIndex = programs.empty() ? indexSnapshot(cancelIndex) :
+                        detail::programSnapshot({{programs}}, cancelIndex, GetTickCount64() + 5000);
+                }
                 catch (...) { pendingIndex = {}; }
                 CoUninitialize();
             }

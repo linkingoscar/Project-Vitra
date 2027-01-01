@@ -7,6 +7,7 @@
 #include "dock_pin_fixture.h"
 #include "dock_fixture_model.h"
 #include "material_editor.h"
+#include "desktop_session.h"
 
 #include <algorithm>
 #include <array>
@@ -57,18 +58,24 @@ std::string profileBytes(bool grouped, fs::path& cleanup)
 
 struct Profile {
     fs::path folder, launcher;
-    ~Profile()
+    bool clean()
     {
+        if (folder.empty()) return true;
         if (!launcher.empty()) DeleteFileW(launcher.c_str());
         const auto settings = folder / L"Vitra";
         DeleteFileW((settings / L"dock-v1.txt").c_str());
         DeleteFileW((settings / L"dock-materials.json").c_str());
         DeleteFileW((settings / L"dock-materials.json.bak").c_str());
         DeleteFileW((settings / L"dock-materials.json.lock").c_str());
+        DeleteFileW((settings / L"display-links.v1").c_str());
         DeleteFileW((settings / L"display-links.v1.lock").c_str());
+        RemoveDirectoryW((settings / L"display-0000000000006102").c_str());
         RemoveDirectoryW(settings.c_str());
-        RemoveDirectoryW(folder.c_str());
+        if (!RemoveDirectoryW(folder.c_str())) return false;
+        folder.clear();
+        return true;
     }
+    ~Profile() { clean(); }
 };
 
 struct Child {
@@ -117,6 +124,166 @@ void post(HWND window, UINT msg, WPARAM w, LPARAM l)
 {
     require(PostMessageW(window, msg, w, l) != FALSE, "could not queue fixture message");
 }
+
+// One primary process, its real presentation channel, two successive
+// satellite processes and a synthetic, one-frame-per-source desktop.
+struct PresentationCycle {
+    const Child& dock;
+    HWND panel;
+    HWND cancelled{};
+    UINT_PTR firstEpoch{}, frozenReads{};
+
+    UINT_PTR value(PCWSTR name) const { return reinterpret_cast<UINT_PTR>(GetPropW(panel, name)); }
+    void mark(PCWSTR name, UINT_PTR n = 1) const
+    {
+        require(SetPropW(panel, name, reinterpret_cast<HANDLE>(n)), "could not mark presentation fixture");
+    }
+    void key(WPARAM button) const { post(panel, WM_KEYDOWN, button, 0); }
+    bool glass() const { return dock.visible(L"VitraDockSurface") != nullptr; }
+    bool retired() const
+    {
+        DWORD affinity{};
+        return value(L"TestJoined") && value(L"TestJoined") == value(L"TestCaptureEpoch") &&
+               !value(L"TestLiveEpoch") && !glass() &&
+               (!GetWindowDisplayAffinity(panel, &affinity) || affinity == WDA_NONE);
+    }
+    bool report(unsigned stopped, unsigned total, unsigned satellites) const
+    {
+        return value(L"TestPresentationTotal") == total && value(L"TestPresentationStopped") == stopped &&
+               value(L"TestSatelliteReady") == satellites;
+    }
+    template<class Predicate>
+    void wait(Predicate ready, const char* reason) const
+    {
+        try {
+            dock.wait([&] {
+                if (cancelled) require(IsIconic(cancelled), "cancelled Genie intent reactivated its target");
+                if (frozenReads)
+                    require(!glass() && !value(L"TestLiveEpoch") && value(L"TestFrameReads") == frozenReads,
+                            "old desktop returned before a fresh frame");
+                return ready();
+            }, reason);
+        } catch (...) {
+            std::fprintf(stderr, "cycle F4: stopped=%zu/%zu ready=%zu round=%zu stale=%zu "
+                         "epoch=%zu joined=%zu prompts=%zu sources=%zu frames=%zu surface=%d\n",
+                         value(L"TestPresentationStopped"), value(L"TestPresentationTotal"),
+                         value(L"TestSatelliteReady"), value(L"TestSatelliteRound"), value(L"TestStaleReceipt"),
+                         value(L"TestCaptureEpoch"), value(L"TestJoined"), value(L"TestConsentRequests"),
+                         value(L"TestStaticSources"), value(L"TestFrameReads"), glass());
+            throw;
+        }
+    }
+
+    void arm(HWND window)
+    {
+        require(!value(L"TestConsentRequests") && !glass(), "cycle should start solid");
+        // Get a real completed round to replay. Its identifier is unrelated
+        // to the desktop epoch and survives only in the controller.
+        cancelled = window;
+        key(VK_F4);
+        wait([&] { return !dock.visible(L"VitraWindowEffects") && report(2, 2, 1) &&
+                          value(L"TestSatelliteRound") && retired(); },
+             "no initial presentation receipt");
+        const auto previous = value(L"TestSatelliteRound");
+        key(VK_F4);
+        wait([&] { return report(0, 0, 1) && !value(L"TestSatelliteRound") && retired(); },
+             "initial presentation was not released");
+        mark(L"TestHoldReceipt", previous);
+        key(VK_F5);
+        wait([&] {
+            return glass() && value(L"TestConsentRequests") == 1 && value(L"TestFrameReads") == 1 &&
+                   value(L"TestStaticSources") == 1 && !value(L"TestJoined") && value(L"TestLiveEpoch") &&
+                   value(L"TestLiveEpoch") == value(L"TestCaptureEpoch");
+        }, "missing first synthetic glass frame");
+        firstEpoch = value(L"TestCaptureEpoch");
+    }
+
+    void unplug() const
+    {
+        mark(L"TestSatelliteOffline");
+        post(panel, WM_DISPLAYCHANGE, 0, 0);
+        wait([&] { return report(1, 1, 0) && retired(); }, "satellite was not reaped during F4");
+        // Its process has exited. The next report must come from a new
+        // channel even though the presentation round itself is unchanged.
+        RemovePropW(panel, L"TestSatelliteRound");
+        RemovePropW(panel, L"TestStaleReceipt");
+    }
+
+    UINT_PTR pendingReceipt() const
+    {
+        wait([&] {
+            const auto current = value(L"TestSatelliteRound");
+            return current && current != value(L"TestHoldReceipt") && value(L"TestStaleReceipt") == current &&
+                   report(1, 2, 1) && retired();
+        }, "missing stale receipt or it incorrectly stopped the new round");
+        const auto current = value(L"TestSatelliteRound");
+        const auto poll = value(L"TestPresentationPoll");
+        wait([&] { return value(L"TestPresentationPoll") > poll; }, "presentation polling stalled");
+        require(report(1, 2, 1) && value(L"TestSatelliteRound") == current,
+                "old receipt credited on the next poll");
+        return current;
+    }
+
+    void replayFrame() const
+    {
+        RemovePropW(panel, L"TestOldFrameRejected");
+        DWORD_PTR result{};
+        require(SendMessageTimeoutW(panel, vitra::DesktopSession::changed, firstEpoch, 0,
+                                    SMTO_ABORTIFHUNG, 3000, &result) &&
+                value(L"TestOldFrameRejected") == firstEpoch, "old frame event was not rejected");
+    }
+
+    void interrupt()
+    {
+        key(VK_F4);
+        wait([&] {
+            return !dock.visible(L"VitraWindowEffects") && value(L"TestCaptureEpoch") > firstEpoch && retired();
+        }, "F4 did not cancel the restore and retire capture");
+        frozenReads = value(L"TestFrameReads");
+        require(frozenReads == 1, "unexpected synthetic desktop reads");
+        const auto round = pendingReceipt();
+        unplug();
+        require(RemovePropW(panel, L"TestSatelliteOffline"), "satellite already online");
+        post(panel, WM_DISPLAYCHANGE, 0, 0);
+        require(pendingReceipt() == round, "replug lost the active F4 round");
+        replayFrame();
+        require(RemovePropW(panel, L"TestHoldReceipt"), "lost receipt hold");
+        wait([&] { return report(2, 2, 1) && retired(); }, "current satellite receipt not counted");
+        unplug();
+        key(VK_F4);
+        wait([&] { return report(0, 0, 0) && retired(); }, "presentation did not exit solid");
+        replayFrame();
+        require(value(L"TestConsentRequests") == 1, "presentation requested capture without F5");
+
+        // A new grant with a missing first frame is the most dangerous time
+        // to see a delayed successful present from the *previous* worker.
+        const auto released = value(L"TestCaptureEpoch");
+        mark(L"TestSuppressSeed");
+        key(VK_F5);
+        wait([&] {
+            return value(L"TestConsentRequests") == 2 && value(L"TestStaticSources") == 2 &&
+                   value(L"TestCaptureEpoch") > released && !value(L"TestJoined");
+        }, "silent capture source did not start");
+        const auto silent = value(L"TestCaptureEpoch");
+        replayFrame();
+        wait([&] { return value(L"TestCaptureEpoch") > silent && retired(); },
+             "missing first frame did not time out solid");
+        require(RemovePropW(panel, L"TestSuppressSeed") && value(L"TestConsentRequests") == 2 &&
+                value(L"TestStaticSources") == 2, "silent worker retried or recovered without a new grant");
+        frozenReads = 0;
+        key(VK_F5);
+        wait([&] {
+            return glass() && value(L"TestConsentRequests") == 3 && value(L"TestStaticSources") == 3 &&
+                   value(L"TestFrameReads") == 2 && !value(L"TestJoined") && value(L"TestLiveEpoch") > silent &&
+                   value(L"TestLiveEpoch") == value(L"TestCaptureEpoch");
+        }, "a fresh frame did not restore glass after new consent");
+        key(VK_F4);
+        wait([&] { return report(1, 1, 0) && retired(); }, "final presentation did not retire capture");
+        require(!dock.visible(L"VitraWindowEffects"), "presentation resurrected the cancelled flight");
+        std::puts("Dock F4: Genie restore cancelled, replug inherited stop, stale receipts and old frame "
+                  "events rejected, missing seed stayed solid, fresh consent and frame passed");
+    }
+};
 
 // Keep a foreground window of this controller alive between the two Dock
 // processes. It is destroyed before the next Dock can enumerate windows.
@@ -195,6 +362,13 @@ void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
     Child dock;
     STARTUPINFOW start{sizeof(start)};
     std::wstring command = L"\"" + std::wstring(executable) + L"\" --solid";
+    // Only the first synthetic host and its descendants run the display
+    // replay. The grouping and launcher checks retain their solid profile.
+    require(SetEnvironmentVariableW(L"VITRA_TEST_DISPLAY_PAIR", grouped ? nullptr : L"1") &&
+            SetEnvironmentVariableW(L"VITRA_SYNTHETIC_RECOVERY", grouped ? nullptr : L"1") &&
+            SetEnvironmentVariableW(L"VITRA_TEST_ALLOW_REVEAL", grouped ? nullptr : L"2") &&
+            SetEnvironmentVariableW(L"VITRA_TEST_STATIC_EDGE", grouped ? nullptr : L"1"),
+            "could not isolate synthetic capture");
     require(CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
                            &start, &dock.info), "synthetic Dock startup");
     HWND panel{};
@@ -339,31 +513,42 @@ void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
             minimize(minimized);
             require(popup() != nullptr, "missing complete minimize flight");
             dock.wait([&] { return !popup() && IsIconic(minimized); }, "minimize did not finish");
-            key(VK_HOME);
-            key(VK_RETURN);
-            dock.wait([&] {
-                const auto flight = popup();
-                BYTE alpha{};
-                return flight && IsIconic(minimized) &&
-                       GetLayeredWindowAttributes(flight, nullptr, &alpha, nullptr) && alpha;
-            }, "independent restore missing a visible frame before activation");
+            const auto startRestore = [&] {
+                key(VK_HOME);
+                key(VK_RETURN);
+                dock.wait([&] {
+                    const auto flight = popup();
+                    BYTE alpha{};
+                    return flight && IsIconic(minimized) &&
+                           GetLayeredWindowAttributes(flight, nullptr, &alpha, nullptr) && alpha;
+                }, "independent restore missing a visible frame before activation");
+            };
+            startRestore();
             dock.wait([&] { return !popup() && !IsIconic(minimized); }, "independent restore did not land");
             std::puts("Dock Genie: completed minimize, independent visual restore and real window landing passed");
 
-            const auto stopped = minimize(minimized);
+            minimize(minimized);
             require(popup() != nullptr, "missing flight before presentation");
-            key(VK_F4);
-            dock.wait([&] { return !popup(); }, "presentation left motion visible");
-            require(IsIconic(stopped), "cancelled animation restored a user window");
+            PresentationCycle presentation{dock, panel};
+            presentation.arm(minimized);
+            startRestore();
+            presentation.interrupt();
             std::puts("Dock Genie: real menu, keyboard reversal, exact window restore and F4 passed");
             // F4 correctly leaves the sole fixture minimized. A new explicit
             // command can restore it without restarting any animation.
             key(VK_HOME);
             key(VK_RETURN);
-            waitForeground(stopped, "explicit restore did not return foreground to the controller");
+            waitForeground(minimized, "explicit restore did not return foreground to the controller");
             require(!popup(), "presentation restarted the Genie overlay");
-            keepFocus = stopped;
+            keepFocus = minimized;
         } else {
+            require(!GetEnvironmentVariableW(L"GITHUB_ACTIONS", nullptr, 0),
+                    "Windows Actions requires the real DWM Genie and presentation replay");
+            PresentationCycle presentation{dock, panel};
+            key(VK_F4);
+            presentation.wait([&] { return presentation.report(2, 2, 1) && presentation.retired(); },
+                              "fallback presentation did not settle");
+            presentation.unplug();
             std::puts("Dock Genie: DWM animation unavailable, system minimize only");
         }
     }
@@ -638,7 +823,8 @@ void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
         require(hoverPassed, "hover did not open the full group");
         require(keyboardOpened, "keyboard preview fell back to title menu");
     }
-    require(!GetPropW(panel, L"TestConsentRequests"), "unexpected capture request");
+    require(reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")) == (keepFocus ? 3u : 0u),
+            "unexpected capture request");
     post(panel, WM_CLOSE, 0, 0);
     DWORD code{};
     require(WaitForSingleObject(dock.info.hProcess, 5000) == WAIT_OBJECT_0 &&
@@ -653,6 +839,8 @@ void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
     std::ifstream after(file, std::ios::binary);
     using Reader = std::istreambuf_iterator<char>;
     require(std::string(Reader(after), Reader{}) == profile, "cycle mutated the profile");
+    after.close();
+    require(cleanup.clean(), "unexpected file or open handle in isolated Dock profiles");
 }
 } // namespace
 

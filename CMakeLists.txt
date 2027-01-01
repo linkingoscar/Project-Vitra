@@ -153,11 +153,14 @@ if(BUILD_TESTING)
     add_test(NAME dock.repair COMMAND vitra_dock_window --repair
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
     set_tests_properties(dock.repair PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+    add_test(NAME dock.grid COMMAND vitra_dock_window --grid
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
+    set_tests_properties(dock.grid PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
     add_executable(vitra_dock_cycle tests/dock_cycle.cpp)
-    target_include_directories(vitra_dock_cycle PRIVATE native/host abi)
-    target_link_libraries(vitra_dock_cycle PRIVATE vitra_modules crypt32 ole32 shell32 uuid propsys dwmapi)
+    target_include_directories(vitra_dock_cycle PRIVATE native/capture)
+    target_link_libraries(vitra_dock_cycle PRIVATE vitra_scene crypt32 ole32 shell32 uuid propsys dwmapi)
     add_test(NAME dock.cycle COMMAND vitra_dock_cycle "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
-    set_tests_properties(dock.cycle PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+    set_tests_properties(dock.cycle PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
     set_tests_properties(dock.preview PROPERTIES TIMEOUT 45)
     set_tests_properties(dock.catalog dock.window PROPERTIES RUN_SERIAL TRUE TIMEOUT 45)
 

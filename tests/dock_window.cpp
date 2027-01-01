@@ -1,5 +1,5 @@
 // Inspect our own windows only. Pinning uses a synthetic picker. Repair uses
-// the owned default-No review dialog. No screenshots or launcher clicks.
+// the owned default-No review dialog. Grid actions never launch a tile.
 #include <windows.h>
 #include <wtsapi32.h>
 #include "bar.h"
@@ -567,6 +567,8 @@ void withInstance(const wchar_t* path, bool solid, Exercise test, bool normalSho
     CloseHandle(child.hProcess);
 }
 
+#include "e13/i/grid.h"
+
 // Read only the static text of our child's own, default-No repair dialog.
 // Never find a confirmation by title alone or send desktop-wide keystrokes.
 HWND reviewDialog(const PROCESS_INFORMATION& child, HWND panel, bool second,
@@ -663,20 +665,29 @@ void repairScenario(const wchar_t* executable)
     const auto sandbox = fs::canonical(fs::current_path());
     const auto root = sandbox / tag;
     const auto dir = root / L"Vitra";
+    const auto programs = root / L"Programs";
     const auto profile = dir / L"dock-v1.txt";
-    require(fs::create_directory(root) && fs::create_directory(dir) &&
-            SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()), "isolate repair directory");
+    require(fs::create_directory(root) && fs::create_directory(dir) && fs::create_directory(programs) &&
+            SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()) &&
+            SetEnvironmentVariableW(L"VITRA_TEST_PROGRAMS", programs.c_str()), "isolate repair directory");
     const auto signal = L"Local\\" + tag;
     struct Guard {
         HANDLE value;
         ~Guard() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
     } guard{CreateEventW(nullptr, TRUE, FALSE, signal.c_str())};
+    const auto lockProfile = [&] {
+        const auto lock = CreateFileW((dir / L"dock-v1.txt.lock").c_str(), GENERIC_READ, 0, nullptr,
+                                      OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(lock != INVALID_HANDLE_VALUE, "hold profile lock");
+        return Guard{lock};
+    };
     require(guard.value && GetLastError() != ERROR_ALREADY_EXISTS &&
             SetEnvironmentVariableW(L"VITRA_TEST_REPAIR_EVENT", signal.c_str()), "repair sentinel");
     wchar_t self[1024]{};
     const auto n = GetModuleFileNameW(nullptr, self, ARRAYSIZE(self));
     require(n && n < ARRAYSIZE(self), "controller path");
     const auto link = root / L"工作.lnk";
+    const auto moved = programs / link.filename();
     const auto target = root / L"LinkTarget.exe";
     const auto old = root / L"app-1.9" / L"Editor.exe";
     const auto next = root / L"app-1.10" / L"Editor.exe";
@@ -685,6 +696,9 @@ void repairScenario(const wchar_t* executable)
             "prepare private executable fixtures");
     const auto writeLink = [&](const wchar_t* args) {
         dock_fixture::shortcut(link, root, target.native(), args);
+    };
+    const auto writeCandidate = [&](const wchar_t* args) {
+        dock_fixture::shortcut(moved, root, target.native(), args);
     };
     const auto resolved = [](const fs::path& path) {
         auto app = vitra::dock::resolveLaunch(path.native());
@@ -718,6 +732,8 @@ void repairScenario(const wchar_t* executable)
     }
     writeLink(L"--profile=work");
     const auto revised = resolved(link);
+    writeCandidate(L"--profile=work");
+    const auto recovered = resolved(moved);
     require(fs::remove(old), "simulate application upgrade");
     const auto stored = [&] { return dock_fixture::profileData(prefix(profile), false); };
 
@@ -753,9 +769,7 @@ void repairScenario(const wchar_t* executable)
                 require(prefix(profile) == cipher, "late target change was committed");
                 writeLink(L"--profile=work");
                 {
-                    Guard lock{CreateFileW((dir / L"dock-v1.txt.lock").c_str(), GENERIC_READ, 0, nullptr,
-                                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)};
-                    require(lock.value != INVALID_HANDLE_VALUE, "hold profile lock");
+                    const auto lock = lockProfile();
                     answer(review(), IDYES, BindingOutcome::Failed);
                     require(prefix(profile) == cipher, "failed repair modified old file");
                 }
@@ -786,12 +800,46 @@ void repairScenario(const wchar_t* executable)
                 answer(reviewDialog(child, panel, true, old.native(), next.native()), IDYES, BindingOutcome::Saved);
                 require(stored() == record(revised, upgraded), "numeric upgrade or order changed");
                 std::puts("Dock repair: actual menu, cancel, late change, busy writer, retry, undo and upgrade passed");
+
+                // Only the source changes. Every attempt must rediscover the
+                // same unique Programs link, including after a failed save.
+                require(fs::remove(link), "remove original shortcut");
+                const auto baseline = prefix(profile);
+                const auto missing = [&] {
+                    return reviewDialog(child, panel, false, L"来源　" + link.native(), L"来源　" + moved.native());
+                };
+                const auto reject = [&](HWND reviewWindow, BindingOutcome outcome) {
+                    answer(reviewWindow, IDYES, outcome);
+                    require(prefix(profile) == baseline, "stale or failed recovery changed encrypted pins");
+                };
+                prompt = missing();
+                writeLink(L"--profile=work");
+                reject(prompt, BindingOutcome::Stale);
+                require(fs::remove(link), "remove restored shortcut");
+
+                prompt = missing();
+                const auto other = programs / L"LinkTarget.lnk";
+                require(fs::copy_file(moved, other), "introduce a second verified source");
+                reject(prompt, BindingOutcome::Stale);
+                require(fs::remove(other), "remove duplicate candidate");
+
+                prompt = missing();
+                writeCandidate(L"--profile=Work");
+                reject(prompt, BindingOutcome::Stale);
+                writeCandidate(L"--profile=work");
+                {
+                    const auto lock = lockProfile();
+                    reject(missing(), BindingOutcome::Failed);
+                }
+                answer(missing(), IDYES, BindingOutcome::Saved);
+                require(stored() == record(recovered, upgraded), "missing link recovery changed another pin or order");
+                std::puts("Dock repair: original returned, duplicate, changed args, blocked write and retry passed");
             } else {
-                require(stored() == record(revised, upgraded), "repair did not survive restart");
-                writeLink(L"--profile=AfterRestart");
+                require(stored() == record(recovered, upgraded), "repair did not survive restart");
+                writeCandidate(L"--profile=AfterRestart");
                 answer(reviewDialog(child, panel, false, L"--profile=work", L"--profile=AfterRestart"),
                        IDNO, BindingOutcome::Cancelled);
-                require(stored() == record(revised, upgraded), "reloaded binding replaced on cancel");
+                require(stored() == record(recovered, upgraded), "reloaded binding replaced on cancel");
             }
             require(!GetPropW(panel, L"TestConsentRequests"), "binding change requested capture");
             require(PostMessageW(panel, WM_CLOSE, 0, 0) != FALSE, "close repair fixture");
@@ -865,6 +913,10 @@ int wmain(int argc, wchar_t** argv)
     if (argc != 3) return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
+        if (std::wstring_view(argv[1]) == L"--grid") {
+            gridScenario(argv[2]);
+            return 0;
+        }
         if (std::wstring_view(argv[1]) == L"--repair") {
             repairScenario(argv[2]);
             return 0;
