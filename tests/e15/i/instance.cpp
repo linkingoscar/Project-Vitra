@@ -85,9 +85,13 @@ struct Child {
     void wait(Predicate ready, const char* reason) const
     {
         const auto deadline = GetTickCount64() + 8000;
-        while (!ready()) {
+        for (;;) {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+            if (ready()) return;
             require(GetTickCount64() < deadline, reason);
-            require(WaitForSingleObject(process.hProcess, 15) == WAIT_TIMEOUT, "owner exited early");
+            require(MsgWaitForMultipleObjects(1, &process.hProcess, FALSE, 15, QS_ALLINPUT) != WAIT_OBJECT_0,
+                    "owner exited early");
         }
     }
 
@@ -114,6 +118,8 @@ struct Child {
             return caption(L"纯色 · 已停止采集") && visible(L"VitraDockArt") &&
                    value(L"TestTrayVersion") && profile.settled();
         }, "owner never finished the initial solid command and startup journal");
+        wait([&] { return value(L"TestActivationStage") == UINT_PTR(vitra::ActivationResult::Ready); },
+             "missing primary activation lease on the UI thread");
         DWORD_PTR result{};
         require(SendMessageTimeoutW(panel, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 3000, &result) != 0,
                 "initial solid command still pending");
@@ -159,8 +165,10 @@ void duplicate(const wchar_t* path, const Profile& profile, const Child& owner, 
     // which would otherwise request permission from a fresh instance.
     Child again(path, profile, !presentation);
     again.finish();
-    owner.wait([&] { return owner.value(L"TestActivationCount") > before; }, "no wake received");
     using vitra::ActivationResult;
+    owner.wait([&] { return owner.value(L"TestActivationStage") == UINT_PTR(ActivationResult::Received) ||
+                            owner.value(L"TestActivationCount") > before; }, "no wake received");
+    owner.wait([&] { return owner.value(L"TestActivationCount") > before; }, "activation routing stalled");
     const auto outcome = ActivationResult(owner.value(L"TestActivationResult"));
     require(outcome != ActivationResult::Expired, "expired activation signal");
     require(outcome != ActivationResult::Fullscreen, "fullscreen blocked activation");

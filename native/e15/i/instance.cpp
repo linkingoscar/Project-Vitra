@@ -70,7 +70,7 @@ std::wstring instanceName()
 // The page is the lease. The first creator owns its zero-initialized view for
 // the whole process, independent of the startup journal and the display group.
 struct Instance {
-    Handle wake, lease;
+    Handle lease;
     LONG64* tick{};
     ~Instance() { if (tick) UnmapViewOfFile(tick); }
 };
@@ -84,10 +84,8 @@ int32_t claim()
     const auto name = instanceName();
     if (name.empty()) return -1;
     auto channel = std::make_unique<Instance>();
-    // Open the wake first so the winner of two concurrent starts is always
-    // reachable. Only the lease decides ownership. No PID or HWND is trusted.
-    channel->wake.value = CreateEventW(nullptr, FALSE, FALSE, (name + L"-focus").c_str());
-    if (!channel->wake.value) return -1;
+    // The timestamp and ownership share one lifetime. No second event or
+    // PID/HWND lookup is needed, even for simultaneous starts.
     SetLastError(ERROR_SUCCESS);
     channel->lease.value = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                               0, sizeof(LONG64), name.c_str());
@@ -97,26 +95,20 @@ int32_t claim()
                                                        0, 0, sizeof(LONG64)));
     if (!channel->tick) return -1;
     if (secondary) {
-        // Keep the old page alive through SetEvent. A successor cannot
-        // inherit this request even if the old event briefly outlives it.
         InterlockedExchange64(channel->tick, LONG64(GetTickCount64()));
-        return SetEvent(channel->wake.value) ? 0 : -1;
+        return 0;
     }
     owner = std::move(channel);
     return 1;
 }
 } // namespace
 
-HANDLE activationEvent() noexcept
+Wake consumeActivation() noexcept
 {
-    return owner ? owner->wake.value : nullptr;
-}
-
-bool consumeActivation() noexcept
-{
-    if (!owner) return false;
+    if (!owner) return Wake::Absent;
     const auto issued = ULONGLONG(InterlockedExchange64(owner->tick, 0));
-    return issued && GetTickCount64() - issued <= 2000;
+    if (!issued) return Wake::Idle;
+    return GetTickCount64() - issued <= 2000 ? Wake::Fresh : Wake::Expired;
 }
 } // namespace vitra::e15
 

@@ -68,7 +68,7 @@ pub fn prepare_displays() -> bool {
 /// Returns false when a duplicate launch was redirected without opening a store.
 pub fn claim_dock_instance() -> Result<bool, i32> {
     // SAFETY: no pointers cross the boundary. Native code owns the lifetime
-    // of the per-session lease and its wake event through host shutdown.
+    // of the per-session lease through host shutdown.
     match unsafe { ffi::vg_claim_dock_instance() } {
         1 => Ok(true),
         0 => Ok(false),

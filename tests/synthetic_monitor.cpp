@@ -24,8 +24,13 @@ extern "C" uint32_t __cdecl vg_confirm_recovery(uint32_t dock)
 namespace vitra {
 void observeActivation(HWND input, ActivationResult result)
 {
+    if (result == ActivationResult::Ready || result == ActivationResult::Received) {
+        SetPropW(input, L"TestActivationStage", reinterpret_cast<HANDLE>(UINT_PTR(result)));
+        return;
+    }
     const auto count = UINT_PTR(GetPropW(input, L"TestActivationCount"));
     SetPropW(input, L"TestActivationResult", reinterpret_cast<HANDLE>(UINT_PTR(result)));
+    SetPropW(input, L"TestActivationStage", reinterpret_cast<HANDLE>(UINT_PTR(result)));
     SetPropW(input, L"TestActivationCount", reinterpret_cast<HANDLE>(count + 1));
 }
 
