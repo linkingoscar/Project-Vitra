@@ -1281,6 +1281,10 @@ void Bar::minimize(uint64_t token, int index)
 
 std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactive)
 {
+    if (msg == showBinding) {
+        if (dialog && interactive && !stopping && !profileBlocked && IsWindowVisible(input)) revealBinding(input);
+        return 0;
+    }
     if (dialog && tool.valid() && (msg == WM_KEYDOWN || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST))) {
         if (msg == WM_KEYDOWN && w == VK_ESCAPE) { cancelActions(); notice(L"已取消"); }
         return 0;
