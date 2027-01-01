@@ -379,6 +379,15 @@ void exerciseAutoHide(const PROCESS_INFORMATION& child, HWND panel, HWND art, HW
     std::puts("Synthetic Dock auto-hide, solid edge reveal and mode persistence passed");
 }
 
+// The first VG_SYNC for --solid pauses the host and cancels transient
+// actions. Visible layers and a synchronous WM_NULL can both precede it.
+bool initialSolidReady(HWND panel)
+{
+    wchar_t title[128]{};
+    return panel && GetWindowTextW(panel, title, ARRAYSIZE(title)) &&
+           std::wstring_view(title).ends_with(L"纯色 · 已停止采集");
+}
+
 void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::filesystem::path& profile,
               bool restart, std::string& original)
 {
@@ -389,8 +398,8 @@ void exercise(const PROCESS_INFORMATION& child, bool synthetic, const std::files
             panel = visible(pid, L"VitraDockPanel");
             art = visible(pid, L"VitraDockArt");
             surface = visible(pid, L"VitraDockSurface");
-            return panel && art && (!synthetic || surface);
-        }, "missing Dock layers");
+            return panel && art && (synthetic ? surface != nullptr : initialSolidReady(panel));
+        }, "initial Dock layers or startup command did not settle");
     } catch (...) {
         // Only this child's status. Do not log the catalog or any other HWND.
         wchar_t state[100]{};
@@ -568,18 +577,12 @@ void withInstance(const wchar_t* path, bool solid, Exercise test, bool normalSho
     CloseHandle(child.hProcess);
 }
 
-// --solid shows the layers before Rust has sent the initial VG_SYNC.
-// That pause cancels transient actions. Wait for its actual status before
-// posting the first key, without spinning the menu again on a timeout.
 HWND solidPanel(const PROCESS_INFORMATION& child)
 {
     HWND panel{};
     waitFor(child.hProcess, [&] {
         panel = visible(child.dwProcessId, L"VitraDockPanel");
-        wchar_t title[128]{};
-        return panel && visible(child.dwProcessId, L"VitraDockArt") &&
-               GetWindowTextW(panel, title, ARRAYSIZE(title)) &&
-               std::wstring_view(title).ends_with(L"纯色 · 已停止采集");
+        return initialSolidReady(panel) && visible(child.dwProcessId, L"VitraDockArt");
     }, "initial solid command did not settle");
     return panel;
 }
