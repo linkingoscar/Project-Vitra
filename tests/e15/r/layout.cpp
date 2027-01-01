@@ -98,9 +98,10 @@ void transactions()
 void replies()
 {
     for (int fault = 0; fault < 3; ++fault) {
-        Editor e([&](Command c, Items, Items) {
+        std::optional<Editor> session;
+        auto& e = session.emplace([&](Command c, Items, Items) {
             if (!fault) ++c.request;
-            if (fault == 1) e.invalidate();
+            if (fault == 1) session->invalidate();
             return Receipt{c, Result::Accepted, fault == 2 ? 2ull : 1ull};
         });
         check(e.load(initial, topology(), {}) == Result::Accepted &&
