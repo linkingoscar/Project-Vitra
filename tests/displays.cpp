@@ -553,7 +553,9 @@ void reconnect(HWND input, Displays& displays)
             }, "R5 current acknowledgement");
             confirmedAt = GetTickCount64() - start;
             if (forceTimeout) {
-                require(control.inject(old), "R5 post-confirmation injection");
+                // Don't let the child's regular polling loop repair a lost
+                // confirmation before the coordinator can observe it.
+                require(control.holdReceipt() && control.inject(old), "R5 post-confirmation injection");
                 until([&](const auto& s) {
                     require(s.stopped == 2 && !s.timeout, "R5 stale overwrote valid receipt");
                     return Timeline::attempted(replacement) == old;
@@ -566,6 +568,7 @@ void reconnect(HWND input, Displays& displays)
             until([&](const auto& s) {
                 return !s.total && s.pending.empty() && GetPropW(replacement, L"R4Released") == grant;
             }, "R5 replacement did not release");
+            control.releaseReceipt();
             pump();
             require(!GetPropW(replacement, L"R4Started") && !GetPropW(replacement, L"R4Surface"),
                     "R5 release replayed authorization");
