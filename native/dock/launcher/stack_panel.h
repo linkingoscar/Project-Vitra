@@ -4,25 +4,12 @@
 #include "shell_tools/directory.h"
 #include "shell_tools/stack_layout.h"
 
-#include <concepts>
 #include <future>
 #include <memory>
+#include <span>
+#include <utility>
 
 namespace vitra::dock::launcher {
-
-// Discover S5 by ADL only when its header is present. I3 can display file
-// matches, but a directory identity check alone cannot authorize a new reveal.
-template<class B, class E>
-concept CanValidateFile = requires(const B& batch, const E& entry) {
-    { validateFile(batch, entry) } -> std::same_as<stack::Error>;
-};
-
-template<class B, class E>
-stack::Error fileStatus(const B& batch, const E& entry)
-{
-    if constexpr (CanValidateFile<B, E>) return validateFile(batch, entry);
-    else return stack::Error::Invalid;
-}
 
 struct StackPanel {
     using View = Listing<stack::Batch>;
@@ -32,9 +19,15 @@ struct StackPanel {
     std::optional<stack::Page> placement;
     bool bottomUp{}, unavailable{};
     struct Selection {
-        uint64_t request;
-        AppEntry item;
-        bool folder;
+        stack::Batch header;
+        stack::Entry entry;
+        size_t record;
+        uint64_t query;
+        bool fileSearch;
+    };
+    struct Checked {
+        stack::Entry entry;
+        stack::Error status;
     };
     std::optional<Selection> pending;
     std::future<stack::Error> check;
@@ -72,25 +65,53 @@ struct StackPanel {
 
     // Retain at most one outstanding check. Closing a panel invalidates
     // the selection immediately without waiting on a slow disk.
-    bool verify(HWND window, size_t record, bool fileSearch)
+    bool verify(HWND window, size_t record, uint64_t query, bool fileSearch)
     {
         const auto selected = view.entry(record);
-        if (!selected || !view.snapshot || (check.valid() && !ready())) return false;
+        if (!selected || !view.snapshot || pending || (check.valid() && !ready())) return false;
         const bool folder = view.folder(record);
         if (fileSearch && (folder || view.snapshot->directory != view.snapshot->root ||
                            selected->path != view.snapshot->root + L"\\" + selected->name)) return false;
         if (!SetTimer(window, timer, 16, nullptr)) return false;
         try {
-            check = std::async(std::launch::async, [batch = *view.snapshot, entry = *selected, folder, fileSearch] {
-                if (!folder && (fileSearch || CanValidateFile<stack::Batch, stack::Entry>))
-                    return fileStatus(batch, entry);
+            check = std::async(std::launch::async, [batch = *view.snapshot, entry = *selected] {
+                if (entry.kind == stack::Kind::File) return stack::validateFile(batch, entry);
                 return stack::currentDirectory(batch) ? stack::Error::None : stack::Error::Changed;
             });
         } catch (const std::system_error&) {
             return false;
         }
-        pending = Selection{view.snapshot->request, {selected->name, selected->path}, folder};
+        pending = Selection{*view.snapshot, *selected, record, query, fileSearch};
         return true;
+    }
+
+    // A later batch of the same listing may have changed the visible row.
+    // Match the original record and both directory identities, never the row
+    // number or filename alone. A stale error must not clear a newer view.
+    std::optional<Checked> takeSelection(std::span<const std::wstring> trail, size_t record,
+                                         uint64_t query, bool fileSearch)
+    {
+        if (!pending || !ready()) return {};
+        auto intent = std::exchange(pending, std::nullopt);
+        const auto current = view.entry(record);
+        if (!current || !view.snapshot || trail.empty() || intent->record != record ||
+            intent->fileSearch != fileSearch || intent->query != query) return {};
+        const auto& batch = intent->header;
+        const auto& now = *view.snapshot;
+        const auto& file = intent->entry;
+        if (trail.front() != batch.root || trail.back() != batch.directory ||
+            now.request != batch.request || now.root != batch.root || now.directory != batch.directory ||
+            now.rootIdentity != batch.rootIdentity || now.identity != batch.identity ||
+            current->request != batch.request || current->request != file.request ||
+            current->identity != file.identity || current->kind != file.kind || current->code != file.code ||
+            current->path != file.path || current->name != file.name) return {};
+        auto status = stack::Error::Read;
+        try {
+            status = check.get();
+        } catch (...) {
+            // A failed worker can never authorize navigation or reveal.
+        }
+        return Checked{std::move(intent->entry), status};
     }
 
     // Constrain the stack to the existing, capture-excluded panel's content

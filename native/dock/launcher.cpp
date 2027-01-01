@@ -222,10 +222,10 @@ constexpr SettingRow settingRows[] = {
     {L"琉境 · Dock 设置", launcher::SettingsPage::Dock}
 };
 
-void cancelTilePress(HWND window)
+void cancelPress(HWND window, int first = firstTile)
 {
     const auto pressed = GetCapture();
-    if (pressed && IsChild(window, pressed) && GetDlgCtrlID(pressed) >= firstTile)
+    if (pressed && IsChild(window, pressed) && GetDlgCtrlID(pressed) >= first)
         SendMessageW(pressed, WM_CANCELMODE, 0, 0);
 }
 
@@ -396,7 +396,9 @@ bool Launcher::show(Page next, float dpi, std::vector<AppEntry> entries, bool pe
 void Launcher::close(bool refocus)
 {
     if (!window || !search || refreshing) return;
-    if (organization) organization->cancelPreview();
+    cancelPress(window, primaryId);
+    organization.reset();
+    organized = false;
     layoutCatalog = 0;
 #if defined(VITRA_L_STACKS)
     stackPanel.cancel(window);
@@ -493,7 +495,12 @@ bool Launcher::choosePack()
 
 void Launcher::update(std::vector<AppEntry> entries)
 {
-    if (!visible() || !loading || page == Page::Folders) return;
+    if (!visible() || page == Page::Folders) return;
+    // A replacement grid without a newly attested layout is search-only.
+    if (!loading) {
+        if (page != Page::Grid) return;
+        setLayout(std::nullopt);
+    }
     if (scope != Scope::Apps) {
         // No application row participates in either of these selections.
         catalog = std::move(entries);
@@ -502,7 +509,8 @@ void Launcher::update(std::vector<AppEntry> entries)
     }
     // A newly indexed prefix match can reorder the results under a pressed
     // tile. Cancel its pending click and keep keyboard focus on the same app.
-    cancelTilePress(window);
+    cancelPress(window);
+    const bool invalidated = reselect;
     const auto focused = GetFocus();
     const bool tile = focused && IsChild(window, focused) && GetDlgCtrlID(focused) >= firstTile;
     const bool keep = !results.empty();
@@ -510,7 +518,10 @@ void Launcher::update(std::vector<AppEntry> entries)
     catalog = std::move(entries);
     loading = false;
     rebuild();
-    if (keep) {
+    if (invalidated) {
+        reselect = true;
+        SetFocus(search);
+    } else if (keep) {
         const auto match = std::find_if(results.begin(), results.end(),
             [&](size_t i) { return items[i].source == previous; });
         if (match == results.end()) {
@@ -526,6 +537,7 @@ void Launcher::update(std::vector<AppEntry> entries)
 void Launcher::changeScope(Scope next)
 {
     if (page != Page::Search || composing) return;
+    cancelPress(window, primaryId);
     scope = next;
     trail.clear();
     answerText.clear();
@@ -623,7 +635,7 @@ void Launcher::filterItems()
     // Root selection is explicit. Preserve the typed filename through the
     // chooser and compare it only with direct child names, never their paths.
     const bool picking = scope == Scope::Files && trail.empty();
-    results = launcher::matches(items, picking ? L"" : committed, apps ? ranker : nullptr, serial, ++querySerial);
+    results = launcher::matches(items, picking ? L"" : committed, apps ? ranker : nullptr, serial, querySerial);
 #if defined(VITRA_L_STACKS)
     if (scope == Scope::Files && !picking)
         std::erase_if(results, [&](size_t i) { return stackPanel.view.folder(i); });
@@ -635,7 +647,7 @@ void Launcher::display(int index)
 {
     // Buttons are reused across pages. A mouse-up must not select the new
     // occupant of a pressed slot. A real drag keeps its original source.
-    if (!lifted || !dragging) cancelTilePress(window);
+    if (!lifted || !dragging) cancelPress(window);
     const int count = int(results.size());
     current = std::clamp(index, 0, std::max(0, count - 1));
 #if defined(VITRA_L_STACKS)
@@ -935,17 +947,12 @@ void Launcher::choose(int index, bool customize)
         choice.reset();
 #if defined(VITRA_L_STACKS)
     } else if (!trail.empty()) {
-        if (scope == Scope::Files && !launcher::CanValidateFile<stack::Batch, stack::Entry>) {
-            message = L"当前版本仅预览文件名，无法核对文件身份";
-            InvalidateRect(window, nullptr, FALSE);
-            return;
-        }
         if (current != index) {
             stackPanel.pending.reset();
             display(index);
         }
         if (stackPanel.pending) return;
-        if (!stackPanel.verify(window, record, scope == Scope::Files))
+        if (!stackPanel.verify(window, record, querySerial, scope == Scope::Files))
             message = L"暂时无法核对，请稍后重试";
         InvalidateRect(window, nullptr, FALSE);
 #endif
@@ -1010,7 +1017,7 @@ void Launcher::readStack()
             const auto previous = results.empty() ? std::wstring{} : items[results[current]].source;
             const auto focus = GetFocus();
             const bool tile = focus && IsChild(window, focus) && GetDlgCtrlID(focus) >= firstTile;
-            cancelTilePress(window);
+            cancelPress(window);
             const auto result = state.view.accept(std::move(*batch), stack::Reader::batchSize, items);
             if (result == Result::Stale) return;
             if (result == Result::Failed || result == Result::Invalid || result == Result::Limited) {
@@ -1019,7 +1026,8 @@ void Launcher::readStack()
                 state.unavailable = result == Result::Failed;
                 message = result == Result::Limited ? L"仅查前 8,192 项 · 仅定位 · " + trail.back() : state.error(error);
             } else message.clear();
-            filter();
+            // More rows in this request do not change the user's query.
+            filterItems();
             if (!previous.empty()) {
                 const auto it = std::find_if(results.begin(), results.end(),
                     [&](size_t i) { return items[i].source == previous; });
@@ -1034,27 +1042,19 @@ void Launcher::readStack()
             }
         }
     }
-    if (state.pending && state.ready()) {
-        const auto selection = std::exchange(state.pending, std::nullopt);
-        auto status = stack::Error::Read;
-        try {
-            status = state.check.get();
-        } catch (...) {
-            // No invocation if the worker could not validate the directory.
-        }
-        if (state.view.snapshot && selection->request == state.view.snapshot->request &&
-            !results.empty() && selection->item.source == items[results[current]].source) {
-            if (status != stack::Error::None) {
-                state.cancel(window);
-                state.unavailable = true;
-                items.clear();
-                message = state.error(status);
-                filter();
-                return;
-            }
-            enterStack(selection->item, selection->folder);
+    const auto record = results.empty() ? items.size() : results[current];
+    if (auto checked = state.takeSelection(trail, record, querySerial, scope == Scope::Files)) {
+        if (checked->status != stack::Error::None) {
+            state.cancel(window);
+            state.unavailable = true;
+            items.clear();
+            message = state.error(checked->status);
+            filter();
             return;
         }
+        const auto& entry = checked->entry;
+        enterStack({entry.name, entry.path}, entry.kind == stack::Kind::Folder);
+        return;
     }
     if (!state.view.request && !state.pending) KillTimer(window, state.timer);
 }
@@ -1078,8 +1078,30 @@ void Launcher::pageBy(int delta)
 bool Launcher::setLayout(std::optional<launcher::Layout> value, uint64_t completeCatalog,
                          launcher::Classifier classifier)
 {
-    if (visible() && !needsLayout()) return false;
-    layoutCatalog = completeCatalog;
+    if (visible() && page != Page::Grid) return false;
+    if (visible() && !loading) {
+        // The previous Writer and its preview expire immediately, including
+        // the interval before Bar publishes the replacement entries.
+        cancelPress(window, primaryId);
+        lifted.reset();
+        moving.reset();
+        member.reset();
+        openGroup.reset();
+        if (renaming) {
+            refreshing = true;
+            SetWindowTextW(search, L"");
+            refreshing = false;
+            renaming = false;
+        }
+        const bool hadSelection = reselect || !results.empty();
+        loading = true;
+        organization.reset();
+        catalog.clear();
+        rebuild();
+        reselect = hadSelection;
+        SetFocus(search);
+    }
+    layoutCatalog = value ? completeCatalog : 0;
     categories = classifier;
     organization = std::move(value);
     return true;
@@ -1092,6 +1114,7 @@ bool Launcher::groupTile(size_t index) const
 
 void Launcher::showTiles(size_t focus)
 {
+    reselect = false;
     message.clear();
     serial += items.size() + 1;
     items = organization->entries(openGroup);
@@ -1104,6 +1127,8 @@ void Launcher::showTiles(size_t focus)
 void Launcher::filter()
 {
     if (renaming) return;
+    ++querySerial;
+    cancelPress(window, primaryId);
     if (organized && !composing && filtered != (GetWindowTextLengthW(search) != 0)) {
         organization->cancelPreview();
         filtered = GetWindowTextLengthW(search) != 0;
@@ -1199,7 +1224,7 @@ void Launcher::editGrid(int action)
     } else return;
     showTiles(focus);
     if (!ok) {
-        message = L"未能更改布局，原布局已保留，请重试";
+        message = L"布局未保存，按 F6 重新载入后重试";
         InvalidateRect(window, nullptr, FALSE);
     }
 }
@@ -1378,12 +1403,17 @@ bool Launcher::gridMouse(HWND child, UINT msg, WPARAM w, LPARAM l)
 LRESULT CALLBACK Launcher::childProc(HWND child, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data)
 {
     auto& panel = *reinterpret_cast<Launcher*>(data);
+    // Do not transfer focus on a press that began during composition. The
+    // resulting IME_END could otherwise turn its release into a fresh click.
+    if (panel.composing && child != panel.search && GetDlgCtrlID(child) != closeId &&
+        (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
+         (msg == WM_KEYDOWN && (w == VK_SPACE || w == VK_RETURN)))) return 0;
     if (child == panel.search && msg == WM_IME_STARTCOMPOSITION) {
         panel.composing = true;
 #if defined(VITRA_L_STACKS)
         panel.stackPanel.pending.reset();
 #endif
-        cancelTilePress(panel.window);
+        cancelPress(panel.window, primaryId);
     }
     if (child == panel.search && msg == WM_IME_ENDCOMPOSITION) {
         const auto result = DefSubclassProc(child, msg, w, l);
@@ -1434,6 +1464,7 @@ LRESULT CALLBACK Launcher::proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         if (LOWORD(w) == WA_INACTIVE && p.visible() && !p.modal) p.close();
         return 0;
     case WM_MOUSEWHEEL:
+        if (p.composing || p.modal) return 0;
         p.wheel += GET_WHEEL_DELTA_WPARAM(w);
         if (const auto steps = p.wheel / WHEEL_DELTA) p.pageBy(-steps);
         p.wheel %= WHEEL_DELTA;
