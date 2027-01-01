@@ -74,6 +74,8 @@ void measure(Lens& lens, const Producer& source, Tier t, Mode mode, std::ostream
     const auto allocation = cache.get();
     draw(cache);
     const auto original = source.read(lens.offscreen());
+    bool changed{};
+    const auto seed = mode == Mode::Copy ? source.read(cache.get()) : Pixels{};
     std::array<Sample, n> samples{};
     for (int i = -warm; i < n; ++i) {
         // Eight 20-frame bursts stratified over the same 60 s as input.csv.
@@ -85,9 +87,12 @@ void measure(Lens& lens, const Producer& source, Tier t, Mode mode, std::ostream
         }
         const auto start = Clock::now();
         if (!staticSource) {
-            source.scroll(doc, step*3, true);
-            source.scroll(video, step*2);
-            if (visible || mode == Mode::Copy) source.scroll(dirty, step*2);
+            // Same fractions of the desktop per second at every input rate.
+            const int dx = std::lround(step * 320. * t.width / (3840. * t.hz));
+            const int dy = std::lround(step * 480. * t.height / (2160. * t.hz));
+            source.scroll(doc, dy, true);
+            source.scroll(video, dx);
+            if (visible || mode == Mode::Copy) source.scroll(dirty, dx);
             source.submit();
             source.wait();
         }
@@ -112,6 +117,7 @@ void measure(Lens& lens, const Producer& source, Tier t, Mode mode, std::ostream
         if (i == 0 || i == 80 || i == n-1) {
             const auto actual = source.read(lens.offscreen());
             if (!redraw) check(actual == original, "static glass changed");
+            changed |= actual != original;
             LastFrame full;
             full.copy(gpu, source.frame.get());
             draw(full);
@@ -119,18 +125,21 @@ void measure(Lens& lens, const Producer& source, Tier t, Mode mode, std::ostream
             Pixels reference(layer.size());
             paintArt(reference.data(), widthOf(overlay), heightOf(overlay), t.scale, art);
             check(reference == layer, "partial icon repaint mismatch");
-            if (mode == Mode::Copy && i == n-1) {
+            if (mode == Mode::Copy && i == 0) {
                 // Reveal the formerly invisible changed strip. The cached
                 // pixels must match the producer even without a new frame.
                 const auto updated = source.read(cache.get());
                 const auto whole = source.read(full.get());
-                check(std::equal(updated.begin(), updated.end(), whole.begin() + storage.top*t.width),
+                check(updated != seed && std::equal(updated.begin(), updated.end(), whole.begin() + storage.top*t.width),
                       "unpainted copy missing from cache");
                 OffsetRect(&g.panel, 64 - base.left, 0);
                 draw(cache);
                 const auto revealed = source.read(lens.offscreen());
                 draw(full);
                 check(revealed == source.read(lens.offscreen()), "stale glass after move");
+                g.panel = base;
+                draw(cache);
+                check(source.read(lens.offscreen()) == original, "stale glass after return");
             }
         }
     }
@@ -141,7 +150,7 @@ void measure(Lens& lens, const Producer& source, Tier t, Mode mode, std::ostream
             << s.glassCpu << ',' << s.icons << ',' << s.wait << ',' << s.total << ',' << s.copy << ','
             << s.paint << ',' << s.redraw << ',' << uint32_t(s.reason) << ',' << pixels(storage)*4 << '\n';
     }
-    check(paints > 0, "no icon motion");
+    check(changed == (visible || moving) && paints > 0, "missing or unexpected motion");
     std::printf("WARP %s %s n=160 copy_bytes/frame=%llu redraw=%d paints=%d parity=0/80/159\n",
                 t.name, names[int(mode)], expected*4, (visible || moving) ? n : 0, paints);
 }

@@ -46,7 +46,7 @@ class Window:
     round: int
     start_us: int
     end_us: int
-    hz: float
+    hz: float | None
     # Inclusive range of eligible refresh slots, if a trace provides both bounds.
     first_slot: int | None = None
     last_slot: int | None = None
@@ -80,12 +80,14 @@ def intervals(window, events, layer, kind, *, lost=0, stopped=False):
     Display timestamps must already be associated with this layer. A sequence
     hole in source frames is diagnostic, never a count of missed refreshes.
     """
-    if kind not in ("submit", "display") or not 1 <= layer <= len(LAYERS):
+    if kind not in ("submit", "display") or not uint(layer) or not 1 <= layer <= len(LAYERS):
         raise ValueError("unknown evidence or layer")
     w = window
-    if not (w.screen and uint(w.start_us) and uint(w.end_us) and w.end_us > w.start_us and uint(lost)):
+    if not (uint(w.screen) and w.screen and uint(w.epoch) and uint(w.round) and uint(w.start_us) and
+            uint(w.end_us) and w.end_us > w.start_us and uint(lost) and type(stopped) is bool and
+            type(w.fixed) is bool and (w.hz is None or (type(w.hz) in (int, float) and isfinite(w.hz)))):
         raise ValueError("invalid observation window")
-    hz = w.hz if w.fixed and w.hz > 0 and isfinite(w.hz) else None
+    hz = w.hz if w.fixed and w.hz and w.hz > 0 else None
     previous = None
     valid, selected, issues = [], [], []
     stale = invalid = gaps = 0
@@ -96,7 +98,8 @@ def intervals(window, events, layer, kind, *, lost=0, stopped=False):
         if (e.screen, e.epoch, e.round) != (w.screen, w.epoch, w.round):
             stale += 1
             continue
-        if not (uint(e.frame) and uint(e.time_us) and uint(e.reasons) and e.reasons < 256 and
+        if not (type(e.displayed) is bool and type(e.submitted) is bool and
+                uint(e.frame) and uint(e.time_us) and uint(e.reasons) and e.reasons < 256 and
                 uint(e.copied_bytes) and w.start_us <= e.time_us <= w.end_us):
             invalid += 1
             continue
@@ -118,13 +121,15 @@ def intervals(window, events, layer, kind, *, lost=0, stopped=False):
     if len(selected) < 2:
         issues.append("有效事件不足")
     delta = [(b.time_us - a.time_us)/1000 for a, b in zip(selected, selected[1:])]
-    metrics = stats(delta, hz, complete=not issues)
+    metrics = stats(delta, hz, complete=not issues and not stopped)
     first = (selected[0].time_us - w.start_us)/1000 if selected else None
     tail = (w.end_us - selected[-1].time_us)/1000 if selected else None
     exact = longest = estimate = None
     failed = []
     if stopped:
         failed.append("交互内确认停帧")
+    if hz and selected and max(first, tail) > 1.5*metrics["t_ms"] and not display:
+        issues.append("首尾空档需要核实")
     if display and hz:
         slots = [e.slot for e in selected]
         if (slots and all(uint(v) for v in slots) and uint(w.first_slot) and uint(w.last_slot)

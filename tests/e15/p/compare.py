@@ -1,0 +1,79 @@
+"""All trials are launched serially by one driver on one Windows runner."""
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+from statistics import median
+import subprocess
+import tempfile
+
+from report import offscreen, require
+from budget import UNKNOWN
+
+
+def compare(aa, ab):
+    # Three adjacent A/A pairs bound the observed host noise in ms. A
+    # regression must beat both absolute and relative limits AND this bound.
+    if any(len(group) != 3 or any(len(pair) != 2 or any(not 0 < x < float("inf") for x in pair)
+                                  for pair in group) for group in (aa, ab)):
+        return dict(status=UNKNOWN, alert=None)
+    noise = max(abs(a-b) for a, b in aa)
+    a, b = (median(column) for column in zip(*ab))
+    alert = b-a > max(.5, noise) and b > a*1.10
+    return dict(a_ms=a, b_ms=b, delta_ms=b-a, delta_pct=100*(b/a-1), noise_ms=noise,
+                status="告警" if alert else "未触发告警", alert=alert)
+
+
+def run(a, b, config, plan, base_sha):
+    require(config == "Release", "same-host comparison requires Release")
+    data = {"baseline": base_sha, "candidate": os.getenv("GITHUB_SHA"), "config": config,
+            "run": os.getenv("GITHUB_RUN_ID"), "tier": "high", "trace": "v1",
+            "scope": "two-builds" if a != b else "one-build-plan-control", "trials": []}
+    with tempfile.TemporaryDirectory() as scratch, open("trials.csv", "w", newline="") as raw:
+        writer = None
+
+        def trial(exe, scene, group, i, side):
+            nonlocal writer
+            subprocess.run([exe, scene], cwd=scratch, check=True, timeout=60, stdout=subprocess.DEVNULL)
+            path = Path(scratch) / "warp.csv"
+            r, = offscreen(path, scene)
+            with path.open(newline="") as source:
+                reader = csv.reader(source)
+                header = next(reader)
+                if writer is None:
+                    writer = csv.writer(raw)
+                    writer.writerow(["group", "round", "side", *header])
+                writer.writerows([group, i, side, *row] for row in reader)
+            path.unlink()
+            p95 = r["stages"]["total"]["p95_ms"]
+            data["trials"].append(dict(group=group, round=i, side=side, scene=scene, p95_ms=p95,
+                                       copy_bytes=r["copy_bytes"], cache_bytes=r["cache_bytes"]))
+            print(f"{group} round={i} {side} {scene} n=160 P95={p95:.3f} ms")
+            return p95
+
+        def pairs(group, other, scene):
+            return [(trial(a, plan, group, i, "left"), trial(other, scene, group, i, "right"))
+                    for i in range(1, 4)]
+
+        candidate = "local" if a == b else plan
+        aa = pairs("AA", a, plan)
+        data["comparison"] = compare(aa, pairs("AB", b, candidate))
+        if data["comparison"]["alert"]:
+            data["repeat"] = compare(aa, pairs("repeat", b, candidate))
+    print(json.dumps(data["comparison"], ensure_ascii=False))
+    Path("comparison.json").write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--matrix", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--baseline-sha")
+    parser.add_argument("--scene", default="local")
+    args = parser.parse_args()
+    if args.baseline:
+        require(args.baseline_sha and args.baseline.resolve() != args.matrix.resolve(), "missing baseline identity")
+    run((args.baseline or args.matrix).resolve(), args.matrix.resolve(), args.config,
+        args.scene if args.baseline else "strip", args.baseline_sha or os.getenv("GITHUB_SHA"))
