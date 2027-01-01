@@ -3,6 +3,7 @@
 #include "desktop_prompt.h"
 #include "desktop_session.h"
 #include "display_probe.h"
+#include "../e15/i/instance.h"
 #include "host.h"
 #include "material_editor.h"
 #include "theme.h"
@@ -356,9 +357,20 @@ struct Panel {
         request(view.material);
     }
 
+    // A request can arrive and the entire protected interval can end
+    // between two state checks. Never defer that focus until after release.
+    void discardActivation()
+    {
+        if (!bar) return;
+        const auto wake = e15::consumeActivation();
+        if (wake == e15::Wake::Fresh) observeActivation(input, ActivationResult::Protected);
+        if (wake == e15::Wake::Expired) observeActivation(input, ActivationResult::Expired);
+    }
+
     void presentation(bool enabled)
     {
         demo = enabled;
+        discardActivation();
         if (bar && !displays.satellite()) displays.present(enabled);
         if (bar) bar->presentation(demo);
         // Revoke locally first. The epoch and VG_PRESENTATION blocker invalidate
@@ -793,6 +805,7 @@ struct Panel {
     {
         if (condition == value) return;
         condition = value;
+        discardActivation();
         if (value) {
             if (bar) host.activity(VG_DOCK_BLOCKED);
             tucked = false;
@@ -909,6 +922,7 @@ struct Panel {
         if (!eligible() || !layout() || !eligible()) return false;
         ++epoch;
         tucked = false;
+        discardActivation();
         KillTimer(input, edgeProbe);
         fade.start(true, lume::platform::windows::AnimationSeconds(), demo || bar->reducedMotion(), true);
         tickFade();
@@ -1104,11 +1118,40 @@ struct Panel {
             bar->sync(true)) layout();
     }
 
+    bool activationReady{};
+    void checkActivation()
+    {
+        const auto wake = e15::consumeActivation();
+        if (wake == e15::Wake::Absent) return;
+        if (!activationReady) {
+            activationReady = true;
+            observeActivation(input, ActivationResult::Ready);
+        }
+        if (wake == e15::Wake::Idle) return;
+        observeActivation(input, ActivationResult::Received);
+        const auto issuedEpoch = epoch;
+        const auto allowed = [&] {
+            return epoch == issuedEpoch && !blocked() && !prompting && !demo && !choosingBinding && !finishing &&
+                   !fade.active() && !displays.requested() && !displays.isolated() &&
+                   IsWindowEnabled(input) && !host.closing();
+        };
+        const auto route = [&] {
+            if (wake != e15::Wake::Fresh) return ActivationResult::Expired;
+            if (!allowed()) return ActivationResult::Protected;
+            if (dock::primaryFullscreen(input, monitor, true)) return ActivationResult::Fullscreen;
+            if (!allowed()) return ActivationResult::Protected;
+            return bar->focusFromLaunch() ? ActivationResult::Focus : ActivationResult::Busy;
+        };
+        observeActivation(input, route());
+    }
+
     void check()
     {
         nextCheck = GetTickCount64() + statePeriod;
         dispatch();
         if (!closing || session) refresh();
+        // Stop requests and profile changes are processed before focus.
+        if (bar && !closing) checkActivation();
         if (GetTickCount64() >= nextCheck) nextCheck = GetTickCount64() + statePeriod;
     }
 
@@ -1322,6 +1365,10 @@ struct Panel {
             if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) restrict(asleep, false);
             listen();
             return TRUE;
+        case WM_ENABLE:
+            // Consume any request queued while a modal owner was disabled.
+            if (w) discardActivation();
+            break;
         case WM_DEVICECHANGE:
             if (bar && !closing && monitor && w == DBT_DEVNODES_CHANGED)
                 rescanAt = GetTickCount64() + 250;

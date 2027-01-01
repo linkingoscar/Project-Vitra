@@ -527,6 +527,16 @@ bool Bar::interacting() const
            IsWindowVisible(menu.window) || (art.focused >= 0 && GetFocus() == input);
 }
 
+bool Bar::focusFromLaunch()
+{
+    // Only focus an already visible, available Dock. Tray reveal can resume
+    // capture and must never be used for an external launch.
+    if (!toolAllowed(actionEpoch) || !effectsAllowed() || pending || effects.active() ||
+        art.pressed >= 0 || GetCapture() == input) return false;
+    perform({L"", Action::Focus});
+    return true;
+}
+
 void Bar::notice(const wchar_t* text)
 {
     art.message = text;

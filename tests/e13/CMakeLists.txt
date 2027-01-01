@@ -1,14 +1,9 @@
 # Each line owns its CMakeLists.txt and the sources of its test targets.
 function(vitra_line_test line scenario)
-    if(NOT line MATCHES "^(i|w|l|s|r)$" OR NOT scenario MATCHES "^[a-z][a-z0-9_]*$")
-        message(FATAL_ERROR "Use an E13 line and a lowercase test name")
+    if(NOT line MATCHES "^(i|w|l|s|r)$")
+        message(FATAL_ERROR "Use an E13 line")
     endif()
-    set(target "vitra_e13_${line}_${scenario}")
-    set(test "e13.${line}.${scenario}")
-    add_executable(${target} ${ARGN})
-    target_link_libraries(${target} PRIVATE vitra_scene)
-    add_test(NAME "${test}" COMMAND ${target})
-    set_tests_properties("${test}" PROPERTIES LABELS "e13;e13.${line}" TIMEOUT 45)
+    vitra_register_test(e13 "${line}" "${scenario}" ${ARGN})
 endfunction()
 
 add_subdirectory(i)
