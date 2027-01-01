@@ -74,7 +74,8 @@ void commands()
             check({Action::Apply, current, 0}) == Result::Invalid, "malformed command");
     for (auto action : {Action::OpenControlCenter, Action::OpenComponentCenter, Action::OpenEditor,
                         Action::OpenSettings, Action::OpenCalendar, Action::AddTopBar, Action::AddClock,
-                        Action::AddCalendar, Action::Apply, Action::Cancel, Action::Undo, Action::Reset}) {
+                        Action::AddCalendar, Action::Apply, Action::Cancel, Action::Undo, Action::Reset,
+                        Action::SelectFusion, Action::SelectImmersive, Action::RevealTaskbar}) {
         require(check({action, current, 9}) == Result::Accepted &&
                 check({action, current, 9, clockItem.id}) == Result::Invalid, "target-free intent");
     }
@@ -96,7 +97,10 @@ void commands()
     require(check({Action::Apply, unresolved, 9}, unresolved) == Result::Blocked &&
             check({Action::OpenControlCenter, unresolved, 9}, unresolved) == Result::Accepted,
             "unbound recovery UI or write policy");
-    for (auto action : {Action::EnterPresentation, Action::StopCapture, Action::Exit}) {
+    require(check({Action::SelectImmersive, unresolved, 9}, unresolved) == Result::Blocked &&
+            checkCommand({Action::SelectFusion, current, 9}, current, 9, committed, false) == Result::Blocked,
+            "taskbar changes require a bound screen and current permission");
+    for (auto action : {Action::EnterPresentation, Action::StopCapture, Action::Exit, Action::RestoreWindows}) {
         const Command stop{action, current, 11};
         require(checkCommand(stop, {}, 0, {}, false) == Result::Accepted &&
                 !matchesReply(stop, stop, current), "safety intent gated or counted as ordinary reply");

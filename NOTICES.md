@@ -77,6 +77,9 @@ the exact source files, blob IDs and local destinations.
 
 ## Atrium Desktop
 
+E15 uses the unmodified native/core/shell/taskbar_visibility.h for nested
+temporary reveals. Vitra scopes the state to a single Shell generation.
+
 Copyright (c) 2026 wynter-yaxley and Atrium Desktop contributors. MIT.
 See third-party/atrium/LICENSE or Atrium-LICENSE.txt.
 

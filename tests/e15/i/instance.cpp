@@ -1,6 +1,7 @@
 // Only launch the synthetic host with private profiles. No global input,
 // Explorer tray interaction or desktop capture is required for activation.
 #include "../../e13/i/profile_cleanup.h"
+#include "display_probe.h"
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
@@ -113,6 +114,9 @@ struct Child {
             return caption(L"纯色 · 已停止采集") && visible(L"VitraDockArt") &&
                    value(L"TestTrayVersion") && profile.settled();
         }, "owner never finished the initial solid command and startup journal");
+        DWORD_PTR result{};
+        require(SendMessageTimeoutW(panel, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 3000, &result) != 0,
+                "initial solid command still pending");
         checkSolid(0);
     }
 
@@ -155,10 +159,14 @@ void duplicate(const wchar_t* path, const Profile& profile, const Child& owner, 
     // which would otherwise request permission from a fresh instance.
     Child again(path, profile, !presentation);
     again.finish();
-    owner.wait([&] {
-        return owner.value(L"TestActivationCount") == before + 1 &&
-               owner.value(L"TestActivationAllowed") == (presentation ? 2u : 1u);
-    }, "missing or incorrectly routed activation");
+    owner.wait([&] { return owner.value(L"TestActivationCount") > before; }, "no wake received");
+    using vitra::ActivationResult;
+    const auto outcome = ActivationResult(owner.value(L"TestActivationResult"));
+    require(outcome != ActivationResult::Expired, "expired activation signal");
+    require(outcome != ActivationResult::Fullscreen, "fullscreen blocked activation");
+    require(outcome != ActivationResult::Busy, "Dock interaction blocked activation");
+    require(outcome == (presentation ? ActivationResult::Protected : ActivationResult::Focus),
+            presentation ? "F4 did not block focus" : "host protection blocked activation");
     owner.checkSolid(before + 1);
     require(!presentation || owner.caption(L"已停采 1/1"), "activation released presentation");
     require(WaitForSingleObject(watch.change, 0) == WAIT_TIMEOUT && profile.settled(),

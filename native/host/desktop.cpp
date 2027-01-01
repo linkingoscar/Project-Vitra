@@ -1487,10 +1487,15 @@ int run(HINSTANCE instance, VgHost& host)
                            !panel.choosingBinding && !panel.finishing && !panel.fade.active() &&
                            !panel.displays.requested() && !panel.displays.isolated() && !host.closing();
                 };
-                const bool accepted = fresh && allowed() &&
-                    !dock::primaryFullscreen(panel.input, panel.monitor, true) && allowed() &&
-                    panel.bar->focusFromLaunch();
-                observeActivation(panel.input, accepted);
+                const auto route = [&] {
+                    if (!fresh) return ActivationResult::Expired;
+                    if (!allowed()) return ActivationResult::Protected;
+                    if (dock::primaryFullscreen(panel.input, panel.monitor, true))
+                        return ActivationResult::Fullscreen;
+                    if (!allowed()) return ActivationResult::Protected;
+                    return panel.bar->focusFromLaunch() ? ActivationResult::Focus : ActivationResult::Busy;
+                };
+                observeActivation(panel.input, route());
                 // Do not starve queued stop or close messages during a burst.
             }
             if (wait == WAIT_TIMEOUT || !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) continue;

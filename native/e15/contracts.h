@@ -58,7 +58,22 @@ constexpr bool validLayout(std::span<const Placement> items, std::uint32_t versi
 enum class Action : std::uint8_t {
     OpenControlCenter = 1, OpenComponentCenter, OpenEditor, OpenSettings, OpenCalendar,
     AddTopBar, AddClock, AddCalendar, Update, Remove,
-    Apply, Cancel, Undo, Reset, StopCapture, EnterPresentation, Exit
+    Apply, Cancel, Undo, Reset, StopCapture, EnterPresentation, Exit,
+    SelectFusion, SelectImmersive, RevealTaskbar, RestoreWindows
+};
+
+// Read-only projection for the control center. Map explicitly from Rust.
+// Only the coordinator may change Shell state, including during fallback.
+enum class ShellMode : std::uint8_t { Unknown, Coexist, Fusion, Immersive };
+enum class ShellIssue : std::uint8_t {
+    None, Starting, MissingGuard, UnknownOwner, MissingTray, UnreadyScreen,
+    BackupFailed, Unconfirmed, UserOverride, RecoveryPending
+};
+struct ShellStatus {
+    ShellMode preference{ShellMode::Unknown}, effective{ShellMode::Coexist};
+    ShellIssue issue{ShellIssue::Starting};
+    bool guarded{};
+    std::uint32_t reveals{};
 };
 
 struct Command {
@@ -74,13 +89,14 @@ enum class Result : std::uint8_t { Accepted = 1, Stale, Blocked, Invalid, Confli
 // rounds. There is deliberately no queued toggle, resume or consent action.
 constexpr bool protective(Action action)
 {
-    return action == Action::StopCapture || action == Action::EnterPresentation || action == Action::Exit;
+    return action == Action::StopCapture || action == Action::EnterPresentation ||
+           action == Action::Exit || action == Action::RestoreWindows;
 }
 
 constexpr bool validCommand(const Command& cmd)
 {
     const bool instance = cmd.action == Action::Update || cmd.action == Action::Remove;
-    return cmd.request && cmd.action >= Action::OpenControlCenter && cmd.action <= Action::Exit &&
+    return cmd.request && cmd.action >= Action::OpenControlCenter && cmd.action <= Action::RestoreWindows &&
            (cmd.target != 0) == instance;
 }
 

@@ -105,7 +105,7 @@ jobs:
       - name: Verify synthetic frames and window behavior without desktop capture
         run: ctest --test-dir build -C Release --verbose --no-tests=error --output-junit "$PWD/build/checks.xml"
       - name: Check E15 coverage and report executed scenarios
-        if: always() && hashFiles('Project-Vitra/build/checks.xml') != ''
+        if: success() || (failure() && hashFiles('Project-Vitra/build/checks.xml') != '')
         run: |
           [xml]$report = Get-Content -LiteralPath build/checks.xml -Raw
           $cases = @(
