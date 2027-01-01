@@ -233,4 +233,11 @@ if(BUILD_TESTING)
     set_tests_properties(demo.window demo.composition desktop.window desktop.wgc_window host.protocol
         PROPERTIES RUN_SERIAL TRUE)
     add_subdirectory(tests/e13)
+    # Reading a sealed profile pulls in display preflight. These standalone
+    # tests use the same link-time source as the other host fixtures.
+    foreach(fixture IN ITEMS vitra_e13_i_layout vitra_e13_l_layout vitra_e13_s_icons)
+        if(TARGET ${fixture})
+            target_link_libraries(${fixture} PRIVATE vitra_synthetic)
+        endif()
+    endforeach()
 endif()

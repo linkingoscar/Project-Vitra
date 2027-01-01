@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <filesystem>
 #include <vector>
 
 // Linked instead of the production prompt. No Windows consent UI is driven.
