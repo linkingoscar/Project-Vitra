@@ -1,6 +1,7 @@
 // Private fixtures only. The owner consumes the choice without ever
 // touching the user's profile, indexing installed apps or executing a target.
 #include "launcher.h"
+#include "launcher/layout_store.h"
 #include "visuals.h"
 #include "vitra_preferences.h"
 #include "e13/l/listing.h"
@@ -18,18 +19,28 @@ using namespace vitra::dock;
 // Exercise two native instances against the exact same opaque version.
 // Rust tests exercise the production writer, lock and staged file replacement.
 fs::path fixtureFile;
+int libraryAttempts{}, layoutAttempts{};
+
+std::vector<uint8_t> ciphertext(const fs::path& path)
+{
+    std::ifstream file(path, std::ios::binary);
+    using It = std::istreambuf_iterator<char>;
+    return std::vector<uint8_t>(It{file}, It{});
+}
+
 int32_t __cdecl writeFixture(uint32_t kind, const uint8_t* before, uint32_t beforeLen,
                             const uint8_t* after, uint32_t afterLen)
 {
-    if (kind != VG_LAUNCHER || !after || !afterLen || fixtureFile.empty()) return 0;
-    if (fs::exists(fixtureFile)) {
-        std::ifstream file(fixtureFile, std::ios::binary);
-        using It = std::istreambuf_iterator<char>;
-        const std::vector<uint8_t> latest(It{file}, It{});
+    if ((kind != VG_LAUNCHER && kind != VG_LAYOUT) || !after || !afterLen || fixtureFile.empty()) return 0;
+    if (kind == VG_LAYOUT) ++layoutAttempts;
+    else ++libraryAttempts;
+    const auto path = kind == VG_LAYOUT ? fixtureFile.parent_path() / L"layout.v1" : fixtureFile;
+    if (fs::exists(path)) {
+        const auto latest = ciphertext(path);
         if (!before || !beforeLen || beforeLen != latest.size() ||
             !std::equal(latest.begin(), latest.end(), before)) return 0;
     } else if (beforeLen) return 0;
-    std::ofstream file(fixtureFile, std::ios::binary | std::ios::trunc);
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
     file.write(reinterpret_cast<const char*>(after), afterLen);
     file.close();
     return file.good();
@@ -54,7 +65,7 @@ struct Fixture {
     {
         vg_register_preferences(nullptr);
         std::error_code ec;
-        for (const auto file : {L"visible.txt", L"secret.txt", L"notepad.png", L"data.cmd", L"child", L"launcher.v1"})
+        for (const auto file : {L"visible.txt", L"secret.txt", L"notepad.png", L"data.cmd", L"child", L"launcher.v1", L"layout.v1"})
             fs::remove(root / file, ec);
         fs::remove(root, ec);
     }
@@ -302,13 +313,20 @@ struct Owner {
     std::optional<AppEntry> result;
     std::optional<AppEntry> icon;
     std::optional<launcher::SettingsPage> page;
-    int requests{};
-    bool invalid{};
+    int requests{}, reloads{};
+    bool invalid{}, ignoreSetting{};
     static LRESULT CALLBACK proc(HWND window, UINT msg, WPARAM w, LPARAM l)
     {
+        if (msg == WM_KEYDOWN && w == VK_F6) {
+            auto owner = reinterpret_cast<Owner*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+            owner->invalid |= owner->panel.visible();
+            ++owner->reloads;
+            return 0;
+        }
         if (msg == Launcher::settingsRequested) {
             auto owner = reinterpret_cast<Owner*>(GetWindowLongPtrW(window, GWLP_USERDATA));
             ++owner->requests;
+            if (owner->ignoreSetting) return 0;
             owner->page = owner->panel.takeSettings();
             owner->invalid |= w || l || owner->panel.visible() || !owner->page ||
                               owner->panel.takeSettings().has_value() || owner->panel.take().has_value();
@@ -322,6 +340,141 @@ struct Owner {
         return DefWindowProcW(window, msg, w, l);
     }
 };
+
+const std::vector<AppEntry> categoryApps{
+    {L"Visual Studio Code", launcher::builtin(1)}, {L"微信开发者工具", launcher::builtin(2)},
+    {L"甲", launcher::builtin(3)}, {L"乙", launcher::builtin(4)}
+};
+
+// The second instance only edits the parent's marked private fixture. The
+// parent holds a live preview, but does not attempt its write until we exit.
+void editAsPeer()
+{
+    const auto root = fs::current_path();
+    require(fs::equivalent(root.parent_path(), fs::temp_directory_path()) &&
+            root.filename().native().starts_with(L"vitra-launcher-"), "unexpected peer directory");
+    auto profile = launcher::Library::load(root);
+    auto layout = launcher::loadLayout(root, categoryApps, true);
+    require(profile && profile->tracking && profile->recent == std::vector<std::wstring>{root.filename().native()} &&
+            layout && layout->tiles().size() == 3 && layout->tiles()[2].name == L"原分组", "missing fixture marker");
+    fixtureFile = root / L"launcher.v1";
+    vg_register_preferences(writeFixture);
+    profile->tracking = false;
+    profile->recent.clear();
+    require(profile->save(root) && layout->rename(2, L"同伴分组"), "peer opt-out or rename");
+    vg_register_preferences(nullptr);
+}
+
+void runPeer(const fs::path& root)
+{
+    wchar_t executable[1024]{};
+    const auto n = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+    require(n && n < ARRAYSIZE(executable), "fixture executable");
+    auto command = L"\"" + std::wstring(executable) + L"\" --l6-peer";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION child{};
+    require(CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                           nullptr, root.c_str(), &startup, &child) != FALSE, "start private launcher peer");
+    CloseHandle(child.hThread);
+    DWORD code{};
+    const bool ok = WaitForSingleObject(child.hProcess, 10000) == WAIT_OBJECT_0 &&
+                    GetExitCodeProcess(child.hProcess, &code) && !code;
+    CloseHandle(child.hProcess);
+    require(ok, "peer did not commit");
+}
+
+void liveCatalog(Owner& owner, const fs::path& root)
+{
+    auto& panel = owner.panel;
+    const auto hwnd = panel.handle();
+    const auto search = GetDlgItem(hwnd, 101);
+    const auto button = [&](int id) { SendDlgItemMessageW(hwnd, id, BM_CLICK, 0, 0); };
+    const auto key = [&](WPARAM w) { SendMessageW(search, WM_KEYDOWN, w, 0); };
+    const auto label = [&](int id) {
+        wchar_t text[64]{};
+        GetDlgItemTextW(hwnd, id, text, ARRAYSIZE(text));
+        return std::wstring(text);
+    };
+    const auto install = [&](uint64_t generation) {
+        auto view = launcher::loadLayout(root, categoryApps, true);
+        require(view && panel.setLayout(std::move(view), generation), "install complete grid");
+    };
+    const auto file = root / L"layout.v1";
+    auto history = launcher::Library::load(root);
+    require(history && history->recent.empty(), "private history");
+    history->tracking = true;
+    require(history->remember(root.filename().native()) && history->save(root) &&
+            panel.show(Launcher::Page::Recent, 1.f, {}, false), "seed peer history");
+    panel.close();
+    auto initial = launcher::loadLayout(root, categoryApps, true);
+    require(initial && initial->merge(3, 2, L"manual", L"原分组"), "manual layout seed");
+    const auto base = ciphertext(file);
+    const auto before = layoutAttempts;
+    install(51);
+    require(panel.show(Launcher::Page::Grid, 1.f, categoryApps, false), "open complete grid");
+    button(107);
+    require(label(110) == L"开发" && label(103) == L"应用分类", "real table preview");
+    const auto apply = GetDlgItem(hwnd, 103);
+    SendMessageW(apply, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+    require(GetCapture() == apply, "hold apply through refresh");
+    install(52);
+    require(panel.needsLayout() && !IsWindowVisible(apply) && GetCapture() != apply, "live preview not revoked");
+    panel.update(categoryApps);
+    SendMessageW(apply, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+    key(VK_RETURN);
+    require(panel.visible() && label(110) == categoryApps[0].label && label(103) == L"移动",
+            "old confirmation acted on replacement catalog");
+
+    button(107);
+    key(VK_RETURN);
+    require(label(103) == L"返回预览" && panel.setLayout(std::nullopt), "lose coverage inside preview");
+    panel.update({categoryApps[0], categoryApps[1]});
+    button(103);
+    button(107);
+    key(VK_RETURN);
+    require(panel.visible() && !IsWindowVisible(apply) && !IsWindowVisible(GetDlgItem(hwnd, 107)) &&
+            label(110) == categoryApps[0].label, "partial grid exposed edits or activated a substitute");
+    install(53);
+    panel.update(categoryApps);
+    button(107);
+    panel.update(categoryApps); // replacement without a fresh writer
+    require(!IsWindowVisible(apply) && layoutAttempts == before && ciphertext(file) == base &&
+            !owner.result && !owner.icon, "unattested replacement used stale Writer");
+    std::puts("L6: held Apply, complete refresh, partial index inside group and missing Writer passed");
+
+    install(54);
+    panel.update(categoryApps);
+    button(107);
+    require(label(110) == L"开发", "recovered complete preview");
+    runPeer(root);
+    const auto newer = ciphertext(file);
+    const auto disabled = ciphertext(fixtureFile);
+    button(103);
+    require(newer != base && layoutAttempts == before + 1 && ciphertext(file) == newer &&
+            label(110) == categoryApps[0].label && !IsWindowVisible(GetDlgItem(hwnd, 104)),
+            "conflicting preview published, retried or added undo");
+    key(VK_F6);
+    require(owner.reloads == 1 && !owner.invalid && !panel.visible(), "F6 did not request a fresh grid");
+    const int attempts = libraryAttempts;
+    require(panel.remember(categoryApps[0].source) && panel.remember(categoryApps[1].source) &&
+            libraryAttempts == attempts + 1, "stale library failed to reload opt-out");
+    install(55); // same loadLayout path as Bar::prepareLayout on reopen
+    require(panel.show(Launcher::Page::Grid, 1.f, categoryApps, false) && label(112) == L"同伴分组" &&
+            ciphertext(file) == newer, "reload did not retain peer layout");
+    button(107);
+    button(103);
+    auto saved = launcher::loadLayout(root, categoryApps, true);
+    require(saved && saved->tiles().size() == 2 && saved->tiles()[0].name == L"开发" &&
+            saved->tiles()[1].name == L"同伴分组" && layoutAttempts == before + 2, "fresh apply lost peer edit");
+    button(104);
+    panel.close();
+    saved = launcher::loadLayout(root, categoryApps, true);
+    history = launcher::Library::load(root);
+    require(saved && saved->tiles().size() == 3 && saved->tiles()[2].name == L"同伴分组" &&
+            !saved->canUndo() && history && !history->tracking && history->recent.empty() &&
+            ciphertext(fixtureFile) == disabled && layoutAttempts == before + 3, "undo revived old revision or history");
+    std::puts("L6: two processes, encrypted layout conflict, F6 reload, fresh apply, undo and opt-out passed");
+}
 
 void settingControls(Owner& owner)
 {
@@ -373,6 +526,50 @@ void settingControls(Owner& owner)
             "settings shadowed an app with the same label");
     owner.result.reset();
     std::puts("L5: typed settings, synchronous consume once, IME refresh, expired click and app isolation passed");
+
+    // Synthetic composition messages only. Keep an in-flight button press
+    // across START, and attempt a new press before END transfers focus.
+    require(panel.show(Launcher::Page::Search, 1.f, apps, true), "IME scope fixture");
+    button(103);
+    const auto files = GetDlgItem(hwnd, 104);
+    const auto label = [&](int id) {
+        wchar_t text[64]{};
+        GetDlgItemTextW(hwnd, id, text, ARRAYSIZE(text));
+        return std::wstring(text);
+    };
+    SendMessageW(files, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+    require(GetCapture() == files, "missing in-flight scope press");
+    SendMessageW(search, WM_IME_STARTCOMPOSITION, 0, 0);
+    SetWindowTextW(search, L"材质");
+    panel.update(apps);
+    button(103);
+    button(104);
+    press(VK_RETURN);
+    SendMessageW(search, WM_IME_ENDCOMPOSITION, 0, 0);
+    SendMessageW(files, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+    require(label(110) == L"琉境 · 材质设置" && label(104) == L"文件名搜索" && owner.requests == 2,
+            "composition replayed an earlier scope switch");
+    SendMessageW(tile, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+    button(104);
+    SendMessageW(tile, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+    require(label(104) == L"刷新目录", "old settings click selected a directory");
+    SetFocus(search);
+    SendMessageW(search, WM_IME_STARTCOMPOSITION, 0, 0);
+    SetWindowTextW(search, L"Dock");
+    SendMessageW(tile, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+    require(GetFocus() == search && GetCapture() != tile, "composition lost focus to a reused tile");
+    button(103);
+    SendMessageW(search, WM_IME_ENDCOMPOSITION, 0, 0);
+    SendMessageW(tile, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+    require(label(104) == L"刷新目录" && !owner.result && owner.requests == 2, "stale root confirmation");
+    button(103); // files -> apps
+    button(103); // apps -> settings
+    owner.ignoreSetting = true;
+    press(VK_RETURN);
+    owner.ignoreSetting = false;
+    require(!panel.visible() && owner.requests == 3 && !panel.takeSettings() && !panel.take() && !owner.invalid,
+            "unconsumed setting survived synchronous dispatch");
+    std::puts("L6: synthetic IME, scope press before/during composition, expired tile and unconsumed setting passed");
 }
 
 #if defined(VITRA_L_STACKS)
@@ -474,6 +671,20 @@ void streaming(Launcher& panel, const fs::path& root)
     selectRoot(L"VISIBLE.TXT");
     wait(L"visible.txt");
     press(VK_F8);
+    // Invalidate the file check synchronously before pumping any timer.
+    // No successful selection is sent to Explorer in this fixture.
+    press(VK_RETURN);
+    SendMessageW(search, WM_IME_STARTCOMPOSITION, 0, 0);
+    SetWindowTextW(search, L"visible");
+    button(103);
+    press(VK_RETURN);
+    SendMessageW(search, WM_IME_ENDCOMPOSITION, 0, 0);
+    button(103);
+    SendMessageW(hwnd, WM_TIMER, launcher::StackPanel::timer, 0);
+    require(panel.visible() && IsWindowVisible(GetDlgItem(hwnd, 110)), "late check overrode application scope");
+    button(104);
+    press(VK_RETURN);
+    wait(L"visible.txt");
     for (auto text : {L"child", L"项目513.txt", L"\\visible.txt", L"secret.txt"}) {
         SetWindowTextW(search, text);
         require(panel.visible() && !IsWindowVisible(GetDlgItem(hwnd, 110)),
@@ -527,28 +738,65 @@ void streaming(Launcher& panel, const fs::path& root)
         else Sleep(2);
     }
     require(probe.view.snapshot && files.size() == 1000 && !probe.view.request &&
-            !probe.verify(hwnd, files.size(), true) && probe.verify(hwnd, 0, true),
+            !probe.verify(hwnd, files.size(), 7, true) && probe.verify(hwnd, 0, 7, true),
             "select first original entry after final batch");
-    const auto verified = probe.check.get();
-    constexpr bool hasS5 = launcher::CanValidateFile<stack::Batch, stack::Entry>;
-    require(hasS5 ? verified == stack::Error::None : verified == stack::Error::Invalid,
-            "file result must require S5 validation");
-    if (hasS5) {
+    const std::vector<std::wstring> trail{dir};
+    const auto ready = [&] {
+        require(probe.check.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+                "file validation worker did not finish");
+    };
+    ready();
+    const auto verified = probe.takeSelection(trail, 0, 7, true);
+    require(verified && verified->status == stack::Error::None && verified->entry.path == files[0].source &&
+            !probe.takeSelection(trail, 0, 7, true), "original Entry not consumed exactly once");
+
+    // Hold back consumption of a real success, then change one aspect of
+    // its context. Even an identical path must not authorize a new object.
+    const auto snapshot = *probe.view.snapshot;
+    for (int change = 0; change < 8; ++change) {
+        require(probe.verify(hwnd, 0, 7, true), "start deferred file confirmation");
+        ready();
+        auto current = trail;
+        if (change == 0) current[0] = original;
+        if (change == 1) ++probe.view.snapshot->request;
+        if (change == 2) ++probe.view.snapshot->rootIdentity.low;
+        if (change == 3) ++probe.view.snapshot->identity.low;
+        if (change == 7) {
+            auto replaced = snapshot;
+            replaced.number = 0;
+            replaced.entries = {*probe.view.entry(0)};
+            ++replaced.entries[0].identity.low;
+            probe.view.begin(request, dir, dir, files);
+            require(probe.view.accept(std::move(replaced), stack::Reader::batchSize, files) ==
+                    launcher::StackPanel::View::Result::Complete, "replacement entry fixture");
+        }
+        require(!probe.takeSelection(current, change == 4 ? 1 : 0, change == 5 ? 8 : 7, change != 6) &&
+                !probe.pending, "stale file confirmation accepted");
+        probe.view.snapshot = snapshot;
+    }
+    {
         const fs::path file = files.front().source;
         const auto moved = child / L"hold.tmp";
         fs::rename(file, moved);
         require(bool(std::ofstream(file) << "replacement"), "replace selected file at the same path");
-        require(probe.verify(hwnd, 0, true), "recheck original file");
-        const auto changed = probe.check.get();
+        // Restore the original listing evidence before testing a disk change.
+        auto originalBatch = snapshot;
+        originalBatch.number = 0;
+        originalBatch.entries = {verified->entry};
+        probe.view.begin(request, dir, dir, files);
+        probe.view.accept(std::move(originalBatch), stack::Reader::batchSize, files);
+        require(probe.verify(hwnd, 0, 9, true), "recheck original file");
+        ready();
+        const auto changed = probe.takeSelection(trail, 0, 9, true);
         fs::remove(file);
         fs::rename(moved, file);
-        require(changed == stack::Error::Changed, "worker accepted replacement as original");
+        require(changed && changed->status == stack::Error::Changed, "worker accepted replacement as original");
     }
     probe.cancel(hwnd);
     reader.cancel();
     require(!probe.pending && persisted->replaceFolder(dir, original) && persisted->save(root),
             "file search wrote preferences or retained selection");
-    std::puts(hasS5 ? "L5: S5 file validation passed" : "L5: no S5, file reveal refused");
+    std::puts("L6: S5 worker, directory, request, query, scope, record and Entry identity invalidation passed");
     std::puts("L5: name-only scope, offline repair, 1000 files, close/reopen and IME passed");
 }
 #endif
@@ -626,7 +874,15 @@ void controls(const fs::path& root)
     owner.result.reset();
     organize(panel);
     require(!owner.result, "grid edit must never send a launch request");
+    liveCatalog(owner, root);
+    auto tracked = launcher::Library::load(root);
+    require(tracked && tracked->recent.empty(), "history before scope actions");
+    tracked->tracking = true;
+    require(tracked->save(root) && panel.show(Launcher::Page::Recent, 1.f, {}, false), "enable history sentinel");
+    panel.close();
+    const auto attempts = libraryAttempts;
     settingControls(owner);
+    require(libraryAttempts == attempts, "settings wrote history");
     require(panel.show(Launcher::Page::Folders, 1.f, {}, false), "show folder stacks");
     SendDlgItemMessageW(panel.handle(), 110, BM_CLICK, 0, 0);
     require(panel.visible() && !owner.result, "stack click browses without launching");
@@ -634,8 +890,15 @@ void controls(const fs::path& root)
     require(!panel.visible(), "escape dismisses panel");
 #if defined(VITRA_L_STACKS)
     streaming(panel, root);
-    require(!owner.result && !owner.icon && owner.requests == 2, "browsing sent another action");
+    require(!owner.result && !owner.icon && owner.requests == 3, "browsing sent another action");
+    // Only the three explicit fixture root changes may have replaced Library.
+    require(libraryAttempts == attempts + 3, "browsing or search attempted a history write");
 #endif
+    tracked = launcher::Library::load(root);
+    require(tracked && tracked->tracking && tracked->recent.empty(), "file action entered history");
+    tracked->tracking = false;
+    require(tracked->save(root), "restore initial history state");
+    std::puts("L6: no file launch or history entry with tracking enabled");
     require(panel.show(Launcher::Page::Recent, 1.f, apps, false), "show history");
     SendDlgItemMessageW(panel.handle(), 103, BM_CLICK, 0, 0);
     require(panel.remember(apps[0].source), "record after explicit opt-in");
@@ -673,7 +936,7 @@ void controls(const fs::path& root)
 }
 }
 
-int main()
+int wmain(int argc, wchar_t** argv)
 {
     const auto apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     Gdiplus::GdiplusStartupInput options;
@@ -681,11 +944,15 @@ int main()
     if (FAILED(apartment) || Gdiplus::GdiplusStartup(&token, &options, nullptr) != Gdiplus::Ok) return 1;
     int exitCode = 0;
     try {
-        Fixture fixture;
-        listing_fixture::run();
-        models(fixture.root);
-        pictures(fixture.root);
-        controls(fixture.root);
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--l6-peer") {
+            editAsPeer();
+        } else {
+            Fixture fixture;
+            listing_fixture::run();
+            models(fixture.root);
+            pictures(fixture.root);
+            controls(fixture.root);
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "launcher: %s\n", e.what());
         exitCode = 1;

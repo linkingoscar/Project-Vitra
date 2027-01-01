@@ -17,6 +17,7 @@ public:
         POINT point{};
     };
     static constexpr UINT callback = WM_APP + 33;
+    static bool isShellRestart(UINT msg);
     static constexpr UINT_PTR retryTimer = 0x5654;
     using Notify = bool (*)(DWORD, NOTIFYICONDATAW&);
 
@@ -36,7 +37,7 @@ private:
     enum class Mode { Solid, Clear, Frost, Presentation };
     Notify notify;
     HWND window{};
-    UINT taskbarCreated{}, retryMs{1000};
+    UINT retryMs{1000};
     Mode mode{Mode::Solid};
     std::wstring group;
     bool installed{}, version4{}, waiting{};

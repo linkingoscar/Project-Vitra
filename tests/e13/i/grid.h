@@ -61,6 +61,11 @@ void gridScenario(const wchar_t* executable)
                 send(grid, WM_COMMAND, MAKEWPARAM(103, BN_CLICKED), reinterpret_cast<LPARAM>(control(103)));
                 require(!fs::exists(file), "stale classification wrote layout");
             };
+            const auto refresh = [&] {
+                // Use the launcher's own key route, not the owner's open command.
+                send(control(101), WM_KEYDOWN, VK_F6, 0);
+                require(IsWindowVisible(grid) && GetWindow(grid, GW_OWNER) == panel, "F6 closed the live grid");
+            };
             if (second) {
                 open(false);
                 query(L"Visual Studio Code");
@@ -94,14 +99,49 @@ void gridScenario(const wchar_t* executable)
                 require(!saved.empty() && saved.size() == fs::file_size(file) && shown(104) &&
                         label(104) == L"撤销", "first instance did not save classification");
             } else {
+                // The shared layout lock is held by this process. Exercise
+                // the real Rust writer and verify the failed edit has no undo.
+                HANDLE lock = CreateFileW((profile / L"layout.v1.lock").c_str(), GENERIC_READ, 0, nullptr,
+                                          OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                require(lock != INVALID_HANDLE_VALUE, "layout lock unavailable");
+                send(control(103), BM_CLICK, 0, 0);
+                CloseHandle(lock);
+                require(!fs::exists(file) && shown(107) && !shown(104), "locked layout saved or gained undo");
+                preview();
+                // Lose completeness while a preview is live. A newly added
+                // row proves F6 performed a real new scan, not a cache hit.
+                auto nested = programs;
+                for (int i = 0; i < 9; ++i) nested /= L"z";
+                require(fs::create_directories(nested), "truncate replacement scan");
+                dock_fixture::shortcut(programs / L"New Grid Entry.lnk", root, self, L"--new");
+                refresh();
+                lateApply();
+                query(L"New Grid Entry");
+                waitFor(child.hProcess, [&] { return shown(110) && label(110) == L"New Grid Entry"; },
+                        "live grid did not publish new partial catalog");
+                query(L"");
+                require(!shown(107) && !shown(103), "partial refresh retained layout edits");
+                while (nested != programs) {
+                    require(fs::remove(nested), "restore refreshed directory");
+                    nested = nested.parent_path();
+                }
+                query(L"Visual Studio Code");
+                refresh();
+                waitFor(child.hProcess, [&] { return shown(110) && label(110) == L"Visual Studio Code"; },
+                        "refreshed grid lost selection");
+                require(label(101) == L"Visual Studio Code", "F6 lost the query");
+                query(L"");
+                require(shown(107), "complete refresh did not restore writer");
+                preview();
+                std::puts("Dock grid: Rust lock contention, live partial rescan, query and writer recovery passed");
                 // Foreground changes dismiss the launcher. Publish the first
                 // process's actual sealed commit between preview and Apply.
                 fs::rename(pending, file);
                 send(control(103), BM_CLICK, 0, 0);
                 require(prefix(file) == saved && shown(107) && !shown(104) && label(103) == L"移动",
                         "stale writer overwrote layout or left undo");
-                send(grid, WM_CLOSE, 0, 0);
-                open(true);
+                refresh();
+                waitFor(child.hProcess, [&] { return shown(107); }, "F6 did not reload after conflict");
                 send(control(107), BM_CLICK, 0, 0);
                 require(shown(107) && label(103) == L"移动" && prefix(file) == saved,
                         "F6 did not reload committed groups");

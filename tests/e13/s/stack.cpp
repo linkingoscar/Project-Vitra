@@ -1,7 +1,7 @@
 // Geometry scenarios extend Atrium 8fda9ca native/tests/folder_stack_layout.cpp
 // (MIT, third-party/atrium-dock/LICENSE). All I/O uses a private temporary tree.
 #include "app_index.h"
-#include "shell_tools/directory.h"
+#include "reader_fixture.h"
 #include "shell_tools/stack_layout.h"
 
 #include <cstdio>
@@ -12,6 +12,7 @@
 
 namespace {
 using namespace vitra::dock::stack;
+using dock_fixture::waitBatch;
 namespace fs = std::filesystem;
 
 void require(bool ok, const char* message)
@@ -75,16 +76,6 @@ void geometry()
             !layout(work, bottom, anchor, BarEdge::Bottom, 0, widths) &&
             !layout(work, bottom, anchor, BarEdge::Bottom, 96, {}), "unsafe forced first row or empty input");
     std::puts("Stack layout: four edges, negative coordinates, 96-192 DPI, rotated hits and 1000 indices passed");
-}
-
-Batch waitBatch(Reader& reader, uint64_t request)
-{
-    const auto deadline = GetTickCount64() + 5000;
-    do {
-        if (auto batch = reader.take(request)) return std::move(*batch);
-        Sleep(1);
-    } while (GetTickCount64() < deadline);
-    throw std::runtime_error("directory worker timeout");
 }
 
 void touch(const fs::path& file)

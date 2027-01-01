@@ -82,6 +82,14 @@ void Menu::show(std::vector<Row> items, int x, int y, RECT work, float dpi,
     InvalidateRect(window, nullptr, FALSE);
 }
 
+bool Menu::hasTrayRows() const
+{
+    // The ordinary V menu has a zero-valued link into the organizer.
+    // Only an actual tray page holds generation-bound commands.
+    return std::any_of(rows.begin(), rows.end(),
+        [](const Row& row) { return row.action == Action::Tray && row.value != 0; });
+}
+
 void Menu::close(bool returnFocus)
 {
     choice.reset();

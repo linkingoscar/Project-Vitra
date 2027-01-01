@@ -32,6 +32,7 @@ public:
     void show(std::vector<Row> items, int x, int y, RECT work, float dpi,
               std::optional<lume_dock::Edge> dockEdge = {});
     void close(bool returnFocus = false);
+    bool hasTrayRows() const;
     // Like Launcher::take, a choice exists only during synchronous dispatch.
     std::optional<Row> take(WPARAM ticket)
     {
