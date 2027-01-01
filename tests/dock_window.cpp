@@ -538,7 +538,6 @@ HWND reviewDialog(const PROCESS_INFORMATION& child, HWND panel, bool second,
         require(PostMessageW(menu, WM_KEYDOWN, key, 0) != FALSE, "queue repair choice");
     HWND dialog{};
     unsigned stage{};
-    const auto requested = GetTickCount64();
     const auto shown = [&] {
         // This fixture owns the COM apartment that created the shortcut.
         MSG message{};
@@ -569,13 +568,7 @@ HWND reviewDialog(const PROCESS_INFORMATION& child, HWND panel, bool second,
         dialog = search.found;
         DWORD pid{};
         if (!dialog || !GetWindowThreadProcessId(dialog, &pid) || pid != child.dwProcessId) return false;
-        if (IsWindowVisible(dialog)) return true;
-        if (!(stage & 16) && !IsWindowEnabled(panel) && GetTickCount64() - requested > 1000) {
-            stage |= 16;
-            std::puts("Dock repair: showing hidden owned fixture modal");
-            ShowWindowAsync(dialog, SW_SHOWNORMAL);
-        }
-        return false;
+        return IsWindowVisible(dialog);
     };
     try { waitFor(child.hProcess, shown, "missing repair review"); }
     catch (...) {
@@ -719,7 +712,25 @@ void repairScenario(const wchar_t* executable)
                 }
                 answer(review(), IDYES, BindingOutcome::Saved);
                 require(stored() == record(revised, prior), "case-only args or pin order lost");
-                chooseSetting(child, panel, 14); // Solid mode includes the retry row.
+                // Queue the keys behind the binding publication and relayout.
+                // As with the repair action, do not interleave cross-thread
+                // synchronous sends with an active SetWindowPos or menu show.
+                RemovePropW(panel, L"TestBindingStep");
+                queueSettings(panel);
+                HWND menu{};
+                waitFor(child.hProcess, [&] {
+                    menu = visible(child.dwProcessId, L"VitraDockMenu");
+                    return readyMenu(menu, panel);
+                }, "missing settings menu for binding undo");
+                require(PostMessageW(menu, WM_KEYDOWN, VK_END, 0) != FALSE, "queue End");
+                for (int i = 0; i < 14; ++i)
+                    require(PostMessageW(menu, WM_KEYDOWN, VK_UP, 0) != FALSE, "queue undo row");
+                require(PostMessageW(menu, WM_KEYDOWN, VK_RETURN, 0) != FALSE, "queue undo");
+                waitFor(child.hProcess, [&] { return GetPropW(panel, L"TestBindingStep") != nullptr; },
+                        "undo menu did not dispatch");
+                const auto command = UINT_PTR(GetPropW(panel, L"TestBindingStep"));
+                std::printf("Dock repair: undo dispatch %zu\n", size_t(command));
+                require(command == UINT_PTR(BindingOutcome::Undo), "binding undo not selected or busy");
                 waitOutcome(BindingOutcome::Saved);
                 require(stored() == original, "binding undo changed another pin");
                 answer(review(), IDYES, BindingOutcome::Saved);

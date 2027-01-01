@@ -964,6 +964,8 @@ void Bar::perform(Row row)
 {
     if (profileBlocked && row.action != Action::RebindDisplay && row.action != Action::Presentation &&
         row.action != Action::Focus && row.action != Action::Quit) return;
+    observeBinding(input, row.action == Action::UndoPins ?
+        (adding ? BindingOutcome::Busy : BindingOutcome::Undo) : BindingOutcome::Other);
     switch (row.action) {
     case Action::Window:
         activateWindow(row.value);
