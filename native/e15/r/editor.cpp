@@ -71,6 +71,9 @@ const Placement* Editor::find(uint64_t id) const { return lookup(pending, id); }
 Result Editor::load(Context context, const dock::DisplayTopology& scan, Items items, uint32_t version)
 {
     if (writing) return Result::Blocked;
+    // A delayed scan must not even cancel a newer in-flight gesture.
+    if (context.topology != scan.revision || (ready && (context.topology < base.topology ||
+        context.revision < base.revision || context.epoch < base.epoch))) return Result::Stale;
     // The caller can pass saved() here when only the topology has changed.
     if (!validLayout(items, version)) {
         invalidate();
@@ -78,7 +81,6 @@ Result Editor::load(Context context, const dock::DisplayTopology& scan, Items it
     }
     Layout next(items.begin(), items.end());
     invalidate();
-    if (context.topology != scan.revision) return Result::Stale;
     for (const auto& m : scan.matches) {
         const auto& s = m.screen;
         const auto w = s.work;
@@ -267,6 +269,11 @@ bool Editor::update(POINT cursor, bool snap)
     const auto& start = drag->start;
     auto& p = *std::find_if(pending.begin(), pending.end(),
                             [&](const auto& item) { return item.id == start.id; });
+    if (cursor.x == drag->cursor.x && cursor.y == drag->cursor.y) {
+        p = start;
+        drag->snap = {};
+        return true;
+    }
     if (drag->resize)
         return resize(p, start, drag->resize->move(cursor).percent, *drag->corner);
     const auto& from = *area(start.screen);
@@ -312,7 +319,7 @@ Result Editor::submit(Action action)
         return reject(Result::Blocked);
     const auto& next = undoing ? *previous : pending;
     if (!validLayout(next)) return reject(Result::Invalid);
-    // Retain inaccessible originals byte-for-value. Neither removal nor undo
+    // Retain inaccessible originals unchanged. Neither removal nor undo
     // may silently take ownership of an absent or quarantined display.
     for (const auto& p : baseline) {
         const auto* after = lookup(next, p.id);

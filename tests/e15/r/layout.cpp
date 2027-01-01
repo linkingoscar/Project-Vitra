@@ -68,6 +68,9 @@ void transactions()
           writer.saved[2].id == 3 && writer.saved[2].screen == 22 &&
           writer.saved[2].style == Style::Solid && writer.saved[2].locked, "atomic apply");
     const auto confirmed = writer.saved;
+    writer.result = Result::Blocked;
+    check(e.transfer(1,22) && e.apply() == Result::Blocked && *e.find(1) == confirmed.front() &&
+          writer.saved == confirmed && e.canUndo(), "unready destination lost the original");
     Editor restart(std::ref(writer));
     check(restart.load(e.context(), topology(), confirmed) == Result::Accepted &&
           !restart.canUndo() && *restart.find(3) == confirmed[2], "restart");
