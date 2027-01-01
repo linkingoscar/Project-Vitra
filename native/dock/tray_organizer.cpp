@@ -14,6 +14,16 @@ std::atomic<VgTrayPreferences> persistence{};
 // One in-flight shell query even if a provider stops answering and the
 // user repeatedly closes/reopens the menu. No join on the UI thread.
 std::atomic_flag busy{};
+
+// An owner's message queue can outlive its organizer. A replacement must
+// not accept old commands or consume its own result on a prior ready post.
+uint32_t nextGeneration()
+{
+    static std::atomic_uint32_t sequence{};
+    auto value = ++sequence;
+    if (!value) value = ++sequence;
+    return value;
+}
 }
 
 extern "C" void __cdecl vg_register_tray_policy(VgTrayPolicy callback)
@@ -50,7 +60,7 @@ struct TrayOrganizer::Job {
     bool invoking{};
 };
 
-TrayOrganizer::TrayOrganizer(TrayProbe read) : probe(read)
+TrayOrganizer::TrayOrganizer(TrayProbe read) : probe(read), generation(nextGeneration())
 {
     if (read == explorerTray) query = queryExplorerTray;
     for (uint32_t id = 1; id <= std::size(defaults); ++id)
@@ -101,7 +111,7 @@ void TrayOrganizer::cancel()
     buttons.clear();
     ambiguous = stale = 0;
     system = false;
-    ++generation;
+    generation = nextGeneration();
 }
 
 void TrayOrganizer::beforePopup(const std::vector<Row>& rows)
@@ -256,7 +266,7 @@ std::vector<Row> TrayOrganizer::complete(WPARAM ticket)
     const bool invoking = request->invoking;
     auto result = std::move(request->result);
     request.reset();
-    ++generation;
+    generation = nextGeneration();
     if (result.status == TrayStatus::Cancelled || result.status == TrayStatus::Invoked) return {};
     if (invoking) return fallback(result.status);
     result = tray_resolution::usable(std::move(result), ambiguous, stale);
@@ -294,7 +304,7 @@ std::vector<Row> TrayOrganizer::select(HWND owner, uint64_t command)
         return list();
     }
     if ((command >> 32) != generation) return {};
-    ++generation; // Consume this menu's commands, including delayed replays.
+    generation = nextGeneration(); // Consume the menu's commands, including delayed replays.
     const uint32_t id = command & 0xffff;
     const auto op = uint32_t(command >> 16) & 0xffff;
     switch (op) {
