@@ -5,6 +5,7 @@
 #include <dpapi.h>
 #include <dwmapi.h>
 #include "dock_pin_fixture.h"
+#include "e13/i/profile_cleanup.h"
 #include "dock_fixture_model.h"
 #include "material_editor.h"
 #include "desktop_session.h"
@@ -57,25 +58,8 @@ std::string profileBytes(bool grouped, fs::path& cleanup)
 }
 
 struct Profile {
-    fs::path folder, launcher;
-    bool clean()
-    {
-        if (folder.empty()) return true;
-        if (!launcher.empty()) DeleteFileW(launcher.c_str());
-        const auto settings = folder / L"Vitra";
-        DeleteFileW((settings / L"dock-v1.txt").c_str());
-        DeleteFileW((settings / L"dock-materials.json").c_str());
-        DeleteFileW((settings / L"dock-materials.json.bak").c_str());
-        DeleteFileW((settings / L"dock-materials.json.lock").c_str());
-        DeleteFileW((settings / L"display-links.v1").c_str());
-        DeleteFileW((settings / L"display-links.v1.lock").c_str());
-        RemoveDirectoryW((settings / L"display-0000000000006102").c_str());
-        RemoveDirectoryW(settings.c_str());
-        if (!RemoveDirectoryW(folder.c_str())) return false;
-        folder.clear();
-        return true;
-    }
-    ~Profile() { clean(); }
+    fs::path launcher;
+    ~Profile() { if (!launcher.empty()) DeleteFileW(launcher.c_str()); }
 };
 
 struct Child {
@@ -295,10 +279,10 @@ struct FocusHandoff {
 void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
 {
     require(fs::path(executable).filename() == L"VitraDockSynthetic.exe", "unexpected test executable");
-    const auto directory = fs::current_path() / (L"cycle-" + std::to_wstring(GetCurrentProcessId()) +
-                                                L"-" + std::to_wstring(GetTickCount64()));
+    const auto tag = L"cycle-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    const auto directory = fs::current_path() / tag;
     require(fs::create_directory(directory), "could not isolate settings");
-    Profile cleanup{directory};
+    Profile cleanup;
     require(SetEnvironmentVariableW(L"LOCALAPPDATA", directory.c_str()) && fs::create_directory(directory / L"Vitra"),
             "could not prepare isolated profile");
     const auto file = directory / L"Vitra" / L"dock-v1.txt";
@@ -840,7 +824,11 @@ void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
     using Reader = std::istreambuf_iterator<char>;
     require(std::string(Reader(after), Reader{}) == profile, "cycle mutated the profile");
     after.close();
-    require(cleanup.clean(), "unexpected file or open handle in isolated Dock profiles");
+    if (!cleanup.launcher.empty()) {
+        require(fs::remove(cleanup.launcher), "launcher fixture still in use");
+        cleanup.launcher.clear();
+    }
+    require(dock_fixture::clearProfile(directory, tag), "unfinished startup, staged edit or open profile handle");
 }
 } // namespace
 

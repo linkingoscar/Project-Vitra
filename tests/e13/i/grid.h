@@ -124,8 +124,6 @@ void gridScenario(const wchar_t* executable)
         });
         if (!second) fs::rename(file, pending);
     }
-    for (const auto& path : {code, wechat, file}) fs::remove(path);
-    for (const auto* lock : {L"layout.v1.lock", L"display-links.v1.lock", L"dock-materials.json.lock"})
-        fs::remove(profile / lock);
-    require(fs::remove(programs) && fs::remove(profile) && fs::remove(root), "unexpected grid residue");
+    require(!fs::exists(pending) && prefix(file) == saved &&
+            dock_fixture::clearProfile(root, L"VitraGrid-" + tag), "unexpected grid residue");
 }

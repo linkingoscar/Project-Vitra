@@ -5,6 +5,7 @@
 #include "bar.h"
 #include "desktop_prompt.h"
 #include "dock_pin_fixture.h"
+#include "e13/i/profile_cleanup.h"
 #include "shortcut_fixture.h"
 #include "visuals.h"
 #include <wincrypt.h>
@@ -852,9 +853,7 @@ void repairScenario(const wchar_t* executable)
     std::puts("Dock repair: restart readback, pin order, no launch and no capture passed");
     // Both synthetic processes have exited. Include all their profile locks
     // and backups, but never follow a redirected fixture root.
-    require(root.parent_path() == sandbox && root.filename() == tag && fs::canonical(root) == root &&
-            !(GetFileAttributesW(root.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT), "unexpected repair root");
-    require(fs::remove_all(root) != 0 && !fs::exists(root), "repair fixture cleanup failed");
+    require(dock_fixture::clearProfile(root, tag), "repair fixture cleanup failed");
 }
 
 void run(const wchar_t* path, bool synthetic)
