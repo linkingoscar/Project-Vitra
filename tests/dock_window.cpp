@@ -568,6 +568,22 @@ void withInstance(const wchar_t* path, bool solid, Exercise test, bool normalSho
     CloseHandle(child.hProcess);
 }
 
+// --solid shows the layers before Rust has sent the initial VG_SYNC.
+// That pause cancels transient actions. Wait for its actual status before
+// posting the first key, without spinning the menu again on a timeout.
+HWND solidPanel(const PROCESS_INFORMATION& child)
+{
+    HWND panel{};
+    waitFor(child.hProcess, [&] {
+        panel = visible(child.dwProcessId, L"VitraDockPanel");
+        wchar_t title[128]{};
+        return panel && visible(child.dwProcessId, L"VitraDockArt") &&
+               GetWindowTextW(panel, title, ARRAYSIZE(title)) &&
+               std::wstring_view(title).ends_with(L"纯色 · 已停止采集");
+    }, "initial solid command did not settle");
+    return panel;
+}
+
 #include "e13/i/grid.h"
 
 // Read only the static text of our child's own, default-No repair dialog.
@@ -740,11 +756,9 @@ void repairScenario(const wchar_t* executable)
 
     for (const bool restart : {false, true}) {
         withInstance(executable, true, [&](const PROCESS_INFORMATION& child) {
-            HWND panel{};
-            waitFor(child.hProcess, [&] {
-                panel = visible(child.dwProcessId, L"VitraDockPanel");
-                return panel && visible(child.dwProcessId, L"VitraDockArt") && GetPropW(panel, L"TestCyclePin");
-            }, "repair profile not loaded");
+            const auto panel = solidPanel(child);
+            waitFor(child.hProcess, [&] { return GetPropW(panel, L"TestCyclePin") != nullptr; },
+                    "repair profile not loaded");
             require(SetPropW(panel, L"TestBindingTrace", panel) != FALSE, "enable binding observer");
             const auto waitOutcome = [&](BindingOutcome expected) {
                 waitFor(child.hProcess, [&] { return GetPropW(panel, L"TestBindingOutcome") != nullptr; },

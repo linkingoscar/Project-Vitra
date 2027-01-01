@@ -33,11 +33,8 @@ void gridScenario(const wchar_t* executable)
             require(fs::create_directories(deep), "prepare partial catalog");
         }
         withInstance(executable, true, [&](const PROCESS_INFORMATION& child) {
-            HWND panel{}, grid{};
-            waitFor(child.hProcess, [&] {
-                panel = visible(child.dwProcessId, L"VitraDockPanel");
-                return panel && visible(child.dwProcessId, L"VitraDockArt");
-            }, "grid panel missing");
+            const auto panel = solidPanel(child);
+            HWND grid{};
             const auto control = [&](int id) { return GetDlgItem(grid, id); };
             const auto shown = [&](int id) { return IsWindowVisible(control(id)) != FALSE; };
             const auto label = [&](int id) {
