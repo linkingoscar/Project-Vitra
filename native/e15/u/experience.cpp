@@ -69,6 +69,10 @@ Experience::Experience() : impl(std::make_unique<Impl>()) {}
 Experience::~Experience() = default;
 HWND Experience::bar() const { return impl->bar; }
 HWND Experience::panel() const { return impl->panel; }
+HWND Experience::timeButton() const
+{
+    return IsWindowVisible(bar()) ? GetDlgItem(bar(), int(Item::Calendar)) : nullptr;
+}
 void Experience::dismiss() { impl->close(false); }
 void Experience::update(Snapshot state) { impl->update(std::move(state)); }
 bool Experience::reply(Command cmd, Result result) { return impl->reply(cmd, result); }
@@ -161,6 +165,9 @@ void Experience::Impl::update(Snapshot next)
 {
     const bool changed = state.here.context.screen != next.here.context.screen ||
                          state.here.context.topology != next.here.context.topology;
+    // Do not turn a press into a command against a replacement snapshot.
+    if (auto captured = GetCapture(); captured && (IsChild(panel, captured) || IsChild(bar, captured)))
+        SendMessageW(captured, WM_CANCELMODE, 0, 0);
     if (changed || next.suspended || IsRectEmpty(&next.work)) close(false);
     const bool expired = state.here.context.epoch != next.here.context.epoch;
     if (changed || expired || next.suspended || (state.system.reveals && !next.system.reveals)) release();
@@ -211,7 +218,8 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
          !sys.reveals && sys.issue == ShellIssue::None);
     const bool toggle = writable && (top() || state.committed.size() < maxPlacements) &&
                         (!visible() || handoff);
-    const auto actual = starting ? L"启动中" : sys.issue == ShellIssue::Unconfirmed ||
+    const auto actual = !routes.shellAvailable ? L"接管开发中" : starting ? L"启动中" :
+        sys.issue == ShellIssue::Unconfirmed ||
         sys.issue == ShellIssue::RecoveryPending ? L"未确认" : name(sys.effective);
     switch (pages.back().page) {
     case Page::Menu:
@@ -228,8 +236,10 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
         title = L"欢迎使用琉境";
         note(L"新装默认沉浸。纯色下也能使用桌面。");
         note(L"点顶栏时间查看月历，用 F4 进入演示并停采。");
-        note(L"聚焦 Dock 固定项，按 Ctrl+Shift+M 移位。");
-        note(L"方向键移动，PgUp / PgDn 翻页，Enter 确认。");
+        if (routes.dockMoveAvailable) {
+            note(L"聚焦 Dock 固定项，按 Ctrl+Shift+M 移位。");
+            note(L"方向键移动，PgUp / PgDn 翻页，Enter 确认。");
+        }
         add(Item::Widgets, L"添加第一个桌面组件");
         add(Item::Settings, L"调整材质与 Dock");
         add(Item::Integration, L"了解系统集成");
@@ -267,7 +277,7 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
             if (p.screen != selected || p.kind == Surface::TopBar) continue;
             const auto label = component(p);
             add(Item::Toggle, (p.visible ? L"隐藏 " : L"显示 ") + label, edit, p.id);
-            add(Item::Remove, L"移除 " + label, edit, p.id);
+            add(Item::Remove, L"仅移除此组件　·　" + label, edit, p.id);
         }
         break;
     }
@@ -297,7 +307,8 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
     }
     case Page::Review: {
         title = L"恢复预览　·　" + display()->name;
-        const auto& [context, before, after] = *review;
+        const auto& before = review->before;
+        const auto& after = review->after;
         note(component(before) + L"　·　单位 DIP");
         note(L"当前　" + appearance(before));
         note(geometry(before));
@@ -400,6 +411,7 @@ bool Experience::Impl::reply(Command cmd, Result result)
     pending.reset();
     message.clear();
     if (result != Result::Accepted) {
+        if (cmd.action == Action::Reset) back();
         feedback(result);
         return true;
     }

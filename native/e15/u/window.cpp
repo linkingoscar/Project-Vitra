@@ -281,11 +281,17 @@ void Experience::Impl::draw(const DRAWITEMSTRUCT& d) const
     SetTextColor(dc, ink);
     RECT text = rect;
     InflateRect(&text, -px(topBar ? 4 : 8), 0);
-    std::wstring caption(GetWindowTextLengthW(d.hwndItem) + 1, L'\0');
-    GetWindowTextW(d.hwndItem, caption.data(), int(caption.size()));
-    DrawTextW(dc, caption.c_str(), -1, &text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS |
-              DT_NOPREFIX | (topBar || item == Item::Back || item == Item::Prev || item == Item::Next
-                             ? DT_CENTER : DT_LEFT));
+    wchar_t caption[512]{};
+    GetWindowTextW(d.hwndItem, caption, ARRAYSIZE(caption));
+    UINT format = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+    if (topBar || item == Item::Back || item == Item::Prev || item == Item::Next)
+        format |= DT_CENTER;
+    if (!topBar && !strong) {
+        RECT bounds = text;
+        DrawTextW(dc, caption, -1, &bounds, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        if (bounds.right > text.right) format = DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX;
+    }
+    DrawTextW(dc, caption, -1, &text, format);
     if (focused) {
         RECT ring = rect;
         InflateRect(&ring, -px(4), -px(4));
@@ -315,7 +321,11 @@ bool Experience::Impl::keyDown(HWND child, WPARAM key, LPARAM flags)
         if (!repeat) submit(Action::EnterPresentation);
     } else if (key == VK_ESCAPE) {
         if (!repeat && parent == panel) back();
-        else if (!repeat && available() && barReturn && IsWindowVisible(barReturn)) SetFocus(barReturn);
+        else if (!repeat) {
+            close(false);
+            if (available() && barReturn && IsWindowVisible(barReturn) &&
+                GetWindowThreadProcessId(barReturn, nullptr) == GetCurrentThreadId()) SetFocus(barReturn);
+        }
     } else if (key == VK_RETURN || key == VK_SPACE) {
         if (!repeat) SendMessageW(child, BM_CLICK, 0, 0);
     } else if (parent == panel && (key == VK_PRIOR || key == VK_NEXT)) {
@@ -376,6 +386,8 @@ LRESULT CALLBACK Experience::Impl::procedure(HWND hwnd, UINT msg, WPARAM w, LPAR
     case WM_ACTIVATE:
         if (hwnd == self->panel && LOWORD(w) == WA_INACTIVE && !self->rendering && !self->pages.empty())
             self->close(false);
+        if (hwnd == self->bar && LOWORD(w) == WA_INACTIVE && self->pages.empty())
+            self->pending.reset();
         break;
     case WM_MOUSEWHEEL:
         if (hwnd == self->panel) self->turn(GET_WHEEL_DELTA_WPARAM(w) < 0 ? 1 : -1);

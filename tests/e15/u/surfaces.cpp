@@ -2,6 +2,39 @@
 #include "theme.h"
 
 namespace {
+// Drive the real owner-draw path into a private DIB. No screen DC, desktop
+// pixels or capture permission. Check both background and foreground ink.
+void verifyButton(HWND child, COLORREF background)
+{
+    DRAWITEMSTRUCT d{};
+    d.CtlType = ODT_BUTTON;
+    d.CtlID = GetDlgCtrlID(child);
+    d.hwndItem = child;
+    REQUIRE(GetClientRect(child, &d.rcItem));
+    const int width = d.rcItem.right, height = d.rcItem.bottom;
+    BITMAPINFO bi{};
+    bi.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
+    void* pixels{};
+    d.hDC = CreateCompatibleDC(nullptr);
+    auto bmp = CreateDIBSection(d.hDC, &bi, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    REQUIRE(d.hDC && bmp && pixels);
+    auto old = SelectObject(d.hDC, bmp);
+    REQUIRE(SendMessageW(GetParent(child), WM_DRAWITEM, d.CtlID, LPARAM(&d)));
+    GdiFlush();
+    unsigned face{}, ink{};
+    for (int y = height / 4; y < height * 3 / 4; ++y) {
+        for (int x = 8; x < width - 8; ++x) {
+            const auto& p = static_cast<RGBQUAD*>(pixels)[y * width + x];
+            if (RGB(p.rgbRed, p.rgbGreen, p.rgbBlue) == background) ++face;
+            else ++ink;
+        }
+    }
+    REQUIRE(face > 40 && ink > 10);
+    SelectObject(d.hDC, old);
+    DeleteObject(bmp);
+    DeleteDC(d.hDC);
+}
+
 void verify(HWND hwnd, RECT work)
 {
     RECT outer{}, clipped{};
@@ -47,6 +80,7 @@ int main()
                 REQUIRE(!PtInRegion(region, menu.right + 1, menu.bottom / 2));
                 DeleteObject(region);
                 REQUIRE(find(bar, Item::Calendar, L"09:41") && find(bar, Item::Center));
+                verifyButton(f.ui.timeButton(), vitra::theme::colors().card);
                 click(bar, Item::Menu);
                 verify(panel, s.work);
                 REQUIRE(find(panel, Item::Tray) && find(panel, Item::Exit));
@@ -67,6 +101,7 @@ int main()
             s.committed.push_back({Id(i), 1, Surface::Clock, 0, 0, 96, 48});
         vitra::theme::current = vitra::theme::resolve(1, true);
         vitra::theme::current.contrast = true;
+        vitra::theme::current.selection = GetSysColor(COLOR_HIGHLIGHT);
         f.ui.update(s);
         click(panel, Item::Widgets);
         REQUIRE(!IsWindowEnabled(find(panel, Item::Clock)));
@@ -75,6 +110,9 @@ int main()
         press(GetFocus(), VK_PRIOR);
         REQUIRE(find(panel, Item::Clock));
         verify(bar, s.work);
+        REQUIRE(f.ui.focusBar());
+        verifyButton(GetFocus(), vitra::theme::colors().selection);
+        click(bar, Item::Center);
         ++s.here.context.topology;
         f.ui.update(s);
         REQUIRE(!IsWindowVisible(panel));

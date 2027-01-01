@@ -61,6 +61,7 @@ struct Fixture {
         SetFocus(owner.hwnd);
         Routes routes;
         routes.shellAvailable = available;
+        routes.dockMoveAvailable = true;
         routes.route = [&](Intent intent) {
             REQUIRE(validCommand(intent.command));
             for (const auto& previous : sent) REQUIRE(previous.command.request != intent.command.request);

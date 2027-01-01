@@ -1,6 +1,6 @@
 #pragma once
 
-#include "e15/contracts.h"
+#include "../contracts.h"
 #include <windows.h>
 #include <functional>
 #include <memory>
@@ -52,7 +52,7 @@ struct Routes {
     // tray-menu tokens. Never hide anything in a release callback.
     std::function<void(Command)> release;
     std::function<Result(Shortcut, Context, Id endpoint)> shortcut;
-    bool shellAvailable{};
+    bool shellAvailable{}, dockMoveAvailable{};
     // Compute one default placement on a disposable draft. Never commit here.
     std::function<std::optional<Placement>(Context, Id)> preview;
 };
@@ -75,6 +75,7 @@ public:
     void dismiss();
     HWND bar() const;
     HWND panel() const;
+    HWND timeButton() const; // local calendar anchor and Esc return target
 
 private:
     struct Impl;

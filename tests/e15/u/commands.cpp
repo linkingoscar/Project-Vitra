@@ -8,6 +8,7 @@ int main()
     REQUIRE(GetFocus() == find(b, Item::Menu));
     press(GetFocus(), VK_RIGHT);
     REQUIRE(GetFocus() == find(b, Item::Calendar, L"09:41"));
+    REQUIRE(f.ui.timeButton() == GetFocus());
     press(GetFocus(), VK_RETURN, true);
     REQUIRE(f.sent.empty());
     press(GetFocus(), VK_RETURN);
@@ -30,6 +31,14 @@ int main()
     REQUIRE(GetFocus() == find(b, Item::Center) && !IsWindowVisible(p));
     press(GetFocus(), VK_ESCAPE);
     REQUIRE(GetFocus() == f.owner.hwnd);
+    f.answer.reset();
+    REQUIRE(f.ui.focusBar());
+    press(GetFocus(), VK_RIGHT);
+    press(GetFocus(), VK_RETURN);
+    const auto lateCalendar = f.last(Action::OpenCalendar);
+    press(GetFocus(), VK_ESCAPE);
+    REQUIRE(!f.ui.reply(lateCalendar, Result::Accepted) && GetFocus() == f.owner.hwnd);
+    f.answer = Result::Accepted;
 
     constexpr Id second = 1ull << 44, id = second + 2;
     f.state.others = {{{second, 11, 8, 55}, L"副屏", true}, {{0, 11}, L"隔离屏", false}};
@@ -40,12 +49,20 @@ int main()
     f.ui.update(f.state);
     click(b, Item::Menu);
     click(p, Item::Center);
+    const auto before = f.sent.size();
+    auto toggle = find(p, Item::ToggleBar);
+    SendMessageW(toggle, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(12, 12));
+    ++f.state.here.context.revision;
+    f.ui.update(f.state);
+    SendMessageW(toggle, WM_LBUTTONUP, 0, MAKELPARAM(12, 12));
+    REQUIRE(f.sent.size() == before);
     click(p, Item::ToggleBar);
     REQUIRE(f.last(Action::Update).target == 1 && f.sent.back().visible == false);
     REQUIRE(IsWindowVisible(b)); // no optimistic write
     f.state.committed[0].visible = false;
     f.ui.update(f.state);
     REQUIRE(!IsWindowVisible(b) && IsWindowVisible(p));
+    REQUIRE(!f.ui.timeButton());
     f.ui.dismiss();
     REQUIRE(f.ui.openCenter());
     click(p, Item::ToggleBar);

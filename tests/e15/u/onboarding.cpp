@@ -36,6 +36,11 @@ int main()
     f.ui.update(s);
     REQUIRE(!find(p, Item::Confirm) && f.sent.size() == 1);
     click(p, Item::ResetItem, L"月历 4");
+    f.answer = Result::Failed;
+    click(p, Item::Confirm);
+    REQUIRE(!find(p, Item::Confirm) && find(p, Item::Status, L"失败") && s.committed == old);
+    f.answer = Result::Accepted;
+    click(p, Item::ResetItem, L"月历 4");
     click(p, Item::Confirm);
     REQUIRE(f.last(Action::Reset).target == 0 && f.sent.back().reset == f.defaults);
     REQUIRE(f.sent.back().command.context == s.others[0].context && s.committed == old);
