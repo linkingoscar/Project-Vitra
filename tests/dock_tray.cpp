@@ -4,6 +4,7 @@
 #include "tray_organizer.h"
 #include "reliability/tray_resolution.h"
 #include "shell/tray_protocol.h"
+#include "visuals.h"
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +16,7 @@
 namespace {
 using vitra::dock::Tray;
 using vitra::dock::Action;
+using vitra::dock::Menu;
 using vitra::dock::Row;
 using vitra::dock::TrayButton;
 using vitra::dock::TrayOrganizer;
@@ -220,10 +222,19 @@ template<class Predicate> void waitFor(Predicate ready, const char* message)
 // changed shell evidence between reading the menu and requesting an action.
 TrayResult snapshot;
 std::atomic_uint actions{}, requests{};
+std::atomic_bool holdRead{}, sawCancel{};
+std::atomic<DWORD> reading{};
 TrayResult query(HWND, const std::atomic_bool& stop, const TrayButton* selected)
 {
     ++requests;
     if (stop) return {TrayStatus::Cancelled};
+    if (!selected && holdRead) {
+        reading = GetCurrentThreadId();
+        const auto deadline = GetTickCount64() + 5000;
+        while (!stop && GetTickCount64() < deadline) Sleep(1);
+        sawCancel = stop.load();
+        return snapshot; // A slow provider may still return a usable-looking result.
+    }
     if (!selected) return snapshot;
     if (snapshot.status != TrayStatus::Ready) return {snapshot.status};
     if (snapshot.items.empty()) return {TrayStatus::Stale};
@@ -353,6 +364,182 @@ void reliability(HWND owner)
     std::puts("R3 tray: unique survivor, duplicate runtimes, restart, stale, empty, failed, retry and one action passed");
 }
 
+// A private menu receives real keyboard messages. Only the recorded shell
+// client and the synthetic provider above participate in the restart.
+struct Popup {
+    HWND owner{};
+    Menu menu;
+    std::optional<TrayOrganizer> organizer;
+    std::optional<Row> chosen;
+    unsigned dismissed{}, f4{};
+
+    static LRESULT CALLBACK receive(HWND window, UINT msg, WPARAM w, LPARAM l)
+    {
+        auto* self = reinterpret_cast<Popup*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (self && msg == Menu::selected) {
+            self->chosen = self->menu.take(w);
+            return 0;
+        }
+        if (self && msg == Menu::dismissed) {
+            self->organizer->cancel();
+            ++self->dismissed;
+            return 0;
+        }
+        if (self && msg == WM_KEYDOWN && w == VK_F4) {
+            if (!IsWindowVisible(self->menu.window) && self->dismissed == self->f4 + 1) ++self->f4;
+            return 0;
+        }
+        return DefWindowProcW(window, msg, w, l);
+    }
+
+    void create()
+    {
+        WNDCLASSW wc{};
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpfnWndProc = receive;
+        wc.lpszClassName = L"VitraR5TrayOwner";
+        require(RegisterClassW(&wc) != 0, "register test owner");
+        owner = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP,
+                                0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
+        require(owner && menu.create(owner), "private tray menu");
+        SetWindowLongPtrW(owner, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    }
+
+    ~Popup()
+    {
+        if (owner) DestroyWindow(owner);
+    }
+
+    void show(std::vector<Row> rows)
+    {
+        require(!rows.empty(), "no tray rows");
+        organizer->beforePopup(rows);
+        for (auto& row : rows)
+            if (TrayOrganizer::isNotice(row)) row.enabled = false;
+        menu.show(std::move(rows), 400, 540, {0, 0, 800, 600}, 1);
+        require(IsWindowVisible(menu.window) && GetCapture() == menu.window, "tray popup not open");
+    }
+
+    uint64_t pick(const wchar_t* text, bool next = false)
+    {
+        chosen.reset();
+        if (next) SendMessageW(menu.window, WM_KEYDOWN, VK_DOWN, 0);
+        SendMessageW(menu.window, WM_KEYDOWN, VK_RETURN, 0);
+        require(chosen && chosen->action == Action::Tray && chosen->text.find(text) != std::wstring::npos &&
+                !IsWindowVisible(menu.window), "wrong keyboard tray selection");
+        return chosen->value;
+    }
+
+    WPARAM ticket() const
+    {
+        MSG event{};
+        waitFor([&] { return PeekMessageW(&event, owner, TrayOrganizer::ready, TrayOrganizer::ready, PM_REMOVE); },
+                "no tray worker message");
+        return event.wParam;
+    }
+
+    void presentation(unsigned count)
+    {
+        SendMessageW(menu.window, WM_KEYDOWN, VK_F4, 0);
+        require(dismissed == count && f4 == count && !IsWindowVisible(menu.window) &&
+                GetCapture() != menu.window, "F4 did not dismiss and forward exactly once");
+    }
+};
+
+void interleaved()
+{
+    vg_register_tray_policy(policy);
+    Popup ui;
+    ui.create();
+    Tray client(record);
+    shell.add = shell.v4 = true;
+    client.start(ui.owner);
+    expect({NIM_ADD, NIM_SETVERSION}, "test icon registration");
+    const auto restarted = RegisterWindowMessageW(L"TaskbarCreated");
+    const auto initial = actions.load();
+    TrayButton current{{ui.owner, 71, 900, {1, 9}}, L"测试项", 42};
+    WPARAM late{};
+    uint64_t priorCommand{};
+    for (int pass = 0; pass < 2; ++pass) {
+        // Recreate the organizer on the same owner and repeat the same
+        // navigation. Per-object counters used to alias both old tickets.
+        auto& tray = ui.organizer.emplace(query);
+        snapshot = {TrayStatus::Ready, {current}};
+        ui.show(tray.select(ui.owner, 0));
+        ui.show(tray.select(ui.owner, ui.pick(L"读取可见")));
+        ui.show(tray.complete(ui.ticket()));
+        ui.show(tray.select(ui.owner, ui.pick(L"测试项")));
+        const auto event = client.handle(restarted, 0, 0);
+        expect({NIM_ADD, NIM_SETVERSION}, "shell restart during open details");
+        require(event && event->action == Tray::Action::None && IsWindowVisible(ui.menu.window),
+                "restart itself dispatched a command");
+        ++current.key.started; // Same PID, area, runtime, label and preference.
+        snapshot = {TrayStatus::Ready, {current}};
+        const auto before = requests.load();
+        if (pass) require(tray.select(ui.owner, priorCommand).empty(), "replayed old row");
+        const auto command = ui.pick(L"运行系统托盘项");
+        require((!pass || command != priorCommand) && tray.select(ui.owner, command).empty(), "invoke row reused");
+        const auto receipt = ui.ticket();
+        require(requests == before + 1 && actions == initial, "restarted Explorer inherited an invocation");
+        if (pass) {
+            require(tray.complete(late).empty() && receipt != late && !IsWindowVisible(ui.menu.window),
+                    "old invoke ticket consumed the new response");
+            tray.menuClosed();
+            require(tray.complete(receipt).empty(), "closed details reopened on late failure");
+        }
+        priorCommand = command;
+        late = receipt;
+    }
+    auto& tray = *ui.organizer;
+    const auto retry = [&] {
+        auto rows = tray.quick();
+        require(TrayOrganizer::isNotice(rows.front()) && rows.front().text.find(L"已失效") != std::wstring::npos,
+                "stale notice missing on explicit revisit");
+        ui.show(std::move(rows));
+        ui.show(tray.select(ui.owner, ui.pick(L"重新读取", true)));
+    };
+    retry();
+    const auto queued = ui.ticket(); // Posted, but not yet delivered to the organizer.
+    ui.presentation(1);
+    require(tray.complete(queued).empty() && !IsWindowVisible(ui.menu.window), "F4 republished queued results");
+    ui.show(tray.select(ui.owner, 0));
+    ui.show(tray.select(ui.owner, ui.pick(L"读取可见")));
+    const auto fresh = ui.ticket();
+    require(tray.complete(late).empty() && tray.complete(queued).empty() && IsWindowVisible(ui.menu.window),
+            "stale replies replaced a new waiting menu");
+    ui.show(tray.complete(fresh));
+    holdRead = true;
+    ui.show(tray.select(ui.owner, ui.pick(L"重新读取", true)));
+    waitFor([] { return reading.load() != 0; }, "reread never reached provider");
+    const auto thread = OpenThread(SYNCHRONIZE, FALSE, reading.load());
+    require(thread != nullptr, "reread worker witness");
+    ui.presentation(2);
+    const auto joined = WaitForSingleObject(thread, 3000);
+    CloseHandle(thread);
+    holdRead = false;
+    MSG leftover{};
+    require(joined == WAIT_OBJECT_0 && sawCancel && !IsWindowVisible(ui.menu.window) &&
+            !PeekMessageW(&leftover, ui.owner, TrayOrganizer::ready, TrayOrganizer::ready, PM_REMOVE),
+            "cancelled reread posted a new menu");
+    ui.show(tray.select(ui.owner, 0));
+    ui.show(tray.select(ui.owner, ui.pick(L"读取可见")));
+    ui.show(tray.complete(ui.ticket()));
+    ui.show(tray.select(ui.owner, ui.pick(L"测试项")));
+    const auto run = ui.pick(L"运行系统托盘项");
+    require(tray.select(ui.owner, run).empty(), "current invoke returned rows");
+    const auto done = ui.ticket();
+    require(tray.complete(done).empty() && tray.complete(done).empty() && tray.select(ui.owner, run).empty() &&
+            actions == initial + 1 && !IsWindowVisible(ui.menu.window), "fresh action not exactly once");
+    client.stop();
+    expect({NIM_DELETE}, "recorded icon leaked");
+    const auto menu = ui.menu.window;
+    require(DestroyWindow(ui.owner) && !IsWindow(menu), "private popup survived owner");
+    ui.owner = nullptr;
+    vg_register_tray_policy(nullptr);
+    std::printf("R5 tray restarts=2 F4=%u reread_queued=1 reread_cancelled=1 stale_invocations=0 "
+                "fresh_invocations=%u residual_menus=%d\n", ui.f4, actions.load() - initial, int(IsWindow(menu)));
+}
+
 void organize(HWND owner)
 {
     vg_register_tray_policy(policy);
@@ -444,6 +631,11 @@ int main()
         run(owner);
         std::puts("Dock tray: v4, legacy, keyboard, tooltips, restart, retry and cleanup passed");
         reliability(owner);
+        Gdiplus::GdiplusStartupInput options;
+        ULONG_PTR token{};
+        require(Gdiplus::GdiplusStartup(&token, &options, nullptr) == Gdiplus::Ok, "private menu graphics");
+        interleaved();
+        Gdiplus::GdiplusShutdown(token);
         organize(owner);
         std::puts("Dock tray: shortcuts, background provider, order, selection, cancellation and fallback passed");
     } catch (const std::exception& error) {

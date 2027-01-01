@@ -2,16 +2,15 @@
 #include "display_profile.h"
 #include "profile_directory.h"
 #include "reliability/display_paths.h"
+#include "e13/r/display_replay.h"
 #include "vitra_preferences.h"
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fstream>
 #include <cstdio>
 #include <stdexcept>
-#include <thread>
 
 namespace {
 using namespace vitra::dock;
@@ -223,85 +222,6 @@ void scopeChecks(HWND owner)
     std::puts("Dock preflight: no early writes, same-HMONITOR loss, quarantine, CAS, F4 and rebind passed");
 }
 
-// A real satellite with a synthetic grant. Its disposable surface, timer,
-// brush and worker belong to this process. No capture source is opened.
-int retireFixture(HWND input, HWND owner, Displays& screens, bool third)
-{
-    if (third) {
-        if (screens.requested() <= 0 || !SetPropW(owner, L"R4Third", input)) return 10;
-        screens.ready();
-        while (screens.connected()) {
-            if (const auto round = screens.requested(); round > 0) screens.acknowledge(round);
-            pump();
-        }
-        return 0;
-    }
-    if (!SetPropW(owner, L"R4Panel", input)) return 11;
-    screens.ready();
-    HWND visual{};
-    HBRUSH brush{};
-    std::atomic_bool observed{};
-    std::jthread worker;
-    LONG previous{};
-    HANDLE grant{};
-    while (screens.connected()) {
-        const auto round = screens.requested();
-        if (round < 0) break;
-        if (round > 0) {
-            if (visual && IsWindowVisible(visual)) ShowWindow(visual, SW_HIDE);
-            if (visual && IsWindowVisible(visual)) return 12;
-            if (previous && previous != round) {
-                screens.acknowledge(previous);
-                SetPropW(input, L"R4Stale", HANDLE(UINT_PTR(previous)));
-            }
-            previous = round;
-            if (worker.joinable()) {
-                if (!observed || GetPropW(owner, L"R4Hold")) {
-                    if (observed) SetPropW(input, L"R4Held", HANDLE(UINT_PTR(round)));
-                    pump();
-                    continue;
-                }
-                worker.join();
-                if (!KillTimer(visual, 1) || !DestroyWindow(visual) || !DeleteObject(brush)) return 13;
-                visual = nullptr;
-                brush = nullptr;
-                RemovePropW(input, L"R4Surface");
-                RemovePropW(input, L"R4Held");
-                SetPropW(input, L"R4Retired", grant);
-            }
-            // Deliberately allow a new F4 between reading the request and
-            // sending this receipt. Displays must reject the previous round.
-            screens.acknowledge(round);
-        } else {
-            if (previous) {
-                SetPropW(input, L"R4Released", grant);
-                previous = 0;
-            }
-            const auto next = GetPropW(owner, L"R4Grant");
-            if (next && next != grant) {
-                if (worker.joinable() || visual || brush) return 14;
-                grant = next;
-                visual = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"",
-                    WS_POPUP, 0, 0, 1, 1, input, nullptr, GetModuleHandleW(nullptr), nullptr);
-                brush = CreateSolidBrush(RGB(4, 5, 6));
-                if (!visual || !brush || !SetTimer(visual, 1, 60000, nullptr)) return 15;
-                ShowWindow(visual, SW_SHOWNOACTIVATE);
-                if (!IsWindowVisible(visual)) return 16;
-                observed = false;
-                worker = std::jthread([&, signal = screens.cancellation()](std::stop_token token) {
-                    while (!token.stop_requested() && !InterlockedCompareExchange(signal, 0, 0)) Sleep(1);
-                    observed = true;
-                    while (!token.stop_requested() && GetPropW(owner, L"R4Hold")) Sleep(1);
-                });
-                SetPropW(input, L"R4Surface", visual);
-                SetPropW(input, L"R4Started", grant);
-            }
-        }
-        pump();
-    }
-    return worker.joinable() || visual || brush ? 17 : 0;
-}
-
 int fixture(HWND input)
 {
     int count{};
@@ -318,7 +238,7 @@ int fixture(HWND input)
     const bool third = displayKey() != firstKey;
     Displays screens(topology);
     if (!screens.start(input)) return 3;
-    if (GetPropW(owner, L"R4Replay")) return retireFixture(input, owner, screens, third);
+    if (GetPropW(owner, L"R4Replay")) return display_replay::satellite(input, owner, screens, third, pump);
     if (third && screens.requested() <= 0) return 4;
     screens.ready();
     if (!third) SetPropW(owner, L"FixtureChild", input);
@@ -408,18 +328,25 @@ struct Resources {
     }
 };
 
+template<class Predicate>
+Displays::Report waitReport(Displays& displays, bool localStopped, Predicate condition, const char* reason)
+{
+    const auto deadline = GetTickCount64() + 5000;
+    do {
+        pump();
+        auto report = displays.poll(localStopped);
+        if (condition(report)) return report;
+    } while (GetTickCount64() < deadline);
+    throw std::runtime_error(reason);
+}
+
 void reentry(HWND input, Displays& displays)
 {
     using Clock = std::chrono::steady_clock;
     attachThird = false;
     require(SetPropW(input, L"R4Replay", input) && displays.configure(), "enable retirement group");
     const auto until = [&](bool localStopped, auto condition, const char* reason) {
-        const auto deadline = Clock::now() + std::chrono::seconds(5);
-        do {
-            pump();
-            if (condition(displays.poll(localStopped))) return;
-        } while (Clock::now() < deadline);
-        throw std::runtime_error(reason);
+        return waitReport(displays, localStopped, condition, reason);
     };
     until(false, [&](const auto& s) { return s.ready == 1 && GetPropW(input, L"R4Panel"); }, "R4 startup");
     auto panel = HWND(GetPropW(input, L"R4Panel"));
@@ -458,13 +385,15 @@ void reentry(HWND input, Displays& displays)
         require(GetPropW(panel, L"R4Held") == active && GetPropW(panel, L"R4Retired") != grant,
                 "rescan changed F4 or counted an active worker");
         RemovePropW(input, L"R4Hold");
-        until(true, [&](const auto& s) {
+        const auto receipt = until(true, [&](const auto& s) {
             if (s.stopped != 3) return false;
             require(!s.timeout && s.pending.empty() && GetPropW(panel, L"R4Retired") == grant &&
                     !GetPropW(panel, L"R4Surface") && !IsWindow(visual), "receipt before retirement");
             return true;
         }, "join did not settle");
-        worst = std::max(worst, std::chrono::duration<double, std::milli>(Clock::now() - started).count());
+        const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+        worst = std::max(worst, elapsed);
+        unsigned residual = unsigned(IsWindow(visual) != FALSE);
         {
             auto satellite = HWND(RemovePropW(input, L"R4Third"));
             Process unplugged(satellite);
@@ -472,9 +401,15 @@ void reentry(HWND input, Displays& displays)
             displays.refresh(true);
             until(true, [](const auto& s) { return s.total == 2 && s.stopped == 2; }, "unplug not reaped");
             unplugged.exited(satellite);
+            residual += unsigned(IsWindow(satellite) != FALSE);
         }
         const auto parent = Resources::sample(GetCurrentProcess());
         const auto child = Resources::sample(witness.handle);
+        std::printf("R4 cycle=%llu stopped=%u/%u timeout=%d stop_ms=%.2f "
+                    "child_handles_user_gdi=%lu/%lu/%lu owner_handles_user_gdi=%lu/%lu/%lu residual_windows=%u\n",
+                    cycle, receipt.stopped, receipt.total, int(receipt.timeout), elapsed,
+                    child.handles, child.user, child.gdi, parent.handles, parent.user, parent.gdi, residual);
+        require(!residual, "R4 retained retired windows");
         if (cycle == 2) { ownerWarm = parent; childWarm = child; }
         if (cycle == 6) {
             parent.compare(ownerWarm, "coordinator");
@@ -493,6 +428,160 @@ void reentry(HWND input, Displays& displays)
     for (auto name : {L"R4Grant", L"R4Panel", L"R4Replay"}) RemovePropW(input, name);
     std::printf("R4 synthetic cycles=6 stale_rejected=6 joins=6 unplugged=6 retired=6 "
                 "surviving_panels=0 worst_stop_to_receipt_ms=%.2f (includes held worker and process start)\n", worst);
+}
+
+unsigned panels(HWND owner)
+{
+    unsigned count{};
+    HWND panel{};
+    while ((panel = FindWindowExW(nullptr, panel, L"VitraDockPanel", nullptr)))
+        if (GetPropW(panel, L"R5Owner") == owner) ++count;
+    return count;
+}
+
+void reconnect(HWND input, Displays& displays)
+{
+    using display_replay::Timeline;
+    const Timeline control{input};
+    const auto until = [&](auto condition, const char* reason) {
+        return waitReport(displays, true, condition, reason);
+    };
+    const auto panel = [&] { return HWND(GetPropW(input, L"R4Panel")); };
+    const auto pending = [](const Displays::Report& s) {
+        return s.total == 2 && s.stopped == 1 && s.pending == L"B";
+    };
+    require(SetPropW(input, L"R4Replay", input), "R5 controls");
+    attachThird = false;
+    for (unsigned cycle = 1; cycle <= 3; ++cycle) {
+        const bool unplugDuringJoin = cycle != 1;
+        const bool forceTimeout = cycle == 2;
+        const auto baseline = Resources::sample(GetCurrentProcess());
+        const auto grant = HANDLE(UINT_PTR(1000 + cycle));
+        require(displays.configure() && SetPropW(input, L"R4Hold", input) &&
+                SetPropW(input, L"R4Grant", grant), "R5 start");
+        until([&](const auto& s) {
+            return s.ready == 1 && panel() && GetPropW(panel(), L"R4Started") == grant;
+        }, "R5 active panel");
+        const auto first = panel();
+        const auto visual = HWND(GetPropW(first, L"R4Surface"));
+        require(visual && IsWindowVisible(visual) && panels(input) == 1, "R5 missing visual");
+        Resources live{}, retired{};
+        LONG old{}, current{};
+        unsigned initial{}, stale{};
+        ULONGLONG timedOutAt{}, confirmedAt{};
+        Displays::Report confirmed;
+        {
+            Process prior(first);
+            live = Resources::sample(prior.handle);
+            displays.present(true);
+            until([&](const auto& s) {
+                old = LONG(UINT_PTR(GetPropW(first, L"R4Held")));
+                return old > 0 && pending(s) && !IsWindowVisible(visual);
+            }, "R5 stop latch");
+            if (!unplugDuringJoin) {
+                RemovePropW(input, L"R4Hold");
+                until([](const auto& s) { return s.stopped == 2; }, "R5 initial stop");
+            }
+            initial = displays.poll(true).stopped;
+            require(initial == (unplugDuringJoin ? 1u : 2u) && control.holdExit(first) && control.holdReceipt(),
+                    "R5 initial acknowledgement");
+            attachSecond = false;
+            displays.refresh(true);
+            until([&](const auto& s) {
+                return !s.ready && pending(s) && Timeline::closing(first);
+            }, "R5 offline process kept receipt");
+            RemovePropW(input, L"R4Hold");
+            retired = Resources::sample(prior.handle);
+            require(GetPropW(first, L"R4Retired") == grant && !IsWindow(visual) &&
+                    !GetPropW(first, L"R4Surface") && retired.user < live.user && retired.gdi < live.gdi,
+                    "R5 panel delayed before releasing visual resources");
+            // Re-enter while offline. Replay the previous receipt first on
+            // the terminal channel, then from a successor with the same key.
+            displays.present(false);
+            displays.present(true);
+            const auto start = GetTickCount64();
+            require(control.inject(old), "R5 old receipt control");
+            until([&](const auto& s) {
+                require(pending(s) && !s.ready, "R5 terminal receipt counted");
+                return Timeline::attempted(first) == old;
+            }, "R5 terminal receipt not sent");
+            ++stale;
+            if (forceTimeout) control.clearInjection();
+            attachSecond = true;
+            displays.refresh(true);
+            const auto rejoined = displays.poll(true);
+            require(pending(rejoined) && !rejoined.ready && !rejoined.timeout, "R5 replug reused old state");
+            until([&](const auto& s) {
+                require(pending(s) && !s.ready && panel() == first, "R5 timeout promoted a closing panel");
+                if (s.timeout && !timedOutAt) timedOutAt = GetTickCount64() - start;
+                return !forceTimeout || (s.timeout && s.unavailable == L"B");
+            }, "R5 missing timeout or unavailable status");
+            require(panels(input) == 1 && WaitForSingleObject(prior.handle, 0) == WAIT_TIMEOUT &&
+                    RemovePropW(input, L"R4Panel") == first, "R5 duplicate or early exit");
+            control.releaseExit();
+            prior.exited(first);
+            const auto deferred = displays.poll(true, false);
+            require(!deferred.ready && pending(deferred) && !panel() && !panels(input),
+                    "R5 successor started during suspension");
+            until([&](const auto& s) {
+                require(pending(s), "R5 predecessor stopped a replacement");
+                if (s.timeout && !timedOutAt) timedOutAt = GetTickCount64() - start;
+                if (!s.ready || !panel()) return false;
+                current = Timeline::waiting(panel());
+                return current > 0 && (forceTimeout || Timeline::attempted(panel()) == old);
+            }, "R5 replacement did not inherit F4");
+            const auto replacement = panel();
+            Process next(replacement);
+            require(current != old && prior.pid != next.pid && panels(input) == 1 &&
+                    !GetPropW(replacement, L"R4Started") && !GetPropW(replacement, L"R4Surface"),
+                    "R5 successor reused old request or grant");
+            if (!forceTimeout) {
+                require(pending(displays.poll(true)), "R5 stale replacement receipt accepted");
+                ++stale;
+            }
+            control.releaseReceipt();
+            confirmed = until([](const auto& s) {
+                return s.total == 2 && s.stopped == 2 && !s.timeout && s.pending.empty() && s.unavailable.empty();
+            }, "R5 current acknowledgement");
+            confirmedAt = GetTickCount64() - start;
+            if (forceTimeout) {
+                require(control.inject(old), "R5 post-confirmation injection");
+                until([&](const auto& s) {
+                    require(s.stopped == 2 && !s.timeout, "R5 stale overwrote valid receipt");
+                    return Timeline::attempted(replacement) == old;
+                }, "R5 post-confirmation attempt");
+                require(displays.poll(true).stopped == 2, "R5 lost current receipt");
+                ++stale;
+            }
+            control.clearInjection();
+            displays.present(false);
+            until([&](const auto& s) {
+                return !s.total && s.pending.empty() && GetPropW(replacement, L"R4Released") == grant;
+            }, "R5 replacement did not release");
+            pump();
+            require(!GetPropW(replacement, L"R4Started") && !GetPropW(replacement, L"R4Surface"),
+                    "R5 release replayed authorization");
+            RemovePropW(input, L"R4Grant");
+            require(displays.configure(), "R5 disable");
+            next.exited(replacement);
+            displays.poll(false);
+            RemovePropW(input, L"R4Panel");
+        }
+        const auto after = Resources::sample(GetCurrentProcess());
+        const auto residual = panels(input) + unsigned(IsWindow(visual) != FALSE);
+        std::printf("R5 cycle=%u unplug_during_join=%d old=%ld current=%ld initial=%u/2 stopped=%u/%u "
+                    "stale_rejected=%u timeout_ms=%llu confirmed_ms=%llu "
+                    "child_handles_user_gdi=%lu/%lu/%lu->%lu/%lu/%lu "
+                    "owner_handles_user_gdi=%lu/%lu/%lu->%lu/%lu/%lu residual_windows=%u\n",
+                    cycle, int(unplugDuringJoin), old, current, initial, confirmed.stopped, confirmed.total,
+                    stale, timedOutAt, confirmedAt, live.handles, live.user, live.gdi, retired.handles,
+                    retired.user, retired.gdi, baseline.handles, baseline.user, baseline.gdi,
+                    after.handles, after.user, after.gdi, residual);
+        require(stale == 2 && bool(timedOutAt) == forceTimeout && !residual &&
+                after.handles <= baseline.handles + 1 && after.user <= baseline.user && after.gdi <= baseline.gdi,
+                "R5 residue or unexpected recovery");
+    }
+    RemovePropW(input, L"R4Replay");
 }
 
 void exercise(HWND input)
@@ -620,6 +709,7 @@ void exercise(HWND input)
     displays.present(false);
     require(!displays.poll(true).total, "presentation release");
     reentry(input, displays);
+    reconnect(input, displays);
     std::filesystem::remove(root / L"Vitra");
     std::filesystem::remove(root);
     std::puts("Dock processes: startup, timeout names, generation, hotplug, delayed exit, rapid toggle and crash recovery passed");
