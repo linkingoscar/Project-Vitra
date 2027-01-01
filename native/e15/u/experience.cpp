@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <atomic>
+#include <cwchar>
 #include <utility>
 
 namespace vitra::e15::u {
@@ -42,6 +43,25 @@ void restoreFocus(HWND target)
 {
     if (target && GetWindowThreadProcessId(target, nullptr) == GetCurrentThreadId() &&
         IsWindowVisible(target) && IsWindowEnabled(target)) SetFocus(target);
+}
+
+std::wstring component(const Placement& p)
+{
+    return (p.kind == Surface::Clock ? L"时钟 " : L"月历 ") + std::to_wstring(p.id);
+}
+
+std::wstring geometry(const Placement& p)
+{
+    wchar_t text[96]{};
+    std::swprintf(text, std::size(text), L"位置 %.1f, %.1f　尺寸 %.1f × %.1f",
+                  p.x, p.y, p.width, p.height);
+    return text;
+}
+
+std::wstring appearance(const Placement& p)
+{
+    return std::wstring(p.visible ? L"显示　·　" : L"隐藏　·　") +
+           (p.style == Style::Solid ? L"纯色" : p.style == Style::Glass ? L"玻璃" : L"跟随主题");
 }
 } // namespace
 
@@ -106,6 +126,30 @@ void Experience::Impl::release()
     if (auto held = std::exchange(reveal, {})) routes.release(*held);
 }
 
+bool Experience::Impl::validReview() const
+{
+    const auto* target = display();
+    return review && state.here.writable && state.here.context.screen && target && target->writable &&
+           target->context == review->context && validLayout(state.committed) &&
+           std::find(state.committed.begin(), state.committed.end(), review->before) != state.committed.end();
+}
+
+void Experience::Impl::preview(Id id)
+{
+    const auto* target = display();
+    if (!routes.preview || !target || !target->writable || !selected) return feedback(Result::Blocked);
+    for (const auto& p : state.committed) {
+        if (p.id != id || p.screen != selected || p.locked || p.kind == Surface::TopBar) continue;
+        const auto next = routes.preview(target->context, id);
+        if (!next || !validLayout(std::span(&*next, 1)) || next->id != p.id ||
+            next->screen != p.screen || next->kind != p.kind || next->locked != p.locked)
+            return feedback(Result::Invalid);
+        review = Review{target->context, p, *next};
+        return push(Page::Review, {Item::ResetItem, id});
+    }
+    feedback(Result::Stale);
+}
+
 bool Experience::Impl::visible() const
 {
     if (const auto* p = top()) return p->visible;
@@ -123,6 +167,12 @@ void Experience::Impl::update(Snapshot next)
     if (state.captureStatus != next.captureStatus || state.system.issue != next.system.issue ||
         state.system.effective != next.system.effective) message.clear();
     state = std::move(next);
+    if (review && (expired || !validReview())) {
+        review.reset();
+        pages.pop_back();
+        pending.reset();
+        message = L"布局已变化，请重新预览";
+    }
     if (pages.empty()) selected = state.here.context.screen;
     if (pending) {
         const auto* screen = display();
@@ -167,11 +217,23 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
     case Page::Menu:
         title = L"琉境";
         add(Item::Center, L"桌面与组件");
+        if (state.fresh) add(Item::Welcome, L"首次使用　·　认识琉境");
         add(Item::Tray, L"系统托盘");
         add(Item::Settings, L"材质与 Dock 设置");
         add(Item::Integration, L"系统集成");
         add(Item::Restore, L"立即恢复 Windows 任务栏");
         add(Item::Exit, L"退出琉境");
+        break;
+    case Page::Welcome:
+        title = L"欢迎使用琉境";
+        note(L"新装默认沉浸。纯色下也能使用桌面。");
+        note(L"点顶栏时间查看月历，用 F4 进入演示并停采。");
+        note(L"聚焦 Dock 固定项，按 Ctrl+Shift+M 移位。");
+        note(L"方向键移动，PgUp / PgDn 翻页，Enter 确认。");
+        add(Item::Widgets, L"添加第一个桌面组件");
+        add(Item::Settings, L"调整材质与 Dock");
+        add(Item::Integration, L"了解系统集成");
+        add(Item::Restore, L"立即恢复 Windows 任务栏");
         break;
     case Page::Center:
         title = L"控制中心";
@@ -184,6 +246,7 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
         add(Item::Devices, L"更多　·　托盘与设备");
         add(Item::Stop, L"停止采集");
         add(Item::Present, L"进入演示并停采　 F4");
+        if (state.fresh) add(Item::Welcome, L"首次使用　·　认识琉境");
         if (!state.captureStatus.empty()) note(state.captureStatus);
         if (!starting && sys.issue != ShellIssue::None) note(issue(sys.issue));
         break;
@@ -198,22 +261,50 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
         add(Item::Clock, L"添加时钟", room);
         add(Item::Month, L"添加月历", room);
         add(Item::Editor, L"编辑桌面布局", edit);
+        if (routes.preview) add(Item::Reset, L"恢复组件默认布局…", writable);
+        if (edit && target->canUndoReset) add(Item::Undo, L"撤销本屏上次恢复");
         for (const auto& p : state.committed) {
             if (p.screen != selected || p.kind == Surface::TopBar) continue;
-            const auto label = (p.kind == Surface::Clock ? L"时钟 " : L"月历 ") + std::to_wstring(p.id);
+            const auto label = component(p);
             add(Item::Toggle, (p.visible ? L"隐藏 " : L"显示 ") + label, edit, p.id);
             add(Item::Remove, L"移除 " + label, edit, p.id);
         }
         break;
     }
-    case Page::Screens: {
-        title = L"选择目标屏幕";
+    case Page::Screens: case Page::ResetScreens: {
+        title = pages.back().page == Page::Screens ? L"选择目标屏幕" : L"恢复默认　·　选择屏幕";
         const auto choice = [&](const Display& s) {
             bool ok = s.context.screen && s.writable && s.context.topology == local.context.topology;
             add(Item::Screen, s.name + (ok ? L"" : L"　·　不可用"), ok, s.context.screen);
         };
         choice(local);
         for (const auto& s : state.others) choice(s);
+        break;
+    }
+    case Page::ResetItems: {
+        title = L"选择要恢复的组件";
+        const auto* target = display();
+        if (!target || !target->writable || !writable) {
+            note(L"此屏幕不可用，请返回重新选择");
+            break;
+        }
+        note(L"仅恢复 " + target->name + L" 上选中的一个组件");
+        for (const auto& p : state.committed)
+            if (p.screen == selected && p.kind != Surface::TopBar)
+                add(Item::ResetItem, component(p) + (p.locked ? L"　·　已锁定" : L""), !p.locked, p.id);
+        if (list.size() == 1) note(L"此屏幕没有桌面组件");
+        break;
+    }
+    case Page::Review: {
+        title = L"恢复预览　·　" + display()->name;
+        const auto& [context, before, after] = *review;
+        note(component(before) + L"　·　单位 DIP");
+        note(L"当前　" + appearance(before));
+        note(geometry(before));
+        note(L"恢复后　" + appearance(after));
+        note(geometry(after));
+        note(L"保留文件、固定项和历史状态。可撤销一步。");
+        add(Item::Confirm, before == after ? L"已是默认布局" : L"只恢复此组件", before != after);
         break;
     }
     case Page::Devices:
@@ -269,7 +360,8 @@ void Experience::Impl::submit(Action action, Id target, std::optional<bool> desi
 {
     const bool safe = protective(action);
     if (pending && !safe) return;
-    const bool widget = action == Action::AddClock || action == Action::AddCalendar ||
+    const bool widget = action == Action::Reset || action == Action::Undo ||
+        action == Action::AddClock || action == Action::AddCalendar ||
         action == Action::Remove || (action == Action::Update && (!top() || target != top()->id)) ||
         (action == Action::OpenEditor && !pages.empty() && pages.back().page == Page::Widgets);
     const auto* screen = widget ? display() : &state.here;
@@ -281,7 +373,8 @@ void Experience::Impl::submit(Action action, Id target, std::optional<bool> desi
     if (safe) pending.reset();
     else pending = cmd;
     forTray = tray;
-    const auto result = routes.route({cmd, desired, tray});
+    const auto result = routes.route({cmd, desired, tray,
+        action == Action::Reset ? std::optional{review->after} : std::nullopt});
     if (safe) {
         if (action == Action::RestoreWindows || action == Action::Exit ||
             action == Action::EnterPresentation) release();
@@ -311,6 +404,11 @@ bool Experience::Impl::reply(Command cmd, Result result)
         return true;
     }
     switch (cmd.action) {
+    case Action::Reset:
+        review.reset();
+        while (!pages.empty() && pages.back().page != Page::Widgets) pages.pop_back();
+        if (!pages.empty()) renderPanel({Item::Reset}, true);
+        break;
     case Action::RevealTaskbar:
         if (forTray) close(false);
         else {
@@ -345,6 +443,13 @@ void Experience::Impl::activate(Key key)
         else feedback(result);
     };
     switch (key.item) {
+    case Item::Welcome: return push(Page::Welcome, key);
+    case Item::Reset: return push(Page::ResetScreens, key);
+    case Item::ResetItem: return preview(key.id);
+    case Item::Confirm:
+        if (!validReview()) return feedback(Result::Stale);
+        return submit(Action::Reset);
+    case Item::Undo: return submit(Action::Undo);
     case Item::Menu: return push(Page::Menu, key);
     case Item::Center: return submit(Action::OpenControlCenter);
     case Item::Calendar: return submit(Action::OpenCalendar);
@@ -379,7 +484,10 @@ void Experience::Impl::activate(Key key)
         return feedback(Result::Stale);
     case Item::Remove: return submit(Action::Remove, key.id);
     case Item::Screens: return push(Page::Screens, key);
-    case Item::Screen: selected = key.id; return back();
+    case Item::Screen:
+        selected = key.id;
+        if (pages.back().page == Page::ResetScreens) return push(Page::ResetItems, key);
+        return back();
     case Item::Back: return back();
     case Item::Prev: return turn(-1);
     case Item::Next: return turn(1);
@@ -393,7 +501,7 @@ void Experience::Impl::push(Page page, Key origin)
     pending.reset();
     message.clear();
     pages.push_back({page, origin});
-    renderPanel({}, true);
+    renderPanel({page == Page::Review ? Item::Back : Item{}}, true);
 }
 
 void Experience::Impl::back()
@@ -402,6 +510,7 @@ void Experience::Impl::back()
     pending.reset();
     message.clear();
     const auto origin = pages.back().origin;
+    if (pages.back().page == Page::Review) review.reset();
     pages.pop_back();
     renderPanel(origin, true);
 }
@@ -409,6 +518,7 @@ void Experience::Impl::back()
 void Experience::Impl::close(bool restore)
 {
     pages.clear();
+    review.reset();
     pending.reset();
     message.clear();
     if (panel) ShowWindow(panel, SW_HIDE);

@@ -19,6 +19,7 @@ struct Display {
     Context context;
     std::wstring name;
     bool writable{};
+    bool canUndoReset{}; // I confirms the current one-step undo is this screen's reset
 };
 
 struct Snapshot {
@@ -38,6 +39,8 @@ struct Intent {
     Command command;
     std::optional<bool> visible; // desired value for Update / initial TopBar
     bool tray{}; // RevealTaskbar: I verifies visibility, then opens TrayOrganizer
+    // Reset has target 0. Recheck the preview against R's draft before apply.
+    std::optional<Placement> reset;
 };
 
 struct Routes {
@@ -50,6 +53,8 @@ struct Routes {
     std::function<void(Command)> release;
     std::function<Result(Shortcut, Context, Id endpoint)> shortcut;
     bool shellAvailable{};
+    // Compute one default placement on a disposable draft. Never commit here.
+    std::function<std::optional<Placement>(Context, Id)> preview;
 };
 
 class Experience {

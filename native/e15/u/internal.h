@@ -5,12 +5,14 @@
 
 namespace vitra::e15::u {
 
-enum class Page { Menu, Center, Widgets, Screens, Integration, Devices };
+enum class Page { Menu, Center, Widgets, Screens, Integration, Devices, Welcome,
+                  ResetScreens, ResetItems, Review };
 enum class Item {
     Menu = 100, Calendar, Center, Tray, Network, Sound, Power, Devices, Widgets,
     Editor, Settings, Stop, Present, Exit, ToggleBar, Screens, Screen, Clock, Month,
     Toggle, Remove, Integration, Immersive, Fusion, Coexist, Show, Return, Restore,
-    Mute, Quieter, Louder, Note, Title, Back, Prev, Next, Status
+    Mute, Quieter, Louder, Note, Title, Back, Prev, Next, Status, Welcome, Reset,
+    ResetItem, Confirm, Undo
 };
 
 struct Key {
@@ -43,6 +45,13 @@ struct Experience::Impl {
     Routes routes;
     Snapshot state;
     std::optional<Command> pending, reveal;
+    struct Review {
+        Context context;
+        Placement before, after;
+    };
+    std::optional<Review> review;
+    bool validReview() const;
+    void preview(Id id);
     bool forTray{};
     std::vector<Visit> pages;
     std::vector<Control> strip, buttons;

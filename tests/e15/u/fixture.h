@@ -50,6 +50,7 @@ struct Fixture {
     std::vector<Intent> sent;
     std::vector<Command> released;
     std::vector<std::pair<Shortcut, Id>> shortcuts;
+    std::optional<Placement> defaults;
     std::optional<Result> answer{Result::Accepted};
     Snapshot state;
     Experience ui;
@@ -67,6 +68,7 @@ struct Fixture {
             return answer;
         };
         routes.release = [&](Command cmd) { released.push_back(cmd); };
+        routes.preview = [&](Context, Id) { return defaults; };
         routes.shortcut = [&](Shortcut s, Context ctx, Id endpoint) {
             REQUIRE(ctx == state.here.context);
             shortcuts.emplace_back(s, endpoint);
