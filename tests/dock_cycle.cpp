@@ -715,12 +715,26 @@ void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
                 dock.wait([&] { return position(L"6/12"); }, "second-page target unreachable");
             };
             sixth();
+            const auto sameCard = [&](HWND original, const wchar_t* title, const wchar_t* slot) {
+                return popup() == original && position(slot) &&
+                       dock_fixture::previewName(panel, original, dock.info.dwProcessId, title, slot) &&
+                       popup() == original;
+            };
             const auto beforeRename = popup();
-            wchar_t duplicate[32]{};
-            require(GetWindowTextW(windows[6], duplicate, ARRAYSIZE(duplicate)) > 0 &&
-                    SetWindowTextW(windows[7], duplicate), "duplicate neighboring title");
-            dock.wait([&] { return popup() != beforeRename && position(L"6/12"); },
-                      "sibling rename moved second-page focus");
+            // Observe a real metadata refresh before testing focus. Both
+            // cards get the same new caption, but retain distinct tokens.
+            constexpr wchar_t duplicate[] = L"Renamed neighbors";
+            require(SetWindowTextW(windows[7], duplicate) && SetWindowTextW(windows[6], duplicate),
+                    "duplicate neighboring title");
+            dock.wait([&] { return sameCard(beforeRename, duplicate, L"6/12"); },
+                      "second-page rename lost focus, popup or accessible title");
+            key(VK_RIGHT);
+            dock.wait([&] { return sameCard(beforeRename, duplicate, L"7/12"); },
+                      "sibling caption did not refresh in place");
+            key(VK_LEFT);
+            dock.wait([&] { return sameCard(beforeRename, duplicate, L"6/12"); },
+                      "return to second-page target failed");
+            std::puts("Dock preview: 6/12 and 7/12 retained one popup with duplicate refreshed MSAA names");
             replaceFocused(6, 12);
             require(GetForegroundWindow() == windows[5], "stale Enter switched to another card");
 
@@ -776,11 +790,8 @@ void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
             dock.wait([&] { return position(L"32/32"); }, "last preview did not take keyboard focus");
             const auto priorTitle = popup();
             require(SetWindowTextW(windows[32], L"Renamed"), "rename fixture");
-            dock.wait([&] {
-                return popup() == priorTitle && position(L"32/32") &&
-                       dock_fixture::previewName(panel, priorTitle, dock.info.dwProcessId, L"Renamed", L"32/32") &&
-                       popup() == priorTitle;
-            }, "rename replaced popup, lost keyboard focus or failed to update the private MSAA caption");
+            dock.wait([&] { return sameCard(priorTitle, L"Renamed", L"32/32"); },
+                      "rename replaced popup, lost keyboard focus or failed to update the private MSAA caption");
             std::puts("Dock preview: rename retained popup, 32/32 focus and updated MSAA name");
             replaceFocused(32, 32);
             key(VK_ESCAPE);
