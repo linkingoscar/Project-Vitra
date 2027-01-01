@@ -25,9 +25,11 @@ void subscriptions()
     const auto token = h.wake.token;
     check(feed.tick(token) && !feed.tick(token), "duplicate delivery");
     check(fast.takeChange() && !slow.takeChange() && !cal.takeChange(), "seconds redrew static siblings");
+    const auto yesterday = bar.dateLabel();
     h.set(2024, 2, 29);
     check(feed.tick(h.wake.token) && fast.digits() == L"12:00:00 AM" && slow.digits() == L"00:00" &&
           cal.takeChange() && cal.selection() == 2024y/February/29, "midnight");
+    check(bar.dateLabel() != yesterday && bar.dateLabel() == slow.dateLabel(), "bar/clock date mismatch");
     fast.show(false);
     check(h.wake.delayMs == 60020 && !fast.takeChange() && !fast.today().ok(), "release fast demand");
     slow.show(false);

@@ -1,4 +1,5 @@
 #include "fixture.h"
+#include "e15/g/layers.h"
 #include "dock/visuals.h"
 #include <vector>
 
@@ -82,6 +83,58 @@ void interact()
     }
 }
 
+// Reconstruct a confirmed negative-origin workspace using only the damage
+// reported by the adapter. Old pixels, including the shadow margin, must be
+// gone after moving the view, replacing the work area and finally closing.
+void moveAndHide()
+{
+    using namespace vitra::e15;
+    Host h;
+    h.set(2024, 2, 29);
+    TimeFeed feed(h);
+    TimeView clock(feed, Role::Clock);
+    clock.show(true);
+    LayerTrace trace(Layer::Clock);
+    auto f = surface(390, 240, 1.25f);
+    const auto work = f.geometry.area;
+    const int stride = work.right - work.left;
+    Pixels canvas(size_t(stride)*(work.bottom - work.top)), tile(390*240);
+    const auto erase = [&](RECT dirty) {
+        RECT r{};
+        if (!IntersectRect(&r, &dirty, &work)) return;
+        for (auto y = r.top; y < r.bottom; ++y)
+            std::fill_n(canvas.data() + (y - work.top)*stride + (r.left - work.left), r.right - r.left, 0u);
+    };
+    Context ctx{1, 1, 0, 0};
+    for (int i = 0; i < 3; ++i) {
+        if (i == 1) OffsetRect(&f.geometry.panel, 115, 30);
+        if (i == 2) {
+            ctx.topology++;
+            f.geometry.area.left += 600;
+            OffsetRect(&f.geometry.panel, 445, 250);
+        }
+        const auto look = resolve(ctx, Style::Theme, {}, {});
+        const auto plan = trace.begin({ctx, f.geometry, look});
+        check(plan.draw() && (i != 2 || plan.clearOld), "workspace replacement");
+        erase(plan.dirty);
+        check(clock.paint(tile, f, false, look.colors), "moving clock");
+        const auto p = f.geometry.panel;
+        Pixels reference(canvas.size());
+        for (int y = 0; y < 240; ++y) {
+            const auto offset = (p.top - work.top + y)*stride + (p.left - work.left);
+            std::copy_n(tile.data() + y*390, 390, reference.data() + offset);
+            std::copy_n(tile.data() + y*390, 390, canvas.data() + offset);
+        }
+        check(reference == canvas, "old clock survived move");
+        check(trace.finish(plan.frame, ctx, i + 1, Outcome::Submitted)->submitted, "clock submission");
+        // A sentinel stands in for the separate Lens shadow on this test canvas.
+        canvas[(p.top - work.top - 1)*stride + (p.left - work.left)] = 1;
+    }
+    clock.show(false);
+    erase(trace.cancel());
+    check(std::all_of(canvas.begin(), canvas.end(), [](auto p) { return !p; }), "ghost after hide");
+}
+
 void cycle()
 {
     Owner host;
@@ -115,6 +168,7 @@ void cycle()
 void verify()
 {
     interact();
+    moveAndHide();
     cycle();
     const auto resources = [](DWORD type) { return GetGuiResources(GetCurrentProcess(), type); };
     const auto gdi = resources(GR_GDIOBJECTS), user = resources(GR_USEROBJECTS);

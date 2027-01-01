@@ -194,16 +194,7 @@ bool TimeView::paint(std::span<std::uint32_t> layer, const Face& face, bool focu
             const auto label = digits();
             const float size = std::min(56.f, 430.f/float(label.size()))*unit;
             text(l.rect(4, 14, 96, 55), label, size, c.text, true);
-            wchar_t date[64]{};
-            if (now.ok()) {
-                SYSTEMTIME local{};
-                local.wYear = WORD(int(now.year()));
-                local.wMonth = WORD(unsigned(now.month()));
-                local.wDay = WORD(unsigned(now.day()));
-                GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &local, L"ddd  ·  yyyy-MM-dd",
-                                date, ARRAYSIZE(date), nullptr);
-            }
-            text(l.rect(5, 53, 95, 70), *date ? date : name({Part::Day, now}), 16*unit, c.secondary);
+            text(l.rect(5, 53, 95, 70), dateLabel(), 16*unit, c.secondary);
         }
         for (auto part : controls) {
             if (!enabled(role, part)) continue;

@@ -149,6 +149,20 @@ std::wstring TimeView::digits() const
     return result;
 }
 
+std::wstring TimeView::dateLabel() const
+{
+    const auto now = today();
+    if (!valid(now)) return dateText(now);
+    SYSTEMTIME local{};
+    local.wYear = WORD(int(now.year()));
+    local.wMonth = WORD(unsigned(now.month()));
+    local.wDay = WORD(unsigned(now.day()));
+    wchar_t date[64]{};
+    if (GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &local, L"ddd  ·  yyyy-MM-dd", date, ARRAYSIZE(date), nullptr))
+        return date;
+    return dateText(now);
+}
+
 Hit TimeView::focus() const
 {
     if (!visible) return {};

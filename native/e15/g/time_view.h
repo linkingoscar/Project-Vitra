@@ -81,6 +81,7 @@ public:
     Date selection() const;
     std::array<Date, 42> grid() const;
     std::wstring digits() const;
+    std::wstring dateLabel() const; // same reading for desktop and top-bar snapshots
     std::wstring name(Hit item) const;
     Hit focus() const;
 
