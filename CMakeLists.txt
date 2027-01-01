@@ -153,11 +153,14 @@ if(BUILD_TESTING)
     add_test(NAME dock.repair COMMAND vitra_dock_window --repair
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
     set_tests_properties(dock.repair PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+    add_test(NAME dock.grid COMMAND vitra_dock_window --grid
+        "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
+    set_tests_properties(dock.grid PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
     add_executable(vitra_dock_cycle tests/dock_cycle.cpp)
-    target_include_directories(vitra_dock_cycle PRIVATE native/host abi)
-    target_link_libraries(vitra_dock_cycle PRIVATE vitra_modules crypt32 ole32 shell32 uuid propsys dwmapi)
+    target_include_directories(vitra_dock_cycle PRIVATE native/capture)
+    target_link_libraries(vitra_dock_cycle PRIVATE vitra_scene crypt32 ole32 shell32 uuid propsys dwmapi)
     add_test(NAME dock.cycle COMMAND vitra_dock_cycle "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe")
-    set_tests_properties(dock.cycle PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+    set_tests_properties(dock.cycle PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
     set_tests_properties(dock.preview PROPERTIES TIMEOUT 45)
     set_tests_properties(dock.catalog dock.window PROPERTIES RUN_SERIAL TRUE TIMEOUT 45)
 
@@ -230,4 +233,11 @@ if(BUILD_TESTING)
     set_tests_properties(demo.window demo.composition desktop.window desktop.wgc_window host.protocol
         PROPERTIES RUN_SERIAL TRUE)
     add_subdirectory(tests/e13)
+    # Reading a sealed profile pulls in display preflight. These standalone
+    # tests use the same link-time source as the other host fixtures.
+    foreach(fixture IN ITEMS vitra_e13_i_layout vitra_e13_l_layout vitra_e13_s_icons)
+        if(TARGET ${fixture})
+            target_link_libraries(${fixture} PRIVATE vitra_synthetic)
+        endif()
+    endforeach()
 endif()

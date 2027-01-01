@@ -2,6 +2,7 @@
 #include "desktop_apartment.h"
 #include "desktop_prompt.h"
 #include "desktop_session.h"
+#include "display_probe.h"
 #include "host.h"
 #include "material_editor.h"
 #include "theme.h"
@@ -105,7 +106,8 @@ struct Panel {
     uint32_t finishing{};
     std::unique_ptr<dock::Bar> bar;
     dock::WindowEvents events;
-    dock::Displays displays{};
+    const dock::Displays::Screens displaySource{scriptedDisplays()};
+    dock::Displays displays{displaySource};
     dock::VisibilityFade fade;
     LONG groupRound{};
     std::wstring groupStatus;
@@ -378,13 +380,24 @@ struct Panel {
             groupRound = 0;
             presentation(false);
         }
-        const bool stopped = demo && !session && !prompting && !live && !restarting &&
-            !pendingResume && !resumeEpoch && (!visual || !IsWindowVisible(visual));
+        // Only a joined worker, hidden surface and revoked grant can settle
+        // this round. A normal edge hide can still own its reveal grant.
+        const bool joined = !session && !prompting && !live && !restarting && !awaiting &&
+            !pendingResume && !resumeEpoch && !movingToEdge && !grantedDisplay &&
+            grant == CaptureGrant::Denied && (!visual || !IsWindowVisible(visual));
+        const bool stopped = demo && joined;
         if (displays.satellite()) {
-            if (stopped && request > 0) displays.acknowledge(request);
+            LONG receipt{};
+            if (stopped && request > 0) {
+                receipt = displaySource ? scriptedReceipt(input, request) : request;
+                displays.acknowledge(receipt);
+            }
+            if (displaySource) observePresentation(input, epoch, live, joined, request, receipt, 0, 0, 0);
             return;
         }
         const auto report = displays.poll(stopped, !suspended());
+        if (displaySource)
+            observePresentation(input, epoch, live, joined, 0, 0, report.ready, report.stopped, report.total);
         const auto next = report.text();
         if (next == groupStatus && !refreshGroupCaption) return;
         refreshGroupCaption = false;
@@ -1276,6 +1289,7 @@ struct Panel {
             return 0;
         case DesktopSession::changed:
             if (w == epoch || (session && session->done())) reconcile();
+            else if (displaySource) observeStaleFrame(input, w);
             return 0;
         case dock::WindowEvents::changed:
             if (bar && !refreshPending && events.waiting(w)) {
@@ -1405,6 +1419,11 @@ int run(HINSTANCE instance, VgHost& host)
     panel.registered = WTSRegisterSessionNotification(panel.input, NOTIFY_FOR_THIS_SESSION) != FALSE;
     if (host.dock) {
         if (!panel.displays.start(panel.input)) return 1;
+        if (panel.displaySource) {
+            scriptedDisplayPanel(panel.input);
+            if (!panel.displays.satellite() && !panel.displays.enabled() && !panel.displays.configure())
+                return 1;
+        }
         MONITORINFO info{sizeof(info)};
         if (!GetMonitorInfoW(panel.displays.screen(), &info)) return 1;
         SetWindowPos(panel.input, nullptr, info.rcMonitor.left, info.rcMonitor.top, 1, 1,

@@ -1,4 +1,5 @@
 #include "desktop_prompt.h"
+#include "display_probe.h"
 #include <commctrl.h>
 #include <cstring>
 #include "vitra_glass.h"
@@ -15,6 +16,12 @@ extern "C" uint32_t __cdecl vg_confirm_recovery(uint32_t dock)
         MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES;
 }
 
+std::wstring vitra::scriptedPrograms() { return {}; }
+vitra::dock::Displays::Screens vitra::scriptedDisplays() { return nullptr; }
+void vitra::scriptedDisplayPanel(HWND) {}
+LONG vitra::scriptedReceipt(HWND, LONG request) { return request; }
+void vitra::observePresentation(HWND, UINT_PTR, bool, bool, LONG, LONG, unsigned, unsigned, unsigned) {}
+void vitra::observeStaleFrame(HWND, UINT_PTR) {}
 bool vitra::scriptedDockMotion(HWND) { return false; }
 bool vitra::scriptedFullscreen(HWND) { return false; }
 bool vitra::scriptedMaximized(HWND) { return false; }

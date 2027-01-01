@@ -24,7 +24,10 @@ repair::Report inspectPin(const Launch& before, const std::atomic<bool>& cancel)
         !identity::same(std::filesystem::path(before.source).extension().native(), L".lnk")) return report;
     // Only a missing link needs a bounded, verified Programs scan. The
     // display index contains untrusted names, not approved launch records.
-    const auto links = repair::verifiedLinks(before, cancel);
+    // The synthetic host supplies a private Programs tree on both passes.
+    const auto programs = scriptedPrograms();
+    const auto links = programs.empty() ? repair::verifiedLinks(before, cancel) :
+        repair::detail::verifiedPrograms(before, cancel, {{programs}}, GetTickCount64() + 450);
     return repair::inspect(before, {links.entries, links.coverage});
 }
 

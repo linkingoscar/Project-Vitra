@@ -2,12 +2,14 @@
 #include "monitor.h"
 #include "backdrop.h"
 #include "desktop_prompt.h"
+#include "synthetic_display_probe.h"
 #include "material_editor.h"
 #include "perf_observer.h"
 #include "theme.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <filesystem>
 #include <vector>
 
 // Linked instead of the production prompt. No Windows consent UI is driven.
@@ -19,6 +21,60 @@ extern "C" uint32_t __cdecl vg_confirm_recovery(uint32_t dock)
 }
 
 namespace vitra {
+std::wstring scriptedPrograms()
+{
+    wchar_t root[MAX_PATH]{}, path[MAX_PATH]{};
+    const auto n = GetEnvironmentVariableW(L"LOCALAPPDATA", root, ARRAYSIZE(root));
+    const auto m = GetEnvironmentVariableW(L"VITRA_TEST_PROGRAMS", path, ARRAYSIZE(path));
+    if (!n || n >= ARRAYSIZE(root) || !m || m >= ARRAYSIZE(path)) return {};
+    const std::wstring dir(root);
+    const auto name = dir.substr(dir.find_last_of(L"\\/") + 1);
+    if (!name.starts_with(L"VitraRepair-") && !name.starts_with(L"VitraGrid-")) return {};
+    return dir + L"\\Programs" == path ? std::wstring(path) : std::wstring{};
+}
+
+static HWND pairPanel{};
+void scriptedDisplayPanel(HWND input) { pairPanel = input; }
+
+static std::vector<dock::Screen> displayPair()
+{
+    // Each child renders on the runner's real work area. Only the remote
+    // route has synthetic coordinates and is never passed to the compositor.
+    const auto local = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfoW(local, &info)) return {};
+    const bool child = dock::displayKey() != 0;
+    std::vector<dock::Screen> screens;
+    for (UINT i = 0; i < 2; ++i) {
+        if (i && !child && pairPanel && GetPropW(pairPanel, L"TestSatelliteOffline")) break;
+        const uint64_t key = 0x6101 + i;
+        const bool own = child == (i != 0);
+        auto monitor = info.rcMonitor, work = info.rcWork;
+        if (!own) {
+            const auto dx = (child ? -1 : 1) * (monitor.right - monitor.left);
+            OffsetRect(&monitor, dx, 0);
+            OffsetRect(&work, dx, 0);
+        }
+        screens.push_back({own ? local : reinterpret_cast<HMONITOR>(key), key, !i,
+                           i ? L"Fixture B" : L"Fixture A", monitor, work, 96,
+                           {{{42, 0}, 1 + i, key, 100 + i}}});
+    }
+    return screens;
+}
+
+dock::Displays::Screens scriptedDisplays()
+{
+    wchar_t value[2]{};
+    if (GetEnvironmentVariableW(L"VITRA_TEST_DISPLAY_PAIR", value, 2) != 1 || value[0] != '1') return nullptr;
+    wchar_t root[MAX_PATH]{};
+    const auto n = GetEnvironmentVariableW(L"LOCALAPPDATA", root, ARRAYSIZE(root));
+    if (!n || n >= ARRAYSIZE(root)) return nullptr;
+    const std::filesystem::path dir(root);
+    if (dir.parent_path() != std::filesystem::current_path() ||
+        !dir.filename().native().starts_with(L"cycle-")) return nullptr;
+    return displayPair;
+}
+
 static std::atomic<HWND> scriptedPanel{};
 bool scriptedFullscreen(HWND input) { return GetPropW(input, L"TestFullscreen") != nullptr; }
 bool scriptedMaximized(HWND input) { return GetPropW(input, L"TestMaximized") != nullptr; }
