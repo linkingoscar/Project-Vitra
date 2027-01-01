@@ -47,8 +47,6 @@ bool currentWindow(HWND input, const IconSource& source)
            pid == source.pid && GetAncestor(h, GA_ROOT) == h && IsWindowVisible(h);
 }
 
-// Only Catalog may switch to a dialog. Track the enabled owned popup to
-// reject changed or disabled targets between posting and consumption.
 bool usable(HWND input, const IconSource& source)
 {
     const auto h = source.hwnd;
@@ -267,10 +265,17 @@ struct WindowEffects::State {
         return SetWindowDisplayAffinity(popup, WDA_EXCLUDEFROMCAPTURE) && excluded(popup);
     }
 
+    // A disabled Dock cannot authorize a pending choice. This is distinct
+    // from a disabled preview target, which may have a valid modal recipient.
+    bool inputReady() const
+    {
+        return IsWindowVisible(input) && IsWindowEnabled(input) && !IsIconic(input);
+    }
+
     bool show()
     {
         start = lastRefresh = AnimationSeconds();
-        shown = excluded(popup) && IsWindowVisible(input) &&
+        shown = excluded(popup) && inputReady() &&
                 SetWindowPos(popup, HWND_TOPMOST, area.left, area.top, area.right - area.left,
                              area.bottom - area.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         return shown && !dismissed;
@@ -462,7 +467,7 @@ struct WindowEffects::State {
 
     bool visible() const
     {
-        return popup && IsWindowVisible(input) && !IsIconic(input) && IsWindowVisible(popup);
+        return popup && inputReady() && IsWindowVisible(popup);
     }
 
     bool select(int index)

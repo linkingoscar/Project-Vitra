@@ -1,6 +1,7 @@
 // Exercise only test-owned windows. No desktop capture or third-party HWNDs.
 #include "window_effects.h"
 #include "preview_snapshot.h"
+#include "preview_recipient.h"
 #include "visuals.h"
 #include "lume_dock_spring.h"
 
@@ -238,25 +239,84 @@ void pages(HWND input, const WNDCLASSW& wc, RECT tile)
     require(effects.previewKey(VK_HOME) && effects.previewKey(VK_SPACE) && !posted(), "Home armed Space");
     effects.close();
 
-    list.targets = saved;
+    // Keep this opening alive while the selected owner changes state. A
+    // rebuilt snapshot would hide a stale keyboard cursor or MSAA label.
+    list.targets.assign(saved.begin(), saved.begin() + 12);
+    list.targets[4].window.title = L"第五个窗口";
+    list.targets[5].window.title = L"相邻窗口";
     const auto owner = targets[4].window;
-    EnableWindow(owner, FALSE);
+    const auto focus = GetFocus();
     open();
-    require(effects.previewKey(VK_NEXT) && effects.previewKey(VK_RETURN) && !posted(), "enabled disabled owner");
-    announced(input, L"同名窗口", L"5/32", L"暂不可切换");
+    const auto picker = effectPopup(input);
+    require(picker && !effects.animating() && effects.previewKey(VK_NEXT), "reduced second page");
+    const auto current = [&](const wchar_t* status) {
+        const auto until = GetTickCount64() + 2000;
+        for (;;) {
+            wchar_t name[96]{};
+            require(!effects.tickMotion() && effects.previewing() && !effects.animating() &&
+                    effects.livePreviews() == 4 && effectPopup(input) == picker && GetFocus() == focus &&
+                    GetWindowTextW(picker, name, ARRAYSIZE(name)), "live picker lost focus or visible page");
+            if (wcsstr(name, status)) break;
+            require(GetTickCount64() < until, "owner status did not refresh in place");
+            Sleep(10);
+        }
+        announced(input, L"第五个窗口", L"5/12", status);
+    };
+    current(L"实时预览");
+    EnableWindow(owner, FALSE);
+    require(effects.previewKey(VK_RETURN) && !posted(), "disabled owner accepted before refresh");
+    current(L"暂不可切换");
+    require(effects.previewKey(VK_SPACE) && !posted() && effects.previewKey(VK_RIGHT), "disabled Space");
+    announced(input, L"相邻窗口", L"6/12", L"实时预览");
+    require(effects.previewKey(VK_LEFT), "return to disabled owner");
+    current(L"暂不可切换");
+    EnableWindow(owner, TRUE);
+    current(L"实时预览");
+    EnableWindow(owner, FALSE);
+    current(L"暂不可切换");
     Fixture dialog{CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"Modal", WS_POPUP | WS_CAPTION,
                                  105, 100, 180, 110, owner, nullptr, wc.hInstance, nullptr)};
     require(dialog.window != nullptr, "modal fixture");
     ShowWindow(dialog.window, SW_SHOWNOACTIVATE);
-    open();
-    announced(input, L"同名窗口", L"5/32", L"有对话框");
+    current(L"有对话框");
     enter(4);
-    require(effects.consumeSelection(msg.wParam, msg.lParam), "modal owner token rejected");
+    HWND recipient = owner;
+    require(!effects.consumeSelection(msg.wParam, msg.lParam - 1, &recipient) && !recipient &&
+            effects.consumeSelection(msg.wParam, msg.lParam, &recipient) && recipient == dialog.window &&
+            !effects.consumeSelection(msg.wParam, msg.lParam, &recipient) && !recipient &&
+            !effects.livePreviews() && !IsWindow(picker), "modal recipient not bound to one opening");
+
+    // Same owner, token, caption and bounds, but a different enabled dialog.
+    // Change it after confirmation and before the posted selection is consumed.
+    open();
+    require(effects.previewKey(VK_NEXT), "revisit first dialog");
+    enter(4);
+    EnableWindow(dialog.window, FALSE);
+    Fixture replacement{CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"Modal", WS_POPUP | WS_CAPTION,
+                                      105, 100, 180, 110, owner, nullptr, wc.hInstance, nullptr)};
+    require(replacement.window != nullptr, "second modal fixture");
+    ShowWindow(replacement.window, SW_SHOWNOACTIVATE);
+    recipient = dialog.window;
+    require(previewRecipient(*list.targets[4].source) == replacement.window &&
+            !effects.consumeSelection(msg.wParam, msg.lParam, &recipient) && !recipient &&
+            !effects.active() && !effects.livePreviews() && !effectPopup(input), "redirected to replacement dialog");
+    EnableWindow(replacement.window, FALSE);
+    ShowWindow(replacement.window, SW_HIDE);
+    EnableWindow(dialog.window, TRUE);
+    require(previewRecipient(*list.targets[4].source) == dialog.window &&
+            !effects.consumeSelection(msg.wParam, msg.lParam, &recipient) && !recipient, "replayed dialog switch");
+    std::puts("W5 live page 2: reduced motion, disabled owner, keyboard/MSAA, modal replacement before consumption and release passed");
+
+    list.targets = saved;
     open();
     require(effects.previewKey(VK_NEXT), "revisit modal");
     enter(4);
     ShowWindow(dialog.window, SW_HIDE);
     require(!effects.consumeSelection(msg.wParam, msg.lParam), "lost modal redirected activation");
+    open();
+    require(effects.previewKey(VK_NEXT) && effects.previewKey(VK_RETURN) && !posted(), "accepted disabled owner");
+    announced(input, L"同名窗口", L"5/32", L"暂不可切换");
+    effects.close();
     EnableWindow(owner, TRUE);
     open();
     require(effects.previewKey(VK_NEXT), "revisit enabled owner");
@@ -272,6 +332,15 @@ void pages(HWND input, const WNDCLASSW& wc, RECT tile)
     ShowWindow(input, SW_SHOWNOACTIVATE);
     require(!effects.active() && !effects.consumeSelection(msg.wParam, msg.lParam),
             "reopening panel replayed denied selection");
+    open();
+    enter(0);
+    EnableWindow(input, FALSE);
+    recipient = targets[0].window;
+    require(!effects.consumeSelection(msg.wParam, msg.lParam, &recipient) && !recipient,
+            "disabled preview panel authorized a pending selection");
+    EnableWindow(input, TRUE);
+    require(!effects.active() && !effects.livePreviews() && !effectPopup(input) &&
+            !effects.consumeSelection(msg.wParam, msg.lParam, &recipient), "panel re-enable replayed selection");
     std::puts("W3: page-two removal, same-slot replacement, explicit reselection, disabled/modal owners and MSAA passed");
 
     const auto prior = open();
@@ -332,6 +401,16 @@ void pages(HWND input, const WNDCLASSW& wc, RECT tile)
     enter(9);
     require(effects.previewKey(VK_ESCAPE) && !effects.consumeSelection(msg.wParam, msg.lParam),
             "canceled pending selection survived");
+    open();
+    const auto closing = effectPopup(input);
+    require(closing && effects.previewKey(VK_NEXT) && effects.livePreviews() == 4, "missing visible close fixture");
+    enter(5); // The first token was removed from this snapshot.
+    SendMessageW(closing, WM_CLOSE, 0, 0);
+    recipient = owner;
+    require(!IsWindowVisible(closing) && !effects.livePreviews() &&
+            !effects.consumeSelection(msg.wParam, msg.lParam, &recipient) && !recipient &&
+            !effects.tickMotion() && !effects.active() && !IsWindow(closing), "close retained visible links or intent");
+    std::puts("W5 disabled panel refused pending choice, WM_CLOSE released 4 visible links before the next tick");
     std::puts("DWM pages 1/4/5/12/32, fallback captions, token focus and stale-session rejection passed");
 }
 
@@ -475,6 +554,7 @@ void independentRestore(HWND input, const WNDCLASSW& wc)
 
     const POINT centers[]{{320, 480}, {320, 60}, {70, 260}, {610, 260}};
     const auto handles = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    const auto users = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
     uint64_t previous{};
     for (unsigned edge = 0; edge < 4; ++edge) {
         for (float dpi : {1.f, 1.25f, 1.5f, 2.f}) {
@@ -505,8 +585,61 @@ void independentRestore(HWND input, const WNDCLASSW& wc)
                     "restore activated the source or left stale work");
         }
     }
-    require(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= handles + 3, "restore leaked GDI objects");
+    // A delayed tick from a vanished display can coincide with the next
+    // explicit request for the same minimized HWND. Keep the clock running.
+    RECT panel{};
+    require(GetWindowRect(input, &panel), "read test panel position");
+    const auto movePanel = [&](LONG x) {
+        require(SetWindowPos(input, nullptr, x, panel.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER),
+                "move test panel");
+    };
+    enum class Cancel { lostMonitor, displayThenRevoke, revoke };
+    for (auto cause : {Cancel::lostMonitor, Cancel::displayThenRevoke, Cancel::revoke}) {
+        const double began = motionNow;
+        require(effects.beginRestore(input, source, bottom, 0, 1), "start interruptible restore");
+        const auto obsolete = effects.flightSession();
+        const auto popup = effectPopup(input);
+        motionNow = began + .220;
+        RECT mask{};
+        require(obsolete > previous && popup && !effects.tickMotion() && IsWindowVisible(popup) &&
+                GetWindowRgnBox(popup, &mask) > NULLREGION && IsIconic(hwnd), "no in-flight restore to cancel");
+        if (cause == Cancel::lostMonitor) {
+            // No broadcast. Lose the anchor monitor using only our own panel.
+            movePanel(GetSystemMetrics(SM_XVIRTUALSCREEN) - (panel.right - panel.left) - 64);
+            require(!MonitorFromWindow(input, MONITOR_DEFAULTTONULL) && !effects.tickMotion(),
+                    "monitor loss emitted restore");
+            movePanel(panel.left);
+        } else {
+            if (cause == Cancel::displayThenRevoke) {
+                SendMessageW(popup, WM_DISPLAYCHANGE, 32, MAKELPARAM(1280, 720));
+                require(!effects.flightSession() && !IsWindowVisible(popup), "display broadcast left a session");
+            }
+            effects.close(); // I's cancelEffects, before the next frame
+        }
+        require(!effects.active() && !effects.flightSession() && !IsWindow(popup) && !effectPopup(input) &&
+                IsIconic(hwnd) && !effects.tickMotion() && !effects.turnBack(obsolete, source, bottom, 0),
+                "reconnected panel revived cancelled restore");
+        if (cause == Cancel::revoke) {
+            motionNow = began + .405;
+            require(!effects.tickMotion() && !effectPopup(input) && IsIconic(hwnd),
+                    "revoked restore landed without a new request");
+        }
+        const double restart = motionNow;
+        require(effects.beginRestore(input, source, bottom, 0, 1), "fresh restore after cancellation");
+        const auto fresh = effects.flightSession();
+        motionNow = restart + .185; // old landing time for the two display cases
+        require(fresh > obsolete && !effects.turnBack(obsolete, source, bottom, 0) && !effects.tickMotion() &&
+                effects.flightSession() == fresh && IsIconic(hwnd), "old deadline consumed new request");
+        motionNow = restart + .405;
+        const auto ready = effects.tickMotion();
+        require(ready && ready->session == fresh && ready->hwnd == hwnd && ready->token == source.token &&
+                !effects.tickMotion() && !effectPopup(input) && IsIconic(hwnd), "fresh intent was not unique");
+        previous = fresh;
+    }
+    require(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= handles + 3 &&
+            GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) <= users + 3, "restore leaked GDI or USER objects");
     std::puts("W4 DWM 4 edges x 100/125/150/200% physical tiles, reduced motion, one-shot intent and GDI cleanup passed");
+    std::puts("W5 DWM at 220 ms: monitor loss, display change plus revoke, revoke only, stale deadlines and fresh sessions passed");
 }
 
 void windows()
