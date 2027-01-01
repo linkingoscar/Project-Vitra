@@ -660,7 +660,8 @@ void repairScenario(const wchar_t* executable)
     struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
     const auto tag = L"VitraRepair-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
                      std::to_wstring(GetTickCount64());
-    const auto root = fs::current_path() / tag;
+    const auto sandbox = fs::canonical(fs::current_path());
+    const auto root = sandbox / tag;
     const auto dir = root / L"Vitra";
     const auto profile = dir / L"dock-v1.txt";
     require(fs::create_directory(root) && fs::create_directory(dir) &&
@@ -801,10 +802,11 @@ void repairScenario(const wchar_t* executable)
     }
     require(WaitForSingleObject(guard.value, 0) == WAIT_TIMEOUT, "repair launched a test target");
     std::puts("Dock repair: restart readback, pin order, no launch and no capture passed");
-    for (const auto name : {L"dock-v1.txt", L"dock-v1.bak", L"dock-v1.txt.lock", L"display-links.v1.lock"})
-        fs::remove(dir / name);
-    for (const auto& file : {link, target, next, old.parent_path(), next.parent_path(), dir, root})
-        fs::remove(file);
+    // Both synthetic processes have exited. Include all their profile locks
+    // and backups, but never follow a redirected fixture root.
+    require(root.parent_path() == sandbox && root.filename() == tag && fs::canonical(root) == root &&
+            !(GetFileAttributesW(root.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT), "unexpected repair root");
+    require(fs::remove_all(root) != 0 && !fs::exists(root), "repair fixture cleanup failed");
 }
 
 void run(const wchar_t* path, bool synthetic)
