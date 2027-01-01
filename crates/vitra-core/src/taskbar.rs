@@ -69,6 +69,17 @@ pub enum Recovery {
     Clear,
 }
 
+/// Pure target projection. This has no authority to perform a write.
+pub fn target(mode: Mode, current: Shell) -> Option<Shell> {
+    if current.bits > 3 { return None; }
+    let visible = match mode {
+        Mode::Fusion if current.visible => true,
+        Mode::Immersive => false,
+        _ => return None,
+    };
+    Some(Shell { bits: current.bits | 1, visible })
+}
+
 impl Lease {
     /// Start only after settling any previous lease. An unchanged taskbar
     /// needs no journal, and Fusion never unhides a preexisting hidden bar.
@@ -83,12 +94,7 @@ impl Lease {
         if ctx.owner == 0 || ctx.explorer == 0 || current.bits > 3 {
             return None;
         }
-        let visible = match mode {
-            Mode::Fusion if current.visible => true,
-            Mode::Immersive => false,
-            _ => return None,
-        };
-        let target = Shell { bits: current.bits | 1, visible };
+        let target = target(mode, current)?;
         (current != target).then_some(Self {
             owner: ctx.owner,
             explorer: ctx.explorer,

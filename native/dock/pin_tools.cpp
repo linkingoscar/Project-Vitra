@@ -68,6 +68,7 @@ bool Bar::toolAllowed(uint64_t generation) const
 
 void Bar::cancelActions()
 {
+    movePins.cancel();
     ++actionEpoch;
     cancelTool = true;
     organizer.cancel();

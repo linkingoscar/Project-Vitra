@@ -71,6 +71,13 @@ public:
     void refresh(bool spawn);
     void present(bool enable);
     void ready();
+    // The child publishes a current desktop surface, separate from its
+    // process startup receipt. An absent edge never implies bottom docking.
+    void desktopEdge(std::optional<unsigned> edge);
+    std::optional<unsigned> desktopEdgeFor(uint64_t key) const;
+    enum class Hub { Tray = 1, Restore };
+    bool requestHub(Hub action);
+    std::optional<Hub> takeHub();
     // Each generation is confirmed only after the local visual is hidden and
     // its capture worker is joined. A late acknowledgement cannot cover F4 twice.
     LONG requested() const;

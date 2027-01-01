@@ -6,6 +6,12 @@ use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
 mod damage;
+#[cfg(not(feature = "synthetic"))]
+mod guard;
+#[cfg(not(feature = "synthetic"))]
+pub use guard::guard_entry;
+mod desktop_store;
+pub use desktop_store::{install_desktop_store, VgDesktopStore, VgPlacement};
 #[path = "../../../abi/vitra_glass.rs"]
 mod ffi;
 mod grouping;

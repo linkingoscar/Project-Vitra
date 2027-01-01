@@ -4,6 +4,7 @@
 #include "desktop_session.h"
 #include "display_probe.h"
 #include "../e15/i/instance.h"
+#include "../e15/i/desktop_runtime.h"
 #include "host.h"
 #include "material_editor.h"
 #include "theme.h"
@@ -108,6 +109,8 @@ struct Panel {
     const dock::Displays::Screens displaySource{scriptedDisplays()};
     dock::Displays displays{displaySource};
     std::unique_ptr<dock::Bar> bar;
+    std::unique_ptr<e15::DesktopRuntime> desktop;
+    unsigned satellitesReady{};
     dock::WindowEvents events;
     dock::VisibilityFade fade;
     LONG groupRound{};
@@ -278,6 +281,7 @@ struct Panel {
         status = reason;
         captureFault = FAILED(hr) && !demo;
         if (session) session->cancel();
+        if (desktop && stop != Stop::Retract) desktop->invalidate();
         if (bar) bar->cancelActions();
         finishing = 0;
         editor.close();
@@ -408,6 +412,7 @@ struct Panel {
             return;
         }
         const auto report = displays.poll(stopped, !suspended());
+        satellitesReady = report.ready;
         if (displaySource)
             observePresentation(input, epoch, live, joined, 0, 0, report.ready, report.stopped, report.total);
         const auto next = report.text();
@@ -544,7 +549,8 @@ struct Panel {
         }
         const bool base = SetWindowDisplayAffinity(input, WDA_EXCLUDEFROMCAPTURE) &&
             SetWindowDisplayAffinity(visual, WDA_EXCLUDEFROMCAPTURE) && excluded(input) && excluded(visual);
-        if (!base || (bar && (!bar->protect(WDA_EXCLUDEFROMCAPTURE) || !bar->excluded()))) {
+        if (!base || (desktop && !desktop->excluded()) ||
+            (bar && (!bar->protect(WDA_EXCLUDEFROMCAPTURE) || !bar->excluded()))) {
             const auto error = GetLastError();
             restoreAffinity();
             pause(base ? L"无法排除图标或菜单" : L"无法排除自身窗口",
@@ -756,7 +762,7 @@ struct Panel {
         if (IsIconic(input) || !IsWindowVisible(input) || (live && !movingToEdge && !IsWindowVisible(visual))) {
             pause(L"面板已隐藏 · 采集停止");
         } else if (!excluded(input) || !excluded(visual) || (bar && !bar->excluded()) ||
-                   (editor.visible() && !editor.excluded())) {
+                   (desktop && !desktop->excluded()) || (editor.visible() && !editor.excluded())) {
             pause(L"窗口排除已失效", VG_EXCLUSION, E_ACCESSDENIED);
         } else if (session->timedOut(GetTickCount64())) {
             pause(L"采集或呈现超时", VG_DEVICE, DXGI_ERROR_WAIT_TIMEOUT);
@@ -1002,7 +1008,8 @@ struct Panel {
             lume_dock::DockSummonEdge::AtEdge(local, display, side);
         const bool nearby = demo || choosingBinding || displays.isolated() || (!live && session && !session->cancelled()) ||
             !known || edge || PtInRect(&zone, local) ||
-            GetTickCount64() < keepVisibleUntil || bar->interacting() || editor.visible() || finishing;
+            GetTickCount64() < keepVisibleUntil || bar->interacting() || editor.visible() || finishing ||
+            (!tucked && desktop && desktop->interacting());
         const bool retract = host.activity((nearby ? VG_DOCK_NEAR : 0) |
                                             (maximized ? VG_DOCK_MAXIMIZED : 0));
         if (tucked) {
@@ -1145,6 +1152,13 @@ struct Panel {
         observeActivation(input, route());
     }
 
+    void projectDesktop()
+    {
+        if (desktop && !closing)
+            desktop->tick(epoch, view.geometry.dockEdge, live || (session && !session->cancelled()),
+                          suspended() || hidden, full, demo, satellitesReady);
+    }
+
     void check()
     {
         nextCheck = GetTickCount64() + statePeriod;
@@ -1152,11 +1166,33 @@ struct Panel {
         if (!closing || session) refresh();
         // Stop requests and profile changes are processed before focus.
         if (bar && !closing) checkActivation();
+        projectDesktop();
         if (GetTickCount64() >= nextCheck) nextCheck = GetTickCount64() + statePeriod;
     }
 
     LRESULT handle(UINT msg, WPARAM w, LPARAM l)
     {
+        if (desktop && !closing) {
+            if (msg == e15::DesktopRuntime::present) {
+                if (!demo) presentation(true);
+                if (displays.satellite()) displays.present(true);
+                syncPresentation();
+                return 0;
+            }
+            if (msg == e15::DesktopRuntime::wake) { projectDesktop(); return 0; }
+            if (msg == dock::Bar::restoreWindows) { desktop->restore(); return 0; }
+            if (msg == dock::Bar::openDesktop || (msg == WM_KEYDOWN && w == VK_F8)) {
+                if (!restricted() && !editor.visible() && !prompting && IsWindowEnabled(input) &&
+                    !(l & (1LL << 30))) {
+                    bar->cancelActions();
+                    projectDesktop();
+                    desktop->open(msg == WM_KEYDOWN && GetKeyState(VK_SHIFT) < 0);
+                }
+                return 0;
+            }
+            if (msg == WM_TIMECHANGE || msg == WM_SETTINGCHANGE || msg == WM_SYSCOLORCHANGE ||
+                msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE) desktop->refresh();
+        }
         if (msg == dock::Bar::visibilityFrame) {
             if (fade.active() && !blocked()) {
                 if (fade.hiding()) updateVisibility();
@@ -1380,6 +1416,17 @@ struct Panel {
                 if (bar && live && session && !session->cancelled()) session->submit(renderView());
             }
             if (w != SPI_SETWORKAREA) break;
+            // A taskbar change may broadcast synchronously during temporary
+            // reveal. Only reflow the same verified monitor. Never grant or
+            // renew capture here, and keep the requesting menu alive.
+            if (desktop && monitor && !closing && !suspended() && displays.screen() == monitor &&
+                !displays.isolated() && verifyDisplayScope()) {
+                MONITORINFO info{sizeof(info)};
+                if (GetMonitorInfoW(monitor, &info) && EqualRect(&screen, &info.rcMonitor)) {
+                    if (!layout()) pause(L"工作区更新失败", VG_DEVICE, E_FAIL);
+                    return 0;
+                }
+            }
             [[fallthrough]];
         case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:
@@ -1402,9 +1449,11 @@ struct Panel {
             closing = true;
             listen();
             pause(L"正在退出");
+            if (desktop) desktop->stop();
             if (!session) DestroyWindow(input);
             return 0;
         case WM_DESTROY:
+            if (desktop) desktop->stop();
             events.stop();
             KillTimer(input, refreshWindows);
             host.attach(nullptr);
@@ -1499,6 +1548,14 @@ int run(HINSTANCE instance, VgHost& host)
     // before the first periodic fallback, including a solid-only startup.
     if (panel.bar) panel.check();
     else panel.dispatch();
+    if (panel.bar && !panel.closing && desktopRuntime()) {
+        auto runtime = std::make_unique<e15::DesktopRuntime>(
+            panel.input, *panel.bar, panel.displays, desktopRuntime() == 2);
+        if (runtime->create()) {
+            panel.desktop = std::move(runtime);
+            panel.projectDesktop();
+        } else panel.bar->notice(L"桌面入口初始化失败，已保留 Windows 任务栏");
+    }
     if (panel.bar) panel.displays.ready();
     if (panel.bar && panel.displays.isolated())
         panel.bar->notice(L"屏幕身份待核对 · 本次纯色启动，主 Dock 按 F7");
@@ -1521,6 +1578,7 @@ int run(HINSTANCE instance, VgHost& host)
             if (wait == WAIT_TIMEOUT || !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) continue;
             if (msg.message == WM_QUIT) break;
         } else if ((result = GetMessageW(&msg, nullptr, 0, 0)) <= 0) break;
+        if (panel.desktop && panel.desktop->translate(msg)) continue;
         if (panel.editor.route(msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);

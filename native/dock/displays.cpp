@@ -137,6 +137,8 @@ struct Signals {
     volatile LONG confirmed;
     volatile LONG ready;
     volatile LONG detached; // topology loss, not the user choosing Exit
+    volatile LONG edge; // zero unavailable, otherwise 1 + Dock edge
+    volatile LONG hub;
 };
 
 LONG read(volatile LONG& field) { return InterlockedCompareExchange(&field, 0, 0); }
@@ -464,6 +466,48 @@ volatile LONG* Displays::cancellation() const
 void Displays::ready()
 {
     if (incoming) InterlockedExchange(&incoming->state->ready, 1);
+}
+
+void Displays::desktopEdge(std::optional<unsigned> edge)
+{
+    if (incoming)
+        InterlockedExchange(&incoming->state->edge, edge && *edge < 4 ? LONG(1 + *edge) : 0);
+}
+
+std::optional<unsigned> Displays::desktopEdgeFor(uint64_t key) const
+{
+    const auto it = running.find(key);
+    if (it == running.end()) return {};
+    const auto& child = *it->second;
+    if (!child.process || child.closingAt || !child.channel || !child.wanted ||
+        WaitForSingleObject(child.process, 0) != WAIT_TIMEOUT) return {};
+    auto& state = *child.channel->state;
+    const auto edge = read(state.edge);
+    if (!read(state.ready) || read(state.detached) || edge < 1 || edge > 4) return {};
+    return unsigned(edge - 1);
+}
+
+bool Displays::requestHub(Hub action)
+{
+    if (!incoming || !connected() || read(incoming->state->detached)) return false;
+    auto& v = incoming->state->hub;
+    if (action == Hub::Restore) InterlockedExchange(&v, LONG(action));
+    else if (InterlockedCompareExchange(&v, LONG(action), 0)) return false;
+    return true;
+}
+
+std::optional<Displays::Hub> Displays::takeHub()
+{
+    bool tray = false;
+    for (const auto& [key, child] : running) {
+        if (!child->channel || child->closingAt || !child->wanted) continue;
+        auto& state = *child->channel->state;
+        const auto intent = InterlockedExchange(&state.hub, 0);
+        if (read(state.detached) || !read(state.ready)) continue;
+        if (intent == LONG(Hub::Restore)) return Hub::Restore;
+        if (intent == LONG(Hub::Tray)) tray = true;
+    }
+    return tray ? std::optional{Hub::Tray} : std::nullopt;
 }
 
 void Displays::acknowledge(LONG request)

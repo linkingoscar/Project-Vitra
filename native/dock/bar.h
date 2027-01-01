@@ -15,6 +15,7 @@
 #include "geometry.h"
 #include "host.h"
 #include "material_editor.h"
+#include "../e15/u/dock_move.h"
 
 #include <functional>
 #include <future>
@@ -41,6 +42,11 @@ public:
     void hide(bool keepIcons = false);
     bool interacting() const;
     bool focusFromLaunch();
+    static constexpr UINT openDesktop = WM_APP + 91, restoreWindows = WM_APP + 92;
+    void desktopRoutes(std::function<bool()> revealTray) { trayAccess = std::move(revealTray); }
+    bool trayReady() const { return tray.ready(); }
+    bool trayOpen() const { return IsWindowVisible(menu.window) && menu.hasTrayRows(); }
+    void openTray() { perform({L"", Action::Tray}); }
     void notice(const wchar_t* text);
     void groupStatus(const std::wstring& text) {
         tray.groupStatus(text);
@@ -86,6 +92,8 @@ private:
     Launcher launcherPanel;
     Tray tray;
     TrayOrganizer organizer;
+    std::function<bool()> trayAccess;
+    e15::u::DockMove movePins;
     PinDrop drop;
     Catalog catalog;
     WindowEffects effects;

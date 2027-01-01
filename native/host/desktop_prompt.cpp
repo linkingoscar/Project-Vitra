@@ -18,6 +18,7 @@ extern "C" uint32_t __cdecl vg_confirm_recovery(uint32_t dock)
 
 std::vector<std::wstring> vitra::scriptedPrograms() { return {}; }
 vitra::dock::Displays::Screens vitra::scriptedDisplays() { return nullptr; }
+int vitra::desktopRuntime() { return 2; }
 vitra::dock::Tray::Notify vitra::scriptedTray() { return nullptr; }
 void vitra::scriptedDisplayPanel(HWND) {}
 LONG vitra::scriptedReceipt(HWND, LONG request) { return request; }

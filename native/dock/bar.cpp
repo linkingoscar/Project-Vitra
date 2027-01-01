@@ -499,6 +499,7 @@ bool Bar::show()
 
 void Bar::hide(bool keepIcons)
 {
+    movePins.cancel();
     cancelEffects();
     launcherPanel.close();
     organizer.cancel();
@@ -727,6 +728,11 @@ void Bar::settings(std::optional<POINT> at)
     const Row presentationRow{presenting ? L"✓ 退出演示模式     F4" : L"演示模式 · 停止采集     F4",
                               Action::Presentation};
     const Row retryRow{L"再试玻璃     F5", Action::RetryGlass};
+    const auto desktop = [&](std::vector<Row>& rows) {
+        if (!trayAccess) return;
+        rows.push_back({L"桌面与组件     F8", Action::DesktopCenter});
+        if (!displayKey()) rows.push_back({L"立即恢复 Windows 任务栏", Action::RestoreWindows});
+    };
     if (profileBlocked) {
         popup({{L"核对屏幕绑定…     F7", Action::RebindDisplay}, presentationRow,
                {L"退出 Vitra Dock", Action::Quit}}, count(), at);
@@ -734,6 +740,7 @@ void Bar::settings(std::optional<POINT> at)
     }
     if (at) {
         auto shortcuts = organizer.quick();
+        desktop(shortcuts);
         shortcuts.push_back({L"琉境设置…", Action::MaterialEditor});
         shortcuts.push_back(presentationRow);
         if (!presenting && !art.live) shortcuts.push_back(retryRow);
@@ -759,6 +766,7 @@ void Bar::settings(std::optional<POINT> at)
     rows.push_back({L"琉境设置…     F2", Action::MaterialEditor});
     rows.push_back({L"撤销上次应用     F3", Action::UndoMaterial});
     rows.push_back({L"整理托盘…", Action::Tray});
+    desktop(rows);
     const auto mode = host.dock->visibility.mode();
     rows.push_back({mode == VG_DOCK_AUTO ? L"✓ 自动隐藏 · 收起停采" : L"自动隐藏 · 收起停采",
                     Action::Visibility, VG_DOCK_AUTO});
@@ -1099,12 +1107,22 @@ void Bar::perform(Row row)
     case Action::UndoPins: undoPins(); break;
     case Action::Minimize: minimize(row.value, menu.anchor); break;
     case Action::Pin: edit(0x100 + uint32_t(row.value)); break;
+    case Action::DesktopCenter: PostMessageW(input, openDesktop, 0, 0); break;
+    case Action::RestoreWindows: PostMessageW(input, restoreWindows, 0, 0); break;
     case Action::Settings: settings(); break;
     case Action::MaterialEditor: PostMessageW(input, WM_KEYDOWN, VK_F2, 0); break;
     case Action::UndoMaterial: PostMessageW(input, WM_KEYDOWN, VK_F3, 0); break;
     case Action::Presentation: PostMessageW(input, WM_KEYDOWN, VK_F4, 0); break;
     case Action::RetryGlass: PostMessageW(input, WM_KEYDOWN, VK_F5, 0); break;
     case Action::Tray: {
+        if (trayAccess && displays.satellite()) {
+            notice(trayAccess() ? L"请在主屏操作系统托盘" : L"主屏尚未就绪，请稍后重试");
+            break;
+        }
+        if (trayAccess && !trayAccess()) {
+            notice(L"尚未确认系统托盘可用，请立即恢复 Windows 任务栏");
+            break;
+        }
         auto rows = organizer.select(input, row.value);
         if (!rows.empty()) popup(std::move(rows), count());
         break;
@@ -1597,6 +1615,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         [[fallthrough]];
     }
     case WM_LBUTTONDOWN:
+        movePins.cancel();
         // Only a completed click on this same slot can request a reversal.
         if (!flight || flight->slot != hit(l)) cancelEffects();
         pending.reset();
@@ -1641,6 +1660,7 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
             page(turns < 0 ? 1 : -1);
         return 0;
     case WM_KILLFOCUS:
+        movePins.cancel();
         if (effects.previewing()) cancelEffects();
         target(art.hovered, -1, pointerX);
         break;
@@ -1665,6 +1685,22 @@ std::optional<LRESULT> Bar::handle(UINT msg, WPARAM w, LPARAM l, bool interactiv
         }
         if (w >= '1' && w <= '3') break;
         const int i = art.focused >= 0 ? art.focused : art.hovered;
+        if (trayAccess && !repeat && w == 'M' && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) < 0) {
+            if (art.focused >= 0 && art.focused < count() &&
+                movePins.begin(scene, start + art.focused, slots, art.metrics.edge)) notice(movePins.hint().c_str());
+            else notice(L"请先聚焦可移动的固定应用");
+            return 0;
+        }
+        if (movePins.key(scene, w, repeat, [&](uint32_t code) { edit(code); })) {
+            const auto pageStart = movePins.page();
+            if (pageStart != start) {
+                requestedPage = pageStart;
+                PostMessageW(input, relayout, 0, 0);
+            }
+            target(-1, movePins.index());
+            if (movePins.active()) notice(movePins.hint().c_str());
+            return 0;
+        }
         if (!repeat && w == VK_F6) { openLauncher(Launcher::Page::Grid); return 0; }
         if (!repeat && w == 'Z' && GetKeyState(VK_CONTROL) < 0) { undoPins(); return 0; }
         if (!repeat && w == 'F' && GetKeyState(VK_CONTROL) < 0) { openLauncher(Launcher::Page::Search); return 0; }
