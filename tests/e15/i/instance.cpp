@@ -149,7 +149,8 @@ struct Child {
     }
 };
 
-void duplicate(const wchar_t* path, const Profile& profile, const Child& owner, bool presentation)
+void duplicate(const wchar_t* path, const Profile& profile, const Child& owner, bool presentation,
+               bool releaseNow = false)
 {
     const auto before = owner.value(L"TestActivationCount");
     owner.checkSolid(before);
@@ -165,6 +166,12 @@ void duplicate(const wchar_t* path, const Profile& profile, const Child& owner, 
     // which would otherwise request permission from a fresh instance.
     Child again(path, profile, !presentation);
     again.finish();
+    if (releaseNow) {
+        // Exit as soon as the second process has posted its intent, even
+        // when the next 200 ms UI state check has not happened yet.
+        owner.post(WM_KEYDOWN, VK_F4);
+        owner.wait([&] { return !owner.caption(L"已停采 1/1"); }, "could not leave presentation");
+    }
     using vitra::ActivationResult;
     owner.wait([&] { return owner.value(L"TestActivationStage") == UINT_PTR(ActivationResult::Received) ||
                             owner.value(L"TestActivationCount") > before; }, "no wake received");
@@ -176,7 +183,7 @@ void duplicate(const wchar_t* path, const Profile& profile, const Child& owner, 
     require(outcome == (presentation ? ActivationResult::Protected : ActivationResult::Focus),
             presentation ? "F4 did not block focus" : "host protection blocked activation");
     owner.checkSolid(before + 1);
-    require(!presentation || owner.caption(L"已停采 1/1"), "activation released presentation");
+    require(!presentation || releaseNow || owner.caption(L"已停采 1/1"), "activation released presentation");
     require(WaitForSingleObject(watch.change, 0) == WAIT_TIMEOUT && profile.settled(),
             "duplicate touched startup or profile files");
 }
@@ -199,8 +206,10 @@ void exercise(const wchar_t* path)
         first.post(WM_KEYDOWN, VK_F4);
         first.wait([&] { return first.caption(L"已停采 1/1"); }, "presentation did not confirm local stop");
         duplicate(path, a, first, true);
+        duplicate(path, a, first, true, true);
+        duplicate(path, a, first, false);
         other.checkSolid(1);
-        std::puts("I7 instance: F4 blocked activation, retained 1/1, separate profiles stayed independent");
+        std::puts("I7 instance: F4 blocked activation, no replay on release, new intent accepted, profiles independent");
 
         first.finish();
         Child replacement(path, a, true);

@@ -357,9 +357,20 @@ struct Panel {
         request(view.material);
     }
 
+    // A request can arrive and the entire protected interval can end
+    // between two state checks. Never defer that focus until after release.
+    void discardActivation()
+    {
+        if (!bar) return;
+        const auto wake = e15::consumeActivation();
+        if (wake == e15::Wake::Fresh) observeActivation(input, ActivationResult::Protected);
+        if (wake == e15::Wake::Expired) observeActivation(input, ActivationResult::Expired);
+    }
+
     void presentation(bool enabled)
     {
         demo = enabled;
+        discardActivation();
         if (bar && !displays.satellite()) displays.present(enabled);
         if (bar) bar->presentation(demo);
         // Revoke locally first. The epoch and VG_PRESENTATION blocker invalidate
@@ -794,6 +805,7 @@ struct Panel {
     {
         if (condition == value) return;
         condition = value;
+        discardActivation();
         if (value) {
             if (bar) host.activity(VG_DOCK_BLOCKED);
             tucked = false;
@@ -910,6 +922,7 @@ struct Panel {
         if (!eligible() || !layout() || !eligible()) return false;
         ++epoch;
         tucked = false;
+        discardActivation();
         KillTimer(input, edgeProbe);
         fade.start(true, lume::platform::windows::AnimationSeconds(), demo || bar->reducedMotion(), true);
         tickFade();
@@ -1116,8 +1129,9 @@ struct Panel {
         }
         if (wake == e15::Wake::Idle) return;
         observeActivation(input, ActivationResult::Received);
+        const auto issuedEpoch = epoch;
         const auto allowed = [&] {
-            return !blocked() && !prompting && !demo && !choosingBinding && !finishing &&
+            return epoch == issuedEpoch && !blocked() && !prompting && !demo && !choosingBinding && !finishing &&
                    !fade.active() && !displays.requested() && !displays.isolated() &&
                    IsWindowEnabled(input) && !host.closing();
         };
@@ -1353,8 +1367,7 @@ struct Panel {
             return TRUE;
         case WM_ENABLE:
             // Consume any request queued while a modal owner was disabled.
-            if (bar && w && e15::consumeActivation() == e15::Wake::Fresh)
-                observeActivation(input, ActivationResult::Protected);
+            if (w) discardActivation();
             break;
         case WM_DEVICECHANGE:
             if (bar && !closing && monitor && w == DBT_DEVNODES_CHANGED)
