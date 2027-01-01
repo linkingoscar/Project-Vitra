@@ -870,7 +870,7 @@ void Bar::prepareLayout(std::span<const AppEntry> items)
 {
     if (!indexed || !completeIndex || profileBlocked) {
         launcherPanel.setLayout(std::nullopt);
-        notice(L"应用列表不完整 · 暂停整理，重新打开后重试");
+        notice(L"应用列表不完整 · 暂停整理，按 F6 重新读取");
         return;
     }
     auto saved = launcher::loadLayout(profileDirectory(), items, true);

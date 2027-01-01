@@ -359,6 +359,7 @@ void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
     // Only the first synthetic host and its descendants run the display
     // replay. The grouping and launcher checks retain their solid profile.
     require(SetEnvironmentVariableW(L"VITRA_TEST_DISPLAY_PAIR", grouped ? nullptr : L"1") &&
+            SetEnvironmentVariableW(L"VITRA_TEST_TRAY", grouped ? L"1" : nullptr) &&
             SetEnvironmentVariableW(L"VITRA_SYNTHETIC_RECOVERY", grouped ? nullptr : L"1") &&
             SetEnvironmentVariableW(L"VITRA_TEST_ALLOW_REVEAL", grouped ? nullptr : L"2") &&
             SetEnvironmentVariableW(L"VITRA_TEST_STATIC_EDGE", grouped ? nullptr : L"1"),
@@ -840,18 +841,33 @@ void exercise(const wchar_t* executable, bool grouped, FocusHandoff& handoff)
         // the same menu HWND is retained for V but retired for tray rows.
         const auto restart = RegisterWindowMessageW(L"TaskbarCreated");
         require(restart != 0, "missing taskbar notification");
+        const auto installs = [&] { return UINT_PTR(GetPropW(panel, L"TestTrayVersion")); };
+        require(installs() != 0, "synthetic tray was not registered");
+        // Pump both UI threads while the Dock renegotiates its tray icon.
+        // Do not hold a cross-process SendMessage across a focus transfer.
+        const auto replayRestart = [&] {
+            const auto before = installs();
+            post(panel, restart, 0, 0);
+            dock.wait([&] { return installs() > before; }, "missing tray restart acknowledgement");
+        };
         key(VK_END);
         key(VK_APPS);
         dock.wait([&] { return IsWindowVisible(menu) && menuCaptured(); }, "V menu unavailable");
-        send(panel, restart, 0, 0);
+        replayRestart();
         require(IsWindowVisible(menu) && menuCaptured(), "restart dismissed an unrelated menu");
         // Nine fixed rows follow 整理托盘. Enter only that local page.
         // Never choose its first item, which would request Explorer data.
-        send(menu, WM_KEYDOWN, VK_END, 0);
-        for (int i = 0; i < 9; ++i) send(menu, WM_KEYDOWN, VK_UP, 0);
-        send(menu, WM_KEYDOWN, VK_RETURN, 0);
-        require(IsWindowVisible(menu) && menuCaptured(), "tray organizer did not open");
-        send(panel, restart, 0, 0);
+        RECT full{};
+        require(GetClientRect(menu, &full), "V menu bounds");
+        post(menu, WM_KEYDOWN, VK_END, 0);
+        for (int i = 0; i < 9; ++i) post(menu, WM_KEYDOWN, VK_UP, 0);
+        post(menu, WM_KEYDOWN, VK_RETURN, 0);
+        dock.wait([&] {
+            RECT compact{};
+            return IsWindowVisible(menu) && menuCaptured() && GetClientRect(menu, &compact) &&
+                   compact.bottom > 0 && compact.bottom < full.bottom;
+        }, "tray organizer did not open");
+        replayRestart();
         require(!IsWindowVisible(menu) && !menuCaptured(), "restart left tray rows active");
         std::puts("Dock R5: targeted TaskbarCreated preserved V and dismissed the tray organizer");
     }

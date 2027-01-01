@@ -31,8 +31,8 @@ public:
     static constexpr UINT changeVisibility = WM_APP + 52;
     static constexpr UINT configureDisplays = WM_APP + 53;
     static constexpr UINT visibilityFrame = WM_APP + 74;
-    Bar(VgHost& controller, HWND owner, const MaterialEditor& center, const Displays& group)
-        : host(controller), input(owner), settingsCenter(center), displays(group) {}
+    Bar(VgHost& controller, HWND owner, const MaterialEditor& center, const Displays& group, Tray::Notify notify)
+        : host(controller), input(owner), settingsCenter(center), displays(group), tray(notify) {}
     ~Bar();
     bool create();
     bool setStyle(const VgDockStyle& style, bool preview = false);

@@ -22,6 +22,23 @@ extern "C" uint32_t __cdecl vg_confirm_recovery(uint32_t dock)
 }
 
 namespace vitra {
+dock::Tray::Notify scriptedTray()
+{
+    wchar_t enabled[2]{};
+    if (GetEnvironmentVariableW(L"VITRA_TEST_TRAY", enabled, ARRAYSIZE(enabled)) != 1 || enabled[0] != L'1')
+        return nullptr;
+    // The controlled restart never calls Explorer. Acknowledge each completed
+    // version negotiation on the owning window, including the initial install.
+    return [](DWORD operation, NOTIFYICONDATAW& info) -> bool {
+        if (operation == NIM_SETVERSION) {
+            const auto count = UINT_PTR(GetPropW(info.hWnd, L"TestTrayVersion"));
+            return info.uVersion == NOTIFYICON_VERSION_4 &&
+                   SetPropW(info.hWnd, L"TestTrayVersion", reinterpret_cast<HANDLE>(count + 1));
+        }
+        return operation == NIM_ADD || operation == NIM_MODIFY || operation == NIM_DELETE;
+    };
+}
+
 std::vector<std::wstring> scriptedPrograms()
 {
     wchar_t root[MAX_PATH]{}, path[MAX_PATH]{};

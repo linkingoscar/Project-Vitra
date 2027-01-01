@@ -1431,7 +1431,7 @@ int run(HINSTANCE instance, VgHost& host)
         if (!GetMonitorInfoW(panel.displays.screen(), &info)) return 1;
         SetWindowPos(panel.input, nullptr, info.rcMonitor.left, info.rcMonitor.top, 1, 1,
                      SWP_NOACTIVATE | SWP_NOZORDER);
-        panel.bar = std::make_unique<dock::Bar>(host, panel.input, panel.editor, panel.displays);
+        panel.bar = std::make_unique<dock::Bar>(host, panel.input, panel.editor, panel.displays, scriptedTray());
         panel.bar->isolateProfile(panel.displays.isolated());
         if (!panel.bar->create()) return 1;
         panel.listen();
