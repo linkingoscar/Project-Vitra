@@ -568,7 +568,7 @@ HWND reviewDialog(const PROCESS_INFORMATION& child, HWND panel, bool second,
         dialog = search.found;
         DWORD pid{};
         if (!dialog || !GetWindowThreadProcessId(dialog, &pid) || pid != child.dwProcessId) return false;
-        return IsWindowVisible(dialog);
+        return IsWindowVisible(dialog) != FALSE;
     };
     try { waitFor(child.hProcess, shown, "missing repair review"); }
     catch (...) {
