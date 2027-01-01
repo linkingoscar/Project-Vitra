@@ -115,7 +115,7 @@ Hit TimeView::hit(const Face& face, POINT local) const
 }
 
 bool TimeView::paint(std::span<std::uint32_t> layer, const Face& face, bool focused,
-                     const theme::Colors& c) const
+                     const theme::Colors& c, bool overGlass) const
 {
     using namespace Gdiplus;
     using visuals::brush;
@@ -124,7 +124,10 @@ bool TimeView::paint(std::span<std::uint32_t> layer, const Face& face, bool focu
         return false;
     }
     const Layout l(face);
-    if (layer.size() != size_t(l.w)*l.h) return false;
+    if (layer.size() != size_t(l.w)*l.h) {
+        std::fill(layer.begin(), layer.end(), 0);
+        return false;
+    }
     const auto selected = selection(), now = today();
     const auto focusItem = focus();
     const float scale = face.geometry.scale;
@@ -139,7 +142,7 @@ bool TimeView::paint(std::span<std::uint32_t> layer, const Face& face, bool focu
         graph.SetPageUnit(UnitPixel);
         graph.SetSmoothingMode(SmoothingModeAntiAlias);
         graph.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-        graph.Clear(brush(c.panel));
+        graph.Clear(overGlass && !c.contrast ? Color(0, 0, 0, 0) : brush(c.panel));
         StringFormat format;
         format.SetAlignment(StringAlignmentCenter);
         format.SetLineAlignment(StringAlignmentCenter);

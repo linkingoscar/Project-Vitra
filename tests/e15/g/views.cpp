@@ -66,6 +66,16 @@ void interact()
         check(popup.paint(layer, f, true) && layer != before, "no visible selection change");
         popup.key(VK_HOME);
         check(popup.paint(layer, f, true) && layer == before, "ghost after month change");
+        check(popup.paint(layer, f, true, vitra::theme::colors(), true) && layer != before &&
+              layer[height/2*w + w/40] == 0, "glass underlay occluded");
+        auto contrast = vitra::theme::resolve(1, false);
+        contrast.contrast = true;
+        check(popup.paint(layer, f, true, contrast, true) && layer[height/2*w + w/40] >> 24 == 255 &&
+              layer != before, "contrast retained old glass");
+        check(popup.paint(layer, f, true) && layer == before, "theme fallback retained old colors");
+        f.confirmed = false;
+        check(!popup.paint(layer, f, false) && popup.hit(f, at(35, 23)) == Hit{}, "pending workspace active");
+        f.confirmed = true;
         f.geometry.area.top = f.geometry.panel.top + 1;
         check(!popup.paint(layer, f, true) && std::all_of(layer.begin(), layer.end(), [](auto p) { return !p; }) &&
               popup.hit(f, at(35, 23)) == Hit{}, "old workspace survived");

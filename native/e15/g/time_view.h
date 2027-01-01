@@ -90,9 +90,10 @@ public:
     Response select(Date date);
 
     // GDI+ must already be active. The caller owns a tight premultiplied
-    // BGRA layer for this panel. No HWND, bitmap or graphics context is kept.
+    // BGRA layer for this panel. Set overGlass only after a successful, still
+    // current Lens submission. No HWND, bitmap or graphics context is kept.
     bool paint(std::span<std::uint32_t> layer, const Face& face, bool focused,
-               const theme::Colors& colors = theme::colors()) const;
+               const theme::Colors& colors = theme::colors(), bool overGlass = false) const;
 
 private:
     struct Stamp {
