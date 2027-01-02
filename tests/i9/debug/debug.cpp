@@ -49,8 +49,8 @@ Counts messages(const char* api, UINT64 n, Read get, bool inventory)
         const int severity = int(msg->Severity);
         if (severity <= int(D3D11_MESSAGE_SEVERITY_ERROR) ||
             (!inventory && severity == int(D3D11_MESSAGE_SEVERITY_WARNING))) {
-            std::fprintf(stderr, "%s severity=%d id=%d %s\n", api, severity,
-                         int(msg->ID), msg->pDescription);
+            std::fprintf(stderr, "%s severity=%d id=%d %.*s\n", api, severity, int(msg->ID),
+                         int(msg->DescriptionByteLength), reinterpret_cast<const char*>(msg->pDescription));
             good = false;
         }
         ++counts[int(msg->ID)];
@@ -74,6 +74,8 @@ struct Dxgi {
     {
         component(DXGIGetDebugInterface1(0, IID_PPV_ARGS(debug.put())));
         component(DXGIGetDebugInterface1(0, IID_PPV_ARGS(queue.put())));
+        queue->ClearStorageFilter(DXGI_DEBUG_ALL);
+        queue->ClearRetrievalFilter(DXGI_DEBUG_ALL);
         check_hresult(queue->AddApplicationMessage(DXGI_INFO_QUEUE_MESSAGE_SEVERITY_INFO,
                                                     "Vitra DXGI queue probe"));
         require(!drain().empty(), "DXGI info queue unreadable");
@@ -124,7 +126,13 @@ struct Fixture {
         require((gpu.device->GetCreationFlags() & flags) == flags, "debug device flags lost");
         component(gpu.device->QueryInterface(IID_PPV_ARGS(debug.put())));
         component(gpu.device->QueryInterface(IID_PPV_ARGS(queue.put())));
+        // The SDK may pre-filter INFO, including application probes.
+        // Read every severity in this disposable diagnostic process.
+        queue->ClearStorageFilter();
+        queue->ClearRetrievalFilter();
         check_hresult(queue->AddApplicationMessage(D3D11_MESSAGE_SEVERITY_INFO, "Vitra D3D11 queue probe"));
+        std::printf("D3D11 queue stored=%llu denied=%llu\n", queue->GetNumStoredMessages(),
+                    queue->GetNumMessagesDeniedByStorageFilter());
         require(!drain().empty(), "D3D11 info queue unreadable");
         std::puts("WARP D3D11_CREATE_DEVICE_DEBUG + DXGI_CREATE_FACTORY_DEBUG, both queues readable");
     }

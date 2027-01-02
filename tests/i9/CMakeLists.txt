@@ -9,3 +9,5 @@ set_tests_properties(i9.r.stop PROPERTIES LABELS "i9;i9.r" RUN_SERIAL TRUE TIMEO
 vitra_register_test(i9 r replay replay.cpp)
 target_link_libraries(vitra_i9_r_replay PRIVATE vitra_host vitra_synthetic)
 set_tests_properties(i9.r.replay PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>")
+add_subdirectory(r)
+add_subdirectory(debug)
