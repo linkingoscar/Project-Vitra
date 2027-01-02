@@ -152,13 +152,18 @@ struct Dock {
             WideCharToMultiByte(CP_UTF8, 0, name, -1, label, sizeof(label), nullptr, nullptr);
             std::fprintf(stderr, "tree waiting for %ls %s, panel=%d active=%llu live=%llu\n", type, label,
                          int(IsWindowVisible(panel)), prop(L"TestActivationStage"), prop(L"TestLiveEpoch"));
+            std::fprintf(stderr, "tree hidden widget=%d ready=%d result=%llu revision=%llu\n",
+                         int(owned(FindWindowW(L"VitraTimeSurface", nullptr), pid)),
+                         int(prop(L"TestI91Ready") != 0), prop(L"TestI91Result"), prop(L"TestI91Revision"));
             throw;
         }
         return target;
     }
     void click(HWND window, Item id) const
     {
-        Integration(window, pid).choose(id);
+        const auto button = Integration(window, pid).find(id);
+        require(IsWindowEnabled(button), "disabled product command");
+        send(window, WM_COMMAND, MAKEWPARAM(int(id), BN_CLICKED), LPARAM(button));
     }
     void live()
     {
@@ -361,6 +366,17 @@ void controls(const Dock& dock)
     };
     verifyRegion(popup(L"琉境顶栏"));
     dock.post(WM_KEYDOWN, VK_F8);
+    const auto active = popup(L"控制中心");
+    verifyRegion(active);
+    dock.click(active, Item::Stop);
+    awaitState([&] {
+        return !visible(dock.pid, L"VitraDockSurface") && dock.prop(L"TestJoined") &&
+               dock.prop(L"TestJoined") == dock.prop(L"TestCaptureEpoch") &&
+               !dock.prop(L"TestLiveEpoch");
+    }, "product stop missing retirement receipt");
+    // Use the same stopped layout as desktop.recovery. Verify that opening
+    // and updating pinned widgets never silently reacquires the source.
+    dock.post(WM_KEYDOWN, VK_F8);
     dock.click(popup(L"控制中心"), Item::Widgets);
     dock.click(popup(L"组件中心"), Item::Clock);
     const auto clock = widget(L"时钟 ");
@@ -386,7 +402,10 @@ void controls(const Dock& dock)
         awaitState([&] { return !IsWindowVisible(center); }, "control center not dismissed");
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
         pump(100);
-        require(IsWindowVisible(clock) && IsWindowVisible(calendar) && IsWindowVisible(dock.surface), "lost layout");
+        require(IsWindowVisible(clock) && IsWindowVisible(calendar) &&
+                !visible(dock.pid, L"VitraDockSurface") && !dock.prop(L"TestLiveEpoch") &&
+                dock.prop(L"TestFrameReads") == 1 && dock.prop(L"TestConsentRequests") == 1,
+                "lost layout or resumed capture");
         auto& r = points[i];
         r = main.sample();
         rows << i+1 << ',' << us << ',' << r.handles << ',' << r.gdi << ',' << r.user << ','
@@ -400,13 +419,6 @@ void controls(const Dock& dock)
     };
     require(!growth(&Reading::handles) && !growth(&Reading::gdi) && !growth(&Reading::user) &&
             !growth(&Reading::threads), "sustained resource growth");
-    dock.post(WM_KEYDOWN, VK_F8);
-    dock.click(popup(L"控制中心"), Item::Stop);
-    awaitState([&] {
-        return !visible(dock.pid, L"VitraDockSurface") && dock.prop(L"TestJoined") &&
-               dock.prop(L"TestJoined") == dock.prop(L"TestCaptureEpoch") &&
-               !dock.prop(L"TestLiveEpoch");
-    }, "product stop missing retirement receipt");
 }
 
 void run(const fs::path& path, bool pair, unsigned round)

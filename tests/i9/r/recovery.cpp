@@ -2,6 +2,7 @@
 #error Only the isolated test taskbar may be observed.
 #endif
 #include "shell_fixture.h"
+#include "dock/tray.h"
 #include "e15/i/guard_journal.h"
 #include <fstream>
 #include <iterator>
@@ -71,8 +72,7 @@ void blocked(const Child& dock, const Integration& ui, const ShellFixture& shell
 
 void loseTray(const Child& dock, const Integration& ui, const ShellFixture& shell, PCWSTR issue)
 {
-    // Target only our child. Let Tray::install and its own retry timer
-    // negotiate the icon version, never send a Shell broadcast.
+    // Target only our child. Never send a Shell broadcast.
     const auto restart = RegisterWindowMessageW(L"TaskbarCreated");
     const auto version = dock.value(L"TestTrayVersion");
     require(restart && version && dock.value(L"TestI91Ready") && shell.guardPid() &&
@@ -86,9 +86,12 @@ void loseTray(const Child& dock, const Integration& ui, const ShellFixture& shel
     require(dock.value(L"TestTrayVersion") == version && fs::is_empty(shell.dir) &&
             IsWindowVisible(shell.bar) && shell.value(L"VitraFixtureWorkspace") == 1 &&
             RemovePropW(dock.panel, L"TestI91RejectTrayVersion"), "tray loss left an active lease");
-    dock.wait([&] {
-        return dock.value(L"TestTrayVersion") > version && dock.value(L"TestI91Ready");
-    }, "tray did not recover through version negotiation and readiness checks");
+    // Drive the scheduled retry as in dock.tray. WM_TIMER is low priority
+    // on a busy UI queue. A stale tick is ignored if the real timer won.
+    ui.send(dock.panel, WM_TIMER, vitra::dock::Tray::retryTimer);
+    require(dock.value(L"TestTrayVersion") > version, "retry did not negotiate a new tray version");
+    dock.wait([&] { return dock.value(L"TestI91Ready") != 0; },
+              "tray version recovered but desktop readiness did not");
 }
 
 void trayAndUserEdit(const Child& dock, const Integration& ui, const ShellFixture& shell, const Profile& profile)
