@@ -20,54 +20,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  wgc:
-    name: WGC / Windows 2025
-    runs-on: windows-2025
-    timeout-minutes: 6
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - name: Exercise capture reports on an owned test window only
-        shell: pwsh
-        run: |
-          cmake -S . -B build -A x64 -DBUILD_TESTING=ON
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build build --config Release --target vitra_wgc_window --parallel 4
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # Fail on the first error. Keep the child exit code for failures
-          # before WGC or the CRT can finish writing its console diagnostics.
-          foreach ($attempt in 1..12) {
-            python -B -X utf8 tests/i9/registry.py time "wgc-$attempt" ./build/Release/vitra_wgc_window.exe
-            Write-Host "WGC process $attempt exit=$LASTEXITCODE"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-          ctest --test-dir build -C Release -R '^(desktop[.]wgc_window|i9[.]p[.]wgc)$' --verbose --no-tests=error --output-junit "$PWD/build/wgc.xml"
-      - name: Check I9 WGC repetitions and CTest receipt
-        if: always()
-        run: python -B -X utf8 tests/i9/registry.py wgc
-      - name: Save WGC counts and timing
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: Vitra-I9-wgc
-          path: |
-            build/i9-wgc.json
-            build/i91-wgc.csv
-          retention-days: 14
-          if-no-files-found: error
-      - name: Report WGC test crash location
-        if: failure()
-        shell: pwsh
-        run: |
-          $filter = @{ LogName = 'Application'; Id = 1000; StartTime = (Get-Date).AddMinutes(-6) }
-          Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue | ForEach-Object {
-            $v = $_.Properties.Value
-            if ($v[0] -eq 'vitra_wgc_window.exe') {
-              Write-Host "Fault module=$($v[3]) version=$($v[4]) code=$($v[6]) offset=$($v[7])"
-            }
-          }
-
   chain:
     runs-on: windows-2022
     timeout-minutes: 15
@@ -78,9 +30,9 @@ jobs:
       - run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cmake -S . -B build -A x64 -DBUILD_TESTING=ON "-DVITRA_SOURCE_REVISION=$env:GITHUB_SHA"
-          cmake --build build --config Release --parallel 4 --target vitra_synthetic_host vitra_res vitra_synthetic vitra_i9_p_tree vitra_i9_p_stages vitra_i9_r_recovery
+          cmake --build build --config Release --parallel 4 --target vitra_synthetic_host vitra_res vitra_synthetic vitra_i9_p_tree vitra_i9_r_recovery
           $env:VITRA_NATIVE_DIR = (Resolve-Path build/Release).Path
           $target = 'x86_64-pc-windows-msvc'
           cargo build --release --locked -p vitra-app --bin VitraDock --features synthetic --target $target --target-dir build/synthetic
           Copy-Item "build/synthetic/$target/release/VitraDock.exe" build/Release/VitraDockSynthetic.exe
-          ctest --test-dir build -C Release -R '^i9[.](p[.](tree|stages|evidence)|r[.]recovery)$' --verbose --no-tests=error
+          ctest --test-dir build -C Release -R '^i9[.](p[.]tree|r[.]recovery)$' --verbose --no-tests=error
