@@ -81,6 +81,7 @@ offscreen,windows-2022,default,ctest,1,run,I9.0-01,P,C10+7.4,i9.p.registry
 offscreen,windows-2022,default,ctest,1,run,I9.0-02,R,C09+F02-1+R1,i9.r.stop
 offscreen,windows-2022,default,rust,1,ok,I9.0-02,R,C09+R1,protection_interleavings
 offscreen,windows-2022,default,ctest,1,run,I9.0-02,R,C09+R1,i9.r.replay
+offscreen,windows-2022,default,ctest,1,run,I9.1-03P,P,C10,i9.p.pairs
 offscreen,windows-2022,default,repeat,4,run,I8,I,R7,dock.window
 offscreen,windows-2022,default,repeat,4,run,I8,I,R7,dock.repair
 offscreen,windows-2022,default,repeat,4,run,I8,I,R7,dock.grid

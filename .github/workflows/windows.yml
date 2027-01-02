@@ -313,17 +313,52 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  paired:
+    name: I9 / paired Release
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      BASE_REVISION: 7ff0ddccf73fed7b05b62edd2d68788d2696ffbb
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: baseline
+          ref: ${{ env.BASE_REVISION }}
+          persist-credentials: false
+      - name: Build clean x64 matrices and run serial AA then AB BA AB
+        shell: pwsh
+        run: |
+          $options = @()
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $options += '--pilot' }
+          python -B -X utf8 candidate/tests/e15/p/pairs.py --base baseline --candidate candidate --base-sha $env:BASE_REVISION @options
+      - name: Publish validated samples and version identities
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Vitra-I91-paired
+          path: |
+            paired/summary.json
+            paired/*-?-?.csv
+            paired/*-??-?.csv
+          retention-days: 14
+          if-no-files-found: error
+
   acceptance:
     name: I9 / required suites
-    needs: [wgc, offscreen]
+    needs: [wgc, offscreen, paired]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Require both independent Windows results for this revision
+      - name: Require all independent Windows results for this revision
         env:
           WGC: ${{ needs.wgc.result }}
           OFFSCREEN: ${{ needs.offscreen.result }}
+          PAIRED: ${{ needs.paired.result }}
         run: |
           echo "$GITHUB_SHA WGC=$WGC offscreen=$OFFSCREEN"
-          test "$WGC" = success && test "$OFFSCREEN" = success
+          test "$WGC" = success && test "$OFFSCREEN" = success && test "$PAIRED" = success

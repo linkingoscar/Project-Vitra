@@ -49,7 +49,7 @@ class RegistryTests(unittest.TestCase):
     def test_no_empty_line_or_duplicate_in_registry(self):
         path = Path(__file__).with_name("registry.csv")
         lines = path.read_text(encoding="utf-8").splitlines()
-        for bad in (lines + [lines[-1]], [line for line in lines if not line.endswith(",i9.p.registry")]):
+        for bad in (lines + [lines[-1]], [line for line in lines if ",i9.p." not in line]):
             self.write("bad.csv", "\n".join(bad))
             with self.assertRaises(ValueError):
                 registry(self.root / "bad.csv")

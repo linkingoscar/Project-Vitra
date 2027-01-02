@@ -13,16 +13,16 @@ from budget import UNKNOWN
 
 
 def compare(aa, ab):
-    # Three adjacent A/A pairs bound the observed host noise in ms. A
-    # regression must beat both absolute and relative limits AND this bound.
+    # Relative thresholds must not depend on the runner's absolute speed.
     if any(len(group) != 3 or any(len(pair) != 2 or any(not 0 < x < float("inf") for x in pair)
                                   for pair in group) for group in (aa, ab)):
         return dict(status=UNKNOWN, alert=None)
-    noise = max(abs(a-b) for a, b in aa)
+    noise = max(abs(b-a)/a for a, b in aa)
     a, b = (median(column) for column in zip(*ab))
-    alert = b-a > max(.5, noise) and b > a*1.10
-    return dict(a_ms=a, b_ms=b, delta_ms=b-a, delta_pct=100*(b/a-1), noise_ms=noise,
-                status="告警" if alert else "未触发告警", alert=alert)
+    delta = (b-a)/a
+    alert = delta > max(.10, noise)
+    return dict(a_ms=a, b_ms=b, delta_ms=b-a, delta_pct=100*delta, noise_pct=100*noise,
+                status="告警" if alert else "未触发告警", alert=alert, faster=delta < -noise)
 
 
 def run(a, b, config, plan, base_sha):
@@ -52,15 +52,21 @@ def run(a, b, config, plan, base_sha):
             print(f"{group} round={i} {side} {scene} n=160 P95={p95:.3f} ms")
             return p95
 
-        def pairs(group, other, scene):
-            return [(trial(a, plan, group, i, "left"), trial(other, scene, group, i, "right"))
-                    for i in range(1, 4)]
+        def pairs(group, other, scene, alternate=False):
+            rows = []
+            for i in range(1, 4):
+                sides = [(a, plan, "A"), (other, scene, "B" if alternate else "A")]
+                reverse = alternate and i == 2
+                pair = [trial(exe, mode, group, i, side)
+                        for exe, mode, side in (reversed(sides) if reverse else sides)]
+                rows.append(pair[::-1] if reverse else pair)
+            return rows
 
         candidate = "local" if a == b else plan
         aa = pairs("AA", a, plan)
-        data["comparison"] = compare(aa, pairs("AB", b, candidate))
+        data["comparison"] = compare(aa, pairs("AB", b, candidate, True))
         if data["comparison"]["alert"]:
-            data["repeat"] = compare(aa, pairs("repeat", b, candidate))
+            data["repeat"] = compare(pairs("repeat-AA", a, plan), pairs("repeat-AB", b, candidate, True))
     print(json.dumps(data["comparison"], ensure_ascii=False))
     Path("comparison.json").write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf-8")
 
