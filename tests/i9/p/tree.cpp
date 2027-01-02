@@ -72,33 +72,6 @@ void awaitState(F ready, const char* why)
     }
 }
 
-struct RunProfile {
-    const std::wstring tag;
-    const fs::path root;
-    explicit RunProfile(bool pair)
-        : tag(std::wstring(pair ? L"cycle-" : L"VitraInstance-") + std::to_wstring(GetCurrentProcessId()) +
-              L"-" + std::to_wstring(GetTickCount64()) + L"-Tree"),
-          root(fs::canonical(fs::current_path()) / tag)
-    {
-        require(fs::create_directory(root) && fs::create_directory(root / L"Vitra"), "profile setup");
-        std::ofstream pins(root / L"Vitra" / L"dock-v1.txt", std::ios::binary);
-        pins << "1\n2\n3\n4\n5\n6\n7\n8\n";
-        pins.close();
-        require(pins.good() && SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()) &&
-                SetEnvironmentVariableW(L"VITRA_TEST_DISPLAY_PAIR", pair ? L"1" : nullptr),
-                "cannot seed 8-pin profile");
-        for (auto name : {L"VITRA_TEST_DESKTOP", L"VITRA_TEST_TRAY", L"VITRA_SYNTHETIC_RECOVERY",
-                          L"VITRA_TEST_STATIC_EDGE"})
-            require(SetEnvironmentVariableW(name, L"1"), "fixture configuration");
-    }
-    ~RunProfile()
-    {
-        if (std::uncaught_exceptions()) {
-            try { dock_fixture::clearProfile(root, tag); } catch (...) {}
-        }
-    }
-};
-
 bool owned(HWND window, DWORD expected)
 {
     DWORD id{};
@@ -121,7 +94,7 @@ struct Dock {
     Handle job{CreateJobObjectW(nullptr, nullptr)}, child;
     DWORD pid{};
     HWND panel{}, surface{}, overlay{};
-    void start(const fs::path& exe, const RunProfile& profile, bool pair)
+    void start(const fs::path& exe, const Profile& profile, bool pair)
     {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -149,23 +122,14 @@ struct Dock {
                    (pair || std::wstring_view(title).ends_with(L"纯色 · 已停止采集")) &&
                    !fs::exists(settings / L"dock-startup.pending") &&
                    !fs::exists(settings / L"dock-startup.lock") &&
-                   prop(L"TestTrayVersion") && prop(L"TestCaptureEpoch") &&
+                   prop(L"TestTrayVersion") && prop(L"TestCaptureEpoch") >= 2 &&
                    prop(L"TestJoined") == prop(L"TestCaptureEpoch") &&
                    prop(L"TestActivationStage") == UINT_PTR(vitra::ActivationResult::Ready);
         }, "tray and Dock not ready");
         send(panel, WM_NULL, 0);
         require(!prop(L"TestConsentRequests") && !prop(L"TestFrameReads") &&
                 !visible(pid, L"VitraDockSurface"), "unexpected startup capture");
-        // The eight-pin profile deliberately predates desktop.v1. Add the
-        // top bar from the actual UI to persist the first layout revision.
-        if (!visible(pid, L"VitraDesktopControls", L"琉境顶栏")) {
-            post(WM_KEYDOWN, VK_F8);
-            const auto center = find(L"VitraDesktopControls", L"控制中心");
-            if (!visible(pid, L"VitraDesktopControls", L"琉境顶栏")) click(center, Item::ToggleBar);
-            find(L"VitraDesktopControls", L"琉境顶栏");
-            if (IsWindowVisible(center)) send(center, WM_CLOSE, 0);
-            awaitState([&] { return !IsWindowVisible(center); }, "cannot close first center");
-        }
+        find(L"VitraDesktopControls", L"琉境顶栏");
     }
     UINT_PTR prop(PCWSTR name) const { return UINT_PTR(GetPropW(panel, name)); }
     void post(UINT msg, WPARAM key = 0) const
@@ -463,16 +427,40 @@ void run(const fs::path& path, bool pair, unsigned round)
     do { pump(full ? 1000u : 200u); } while (Clock::now() - start < (full ? 600s : 2s));
     const auto offTime = Seconds(Clock::now()-start).count();
     const auto offCpu = Cpu::now().percent(off);
-    const RunProfile profile(pair);
+    const Profile profile(L"-Tree");
     Totals result;
     DWORD guard{};
     const int warmup = full ? 120 : 2;
     {
+        require(SetEnvironmentVariableW(L"VITRA_TEST_DISPLAY_PAIR", nullptr) &&
+                SetEnvironmentVariableW(L"VITRA_SYNTHETIC_RECOVERY", L"1") &&
+                SetEnvironmentVariableW(L"VITRA_TEST_STATIC_EDGE", L"1"), "fixture configuration");
         ShellFixture fixture(path.c_str());
+        // Let the product persist a fresh layout before seeding the fixed
+        // workload. A legacy pin file alone selects the migration path.
+        {
+            Child initial(path.c_str(), profile, true);
+            initial.ready(profile);
+            initial.wait([&] { return fixture.guarded() && initial.value(L"TestI91Ready") &&
+                                      fs::is_regular_file(profile.settings / L"desktop.v1"); },
+                         "initial guarded layout missing");
+            initial.finish();
+        }
+        require(!fixture.guardPid() && fs::is_empty(fixture.dir) && profile.settled(),
+                "initial guard did not retire");
+        Handle file(CreateFileW((profile.settings / L"dock-v1.txt").c_str(), GENERIC_WRITE, 0, nullptr,
+                                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        constexpr char pins[] = "1\n2\n3\n4\n5\n6\n7\n8\n";
+        DWORD written{};
+        require(file.h != INVALID_HANDLE_VALUE && WriteFile(file.h, pins, sizeof(pins)-1, &written, nullptr)
+                && written == sizeof(pins)-1, "cannot seed 8-pin profile");
+        CloseHandle(file.h);
+        file.h = nullptr;
+        require(SetEnvironmentVariableW(L"VITRA_TEST_DISPLAY_PAIR", pair ? L"1" : nullptr), "fixture topology");
         Dock dock;
         dock.start(path, profile, pair);
         if (pair) awaitState([&] { return dock.prop(L"TestSatelliteReady") == 1; }, "satellite not ready");
-        fixture.activate(dock.panel);
+        awaitState([&] { return dock.prop(L"TestI91Ready") && fixture.guarded(); }, "guard not armed after restart");
         awaitState([&] { return fixture.guarded() && (guard = fixture.guardPid()) != 0; }, "missing guard");
         dock.live();
         result = observe(dock, guard, pair, full ? 600 : 6, warmup, round, [&] {
