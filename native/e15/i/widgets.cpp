@@ -193,7 +193,19 @@ bool Widgets::Impl::Pane::create()
         widgetClass, role == g::Role::Clock ? L"琉境时钟" : L"琉境月历", WS_POPUP,
         0, 0, 1, 1, popup ? host.owner : nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (!hwnd) return false;
-    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    // Some compositors reject affinity on a new layered HWND. Establish
+    // protection while hidden, before enabling per-pixel alpha. Verify it
+    // again on the final window before drawing during capture.
+    if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) || !protectedWindow(hwnd)) {
+        const auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+        if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) != style) {
+            DestroyWindow(hwnd);
+            return false;
+        }
+    }
     return true;
 }
 
