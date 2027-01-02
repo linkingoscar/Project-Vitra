@@ -214,7 +214,7 @@ bool Widgets::Impl::Pane::protectedForDraw()
     if (!host.requireExclusion) return true;
     bool excluded = protectedWindow(hwnd);
 #ifdef VITRA_GUARD_FIXTURE
-    if (!IsWindowVisible(hwnd) && GetPropW(host.owner, L"TestI91DenyWidget")) excluded = false;
+    if (GetPropW(host.owner, L"TestI91DenyWidget") == hwnd) excluded = false;
 #endif
     if (!host.lostExclusion && excluded) return true;
     hide();
