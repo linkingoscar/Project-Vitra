@@ -749,8 +749,10 @@ bool DesktopRuntime::interacting() const
 }
 bool DesktopRuntime::excluded() const
 {
-    return protectedSurface(impl->ui.bar()) && protectedSurface(impl->ui.panel()) &&
-           (!IsWindow(impl->edit) || protectedSurface(impl->edit)) && impl->widgets.excluded();
+    const auto result=1+2*protectedSurface(impl->ui.bar())+4*protectedSurface(impl->ui.panel())+
+           8*(!IsWindow(impl->edit) || protectedSurface(impl->edit))+16*impl->widgets.excluded();
+    if(result!=31) SetPropW(impl->owner,L"surfaceFlags",HANDLE(UINT_PTR(result)));
+    return result==31;
 }
 void DesktopRuntime::open(bool focusBar)
 {

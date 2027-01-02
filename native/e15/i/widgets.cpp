@@ -458,7 +458,16 @@ bool Widgets::excluded() const
     if (!impl || impl->paused) return true;
     if (impl->calendar.visible && !protectedWindow(impl->calendar.hwnd)) return false;
     for (const auto& [id, item] : impl->panes)
-        if (item->visible && !protectedWindow(item->hwnd)) return false;
+        if (item->visible && !protectedWindow(item->hwnd)) {
+            SetPropW(impl->owner,L"badWidget",item->hwnd);
+            DWORD a=99;SetLastError(0);
+            const auto read=GetWindowDisplayAffinity(item->hwnd,&a);
+            const auto e=GetLastError();
+            SetPropW(impl->owner,L"badMode",HANDLE(UINT_PTR(a)));
+            SetPropW(impl->owner,L"badError",HANDLE(UINT_PTR(e)));
+            SetPropW(impl->owner,L"read",HANDLE(UINT_PTR(read)));
+            return false;
+        }
     return true;
 }
 std::wstring Widgets::time() const { return impl ? impl->top.digits() : std::wstring{}; }
