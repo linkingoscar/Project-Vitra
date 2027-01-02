@@ -116,11 +116,14 @@ void trayAndUserEdit(const Child& dock, const Integration& ui, const ShellFixtur
     dock.wait([&] { return ui.note(L"实际 共存") && ui.note(L"琉境已让出控制"); }, "user edit missed");
     loseTray(dock, ui, shell, L"琉境已让出控制");
     require(!shell.guardPid() && ui.note(L"实际 共存") && ui.note(L"琉境已让出控制") &&
+            dock.value(L"TestI91YieldedLease") == second.generation &&
             sealed(profile) == preference, "tray retry overrode the user edit");
+    // The guard already retired this lease. A subsequent explicit restore
+    // probes the journal again and must not reuse a previous receipt.
     invoke(dock, ui, Item::Restore, Result::Accepted, true);
-    dock.wait([&] { return ui.note(L"偏好 共存") && ui.note(L"已让出控制，保留系统更改"); },
-              "restore did not report relinquished ownership");
-    require(dock.value(L"TestI91Lease") == second.generation &&
+    dock.wait([&] { return ui.note(L"偏好 共存") && ui.note(L"无待恢复项，保留当前设置"); },
+              "no-op restore claimed a system change");
+    require(!dock.value(L"TestI91Lease") &&
             shell.value(L"VitraFixtureWrites") == writes, "restore rewrote the external edit");
 }
 
@@ -166,7 +169,8 @@ void exercise(PCWSTR path)
                 "recovery did not persist against the original generation");
         const auto before = shell.value(L"VitraFixtureWrites");
         invoke(dock, ui, Item::Restore, Result::Accepted, true);
-        require(shell.value(L"VitraFixtureWrites") == before && sealed(profile) == coexist,
+        dock.wait([&] { return ui.note(L"无待恢复项，保留当前设置"); }, "duplicate reported a new restore");
+        require(!dock.value(L"TestI91Lease") && shell.value(L"VitraFixtureWrites") == before && sealed(profile) == coexist,
                 "duplicate recovery mutated settings");
         dock.finish();
     }
