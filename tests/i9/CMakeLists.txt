@@ -3,3 +3,6 @@ target_include_directories(vitra_i9_i_contracts PRIVATE "${PROJECT_SOURCE_DIR}/n
 add_test(NAME i9.p.registry COMMAND Python3::Interpreter -B -X utf8
     "${CMAKE_CURRENT_SOURCE_DIR}/registry.py" self-test)
 set_tests_properties(i9.p.registry PROPERTIES LABELS "i9;i9.p" TIMEOUT 30)
+add_test(NAME i9.r.stop COMMAND vitra_e15_i_desktop
+    "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe" --stop)
+set_tests_properties(i9.r.stop PROPERTIES LABELS "i9;i9.r" RUN_SERIAL TRUE TIMEOUT 45)

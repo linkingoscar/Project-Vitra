@@ -78,6 +78,7 @@ offscreen,windows-2022,default,ctest,1,run,I8,R,R1,e15.r.resources
 offscreen,windows-2022,default,ctest,1,run,I8,R,R5,e15.r.guard
 offscreen,windows-2022,default,ctest,1,run,I9.0-01,I,C01-C06+C09-C13+R2,i9.i.contracts
 offscreen,windows-2022,default,ctest,1,run,I9.0-01,P,C10+7.4,i9.p.registry
+offscreen,windows-2022,default,ctest,1,run,I9.0-02,R,C09+F02-1+R1,i9.r.stop
 offscreen,windows-2022,default,repeat,4,run,I8,I,R7,dock.window
 offscreen,windows-2022,default,repeat,4,run,I8,I,R7,dock.repair
 offscreen,windows-2022,default,repeat,4,run,I8,I,R7,dock.grid

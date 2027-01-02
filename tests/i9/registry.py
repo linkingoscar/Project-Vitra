@@ -22,7 +22,7 @@ BUILD = Path("build")
 RUNNERS = {"offscreen": "windows-2022", "wgc": "windows-2025"}
 # The first I9 registry inherits the whole I8 compatibility set. New I9 lines
 # become mandatory only as their tests land. Never infer them from CTest.
-ACTIVE = {"i", "p"}
+ACTIVE = {"i", "p", "r"}
 LAYERS = {
     ("offscreen", "ctest"): (77, 1, "run"),
     ("offscreen", "repeat"): (4, 4, "run"),

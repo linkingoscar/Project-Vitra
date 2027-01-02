@@ -352,7 +352,18 @@ MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR, int width, int 
     winrt::check_bool(SetWaitableTimer(event(), &due, panel && !state->staticEdge ? 40 : 0, nullptr, nullptr, FALSE));
 }
 
-MonitorCapture::~MonitorCapture() = default;
+MonitorCapture::~MonitorCapture()
+{
+    // This implementation is linked only into the synthetic hosts. Keep a
+    // real worker alive at teardown so hiding and release can be observed
+    // separately. A failed test must not leave the worker blocked forever.
+    const auto panel = scriptedPanel.load();
+    if (!panel || !GetPropW(panel, L"TestHoldRetirement")) return;
+    SetPropW(panel, L"TestRetiring", panel);
+    const auto until = GetTickCount64() + 6500;
+    while (GetPropW(panel, L"TestHoldRetirement") && GetTickCount64() < until) Sleep(10);
+    RemovePropW(panel, L"TestRetiring");
+}
 HANDLE MonitorCapture::event() const noexcept { return state->ready.get(); }
 bool MonitorCapture::lost() const noexcept { return state->closed; }
 

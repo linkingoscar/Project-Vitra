@@ -1,6 +1,7 @@
 // Exercise the assembled Dock -> U -> R -> Rust -> G path across restarts.
 // No global input, Shell commands, live capture or replacement profile paths.
 #include "host_fixture.h"
+#include "desktop_session.h"
 #include "../../../native/e15/u/internal.h"
 #include "../../../native/e15/r/window.h"
 #include <array>
@@ -129,6 +130,59 @@ struct Desktop : Child {
     }
 };
 
+void stopReceipt(const wchar_t* path)
+{
+    require(fs::path(path).filename() == L"VitraDockSynthetic.exe", "expected synthetic host");
+    for (auto key : {L"VITRA_TEST_TRAY", L"VITRA_TEST_DESKTOP", L"VITRA_SYNTHETIC_RECOVERY"})
+        require(SetEnvironmentVariableW(key, L"1"), "cannot isolate stop test");
+    const Profile profile(L"-Stop");
+    {
+        Desktop app(path, profile);
+        app.post(WM_KEYDOWN, VK_F5);
+        app.wait([&] { return app.visible(L"VitraDockSurface") && app.value(L"TestFrameReads"); },
+                 "missing authorized synthetic frame");
+        const auto panel = app.panel;
+        const auto popup = app.center();
+        require(SetPropW(panel, L"TestHoldRetirement", panel), "cannot gate retirement");
+        const auto began = GetTickCount64();
+        app.click(popup, int(Item::Stop), "control-center stop unavailable");
+        app.wait([&] { return app.value(L"TestRetiring") && !app.visible(L"VitraDockSurface"); },
+                 "source did not enter controlled retirement");
+        require(GetTickCount64() - began <= 2000, "old frame not cleared in time");
+        app.send(panel, vitra::DesktopSession::changed, 1);
+        const auto center = app.center();
+        const auto note = [&](PCWSTR expected) {
+            HWND child{};
+            while ((child = FindWindowExW(center, child, L"Static", nullptr))) {
+                wchar_t text[160]{};
+                DWORD_PTR length{};
+                if (SendMessageTimeoutW(child, WM_GETTEXT, ARRAYSIZE(text), LPARAM(text),
+                                        SMTO_ABORTIFHUNG, 1000, &length) && length && wcsstr(text, expected))
+                    return true;
+            }
+            return false;
+        };
+        const auto pending = [&](PCWSTR expected) {
+            require(app.value(L"TestRetiring") && !app.visible(L"VitraDockSurface"),
+                    "late frame or unexpected release");
+            require(!app.caption(L"已停止采集") && !note(L"采集已关闭") && !note(L"采集已停止"),
+                    "F02-1: stop reported before worker retirement");
+            return note(expected);
+        };
+        app.wait([&] { return pending(L"正在停止"); }, "missing stopping state");
+        app.wait([&] { return pending(L"未确认"); }, "missing timeout state");
+        require(GetTickCount64() - began >= 2000, "premature timeout");
+        RemovePropW(panel, L"TestHoldRetirement");
+        app.wait([&] { return !app.value(L"TestRetiring") && app.caption(L"已停止采集") &&
+                             note(L"采集已停止"); }, "worker completion not reflected in control center");
+        require(app.value(L"TestConsentRequests") == 1 && !app.visible(L"VitraDockSurface"),
+                "reacquired without consent");
+        app.finish();
+    }
+    require(dock_fixture::clearProfile(profile.root, profile.tag), "unsafe or incomplete stop cleanup");
+    std::puts("F02-1: hidden, stopping, unconfirmed and joined are distinct");
+}
+
 void exercise(const wchar_t* path)
 {
     require(fs::path(path).filename() == L"VitraDockSynthetic.exe", "expected synthetic host");
@@ -170,10 +224,11 @@ void exercise(const wchar_t* path)
 
 int wmain(int argc, wchar_t** argv)
 {
-    if (argc != 2) return 2;
+    if (argc != 2 && !(argc == 3 && std::wstring_view(argv[2]) == L"--stop")) return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try {
-        exercise(argv[1]);
+        if (argc == 3) stopReceipt(argv[1]);
+        else exercise(argv[1]);
     } catch (const std::filesystem::filesystem_error& e) {
         std::fprintf(stderr, "I8 desktop: private filesystem error %d\n", e.code().value());
         return 1;
