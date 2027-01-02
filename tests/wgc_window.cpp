@@ -5,6 +5,7 @@
 #include "i9/window_plan.h"
 #include <dwmapi.h>
 #include <chrono>
+#include <fstream>
 
 #include "material_apartment.h"
 #include "desktop_apartment.h"
@@ -93,16 +94,32 @@ LRESULT CALLBACK paint(HWND hwnd, UINT message, WPARAM w, LPARAM l)
     }
     if (message == WM_APP) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, LONG_PTR(w));
-        InvalidateRect(hwnd, nullptr, FALSE);
+        // Keep the historical full-window transition. In the multi-window
+        // workload move text and then change only the central color block.
+        RECT block{};
+        GetClientRect(hwnd, &block);
+        const auto cx = block.right/2, cy = block.bottom/2;
+        const RECT text{0, 0, 180, 44}, center{cx-24, cy-24, cx+24, cy+24};
+        InvalidateRect(hwnd, w <= 1 ? nullptr : (w & 1) ? &center : &text, FALSE);
         UpdateWindow(hwnd);
         return 0;
     }
     if (message == WM_PAINT) {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hwnd, &ps);
-        SetDCBrushColor(dc, (state & 1) ? RGB(0, 0, 255) : RGB(255, 0, 0));
+        SetDCBrushColor(dc, state == 1 ? RGB(0, 0, 255) : RGB(255, 0, 0));
         FillRect(dc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        if (state > 1) TextOutW(dc, int(state)*4, 8, L"Vitra 03P", 9);
+        if (state > 1) {
+            TextOutW(dc, int(state & ~1)*4, 8, L"Vitra 03P", 9);
+            if (state & 1) {
+                RECT bounds{};
+                GetClientRect(hwnd, &bounds);
+                const auto cx = bounds.right/2, cy = bounds.bottom/2;
+                const RECT block{cx-24, cy-24, cx+24, cy+24};
+                SetDCBrushColor(dc, RGB(0, 0, 255));
+                FillRect(dc, &block, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            }
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -113,8 +130,9 @@ LRESULT CALLBACK paint(HWND hwnd, UINT message, WPARAM w, LPARAM l)
     return DefWindowProcW(hwnd, message, w, l);
 }
 
-void capture(HWND owned, HANDLE cancel, int w = width, int h = height, bool multi = false)
+void capture(HWND owned, HANDLE cancel, int w, int h, std::ostream* samples)
 {
+    const bool multi = samples != nullptr;
     using Clock = std::chrono::steady_clock;
     using Micros = std::chrono::duration<double, std::micro>;
     std::puts("WGC creating GPU and readback texture");
@@ -171,6 +189,16 @@ void capture(HWND owned, HANDLE cancel, int w = width, int h = height, bool mult
         const auto timing = source.sample();
         const auto ready = Clock::now();
         winrt::check_bool(window_plan::read(gpu, cache.get()) == window_plan::read(gpu, full.get()));
+        if (samples) {
+            const char* reason = frames == 1 ? "seed" : !timing.enabled ? "disabled" :
+                timing.arrivals != 1 ? "coalesced-or-missed" : !count ? "no-usable-report" :
+                !plan.valid ? "refresh-or-invalid" : update.pixels < uint64_t(w)*h ? "partial" : "full-area";
+            *samples << w << ',' << h << ',' << frames << ',' << timing.sdk << ',' << timing.enabled
+                     << ',' << timing.arrivals << ',' << count << ',' << plan.valid << ',' << reason
+                     << ',' << update.pixels*4 << ',' << update.redraw << ',' << timing.acquireUs
+                     << ',' << copyUs << ',' << timing.flushUs << ',' << timing.releaseUs << ','
+                     << Micros(ready-started).count() << ',' << Micros(ready-notified).count() << ",1\n";
+        }
         std::printf("I91-WGC size=%dx%d frame=%u sdk=%d enabled=%d arrivals=%u regions=%u "
                     "valid=%u incremental=%d bytes=%llu redraw=%d acquire_us=%.2f copy_us=%.2f "
                     "flush_us=%.2f release_us=%.2f elapsed_us=%.2f take_us=%.2f parity=1\n",
@@ -247,14 +275,22 @@ int main(int argc, char** argv) try
         try {
             vitra::MaterialApartment apartment;
             checkLateCallbacks();
-            capture(owned, cancel.get(), width, height, multi);
+            std::ofstream samples;
+            if (multi) {
+                samples.exceptions(std::ios::failbit | std::ios::badbit);
+                samples.open("i91-wgc.csv");
+                samples << "width,height,frame,sdk,enabled,arrivals,regions,valid,reason,bytes,redraw,"
+                           "acquire_us,copy_us,flush_us,release_us,elapsed_us,take_us,parity\n";
+            }
+            capture(owned, cancel.get(), width, height, multi ? &samples : nullptr);
             if (multi) {
                 // First source partly covered by the second. Reverse their order
                 // and recreate at a new size, never switching to monitor capture.
                 DWORD_PTR resized{};
                 winrt::check_bool(SendMessageTimeoutW(owned, WM_APP+1, 0, 0,
                     SMTO_ABORTIFHUNG, 2000, &resized) && resized);
-                capture(extra, cancel.get(), 384, 216, true);
+                capture(extra, cancel.get(), 384, 216, &samples);
+                samples.close();
                 std::puts("WGC second window rebuilt and verified");
             }
             std::puts("WGC capture resources released");

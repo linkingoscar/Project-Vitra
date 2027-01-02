@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from compare import compare
-from pairs import assess, CASES, decide, ORDER, revision, sample
+from pairs import assess, CASES, decide, ORDER, revision, sample, work
 
 
 def group(b=12, noise=10):
@@ -13,6 +13,13 @@ def group(b=12, noise=10):
 
 
 class PairTests(unittest.TestCase):
+    def test_work_is_paired_and_zero_is_not_an_improvement(self):
+        rows = group()
+        for i, row in enumerate(rows):
+            row["cases"]["high/local"]["bytes"] = 999 if i < 6 else int(row["side"] == "B")
+        self.assertEqual(work(rows, "high/local", "bytes"),
+                         dict(base=0, candidate=1, difference=1, pct=None))
+
     def test_scale_order_and_noise(self):
         self.assertEqual(ORDER, "AA"*3+"ABBAAB")
         for scale in (.01, 1, 100):

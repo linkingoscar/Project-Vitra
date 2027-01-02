@@ -176,9 +176,7 @@ struct Dock {
     }
     void click(HWND window, Item id) const
     {
-        const auto control = GetDlgItem(window, int(id));
-        require(owned(control, pid) && IsWindowEnabled(control) && IsWindowVisible(control), "missing UI command");
-        send(window, WM_COMMAND, MAKEWPARAM(int(id), BN_CLICKED), LPARAM(control));
+        Integration(window, pid).choose(id);
     }
     void live()
     {
@@ -313,13 +311,15 @@ Totals observe(const Dock& dock, DWORD guard, bool pair, int seconds, int warmup
     require(cpus > 0, "processor count");
     const auto warm = Clock::now();
     while (Clock::now() - warm < std::chrono::seconds(warmup)) { check(); pump(1000); }
-    const auto start = Clock::now();
+    Clock::time_point start{};
     std::vector<Reading> previous(expected);
     Totals totals;
     double work{}, weighted{};
     for (unsigned index = 0;; ++index) {
         check();
-        const double at = Seconds(Clock::now()-start).count();
+        const auto now = Clock::now();
+        if (!index) start = now;
+        const double at = Seconds(now-start).count();
         const double dt = at - totals.elapsed;
         Reading tree{};
         for (unsigned j = 0; j != expected; ++j) {

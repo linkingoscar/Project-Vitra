@@ -51,7 +51,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Vitra-I9-wgc
-          path: build/i9-wgc.json
+          path: |
+            build/i9-wgc.json
+            build/i91-wgc.csv
           retention-days: 14
           if-no-files-found: error
       - name: Report WGC test crash location
@@ -147,6 +149,7 @@ jobs:
           path: |
             Project-Vitra/build/i91-observe/*.csv
             Project-Vitra/build/i91-observe/*.json
+            Project-Vitra/build/i91-wgc.csv
           retention-days: 14
           if-no-files-found: error
       - name: Check E15 coverage and report executed scenarios
@@ -436,6 +439,7 @@ jobs:
           name: Vitra-I91-paired
           path: |
             paired/summary.json
+            paired/comparison.md
             paired/*-?-?.csv
             paired/*-??-?.csv
           retention-days: 14

@@ -68,6 +68,7 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(rust_case(rf"test src\lib.rs - Host (line {send}) - compile fail ... ok")["id"],
                          "Host::not_send")
         self.assertEqual(rust_case(f"test src/lib.rs - Host (line {sync}) ... ok")["id"], "Host::not_sync")
+        self.assertEqual(rust_case("test src/lib.rs - Host (line 0) ... ok")["id"], "Host::unknown")
         name = self.rust[0]["id"]
         self.rust[0] = rust_case(f"test {name} ... ignored, unavailable")
         self.rust[-1] = self.rust[0]

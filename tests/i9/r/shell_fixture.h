@@ -88,6 +88,12 @@ public:
         return false;
     }
 
+    // Attach to an already open, owned control surface without switching pages.
+    Integration(HWND controls, DWORD process) : popup(controls), pid(process)
+    {
+        require(pid && owner(popup) == pid && IsWindowVisible(popup), "unexpected controls owner");
+    }
+
     explicit Integration(HWND panel) : pid(owner(panel))
     {
         send(panel, WM_KEYDOWN, VK_F8);

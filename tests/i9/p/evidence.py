@@ -124,7 +124,7 @@ def process(directory, name, pair=False, full=0):
                     r["handles"] > 0 and r["threads"] > 0 for r in readings), "bad process counter")
         mib = sum(r["private_mib"] for r in readings)
         delta = sum(r["cpu_delta_100ns"] for r in readings)
-        require(0 < at-last_time < 5 if i else delta == 0, "unobserved sampling interval")
+        require(0 < at-last_time < 5 if i else at == 0 and delta == 0, "unobserved sampling interval")
         total += delta
         if i:
             weighted += .5 * (last_mib + mib) * (at-last_time)

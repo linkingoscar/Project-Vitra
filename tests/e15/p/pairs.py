@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import platform
+from statistics import median
 import subprocess
 import time
 
@@ -50,12 +51,14 @@ def build(root, identity):
 
 
 def sample(path):
+    icon_totals = {}
     with path.open(encoding="ascii", newline="") as data:
         reader = csv.reader(data)
         require(next(reader) == FIELDS, "unexpected matrix schema")
         # Never archive arbitrary process output. Require the exact ordered trace.
         for case in CASES:
             hz = TIERS[case.split("/")[0]][-1]
+            icon_totals[case] = 0
             for i in range(160):
                 r = next(reader, [])
                 require(len(r) == len(FIELDS) and "/".join(r[:2]) == case
@@ -63,15 +66,25 @@ def sample(path):
                         and all(math.isfinite(float(v)) and float(v) >= 0 for v in r[3:8])
                         and float(r[7]) > 0 and all(v.isdecimal() for v in r[8:]),
                         "missing, unordered or invalid matrix sample")
+                icon_totals[case] += float(r[5])
         require(next(reader, None) is None, "unexpected rows")
     out = {}
     for row in offscreen(path):
         key = f"{row['tier']}/{row['scene']}"
-        out[key] = dict(total=row["stages"]["total"]["p95_ms"],
+        out[key] = dict(total=row["stages"]["total"]["p95_ms"], icons_sum=icon_totals[key],
                         icons=row["stages"]["icons"]["p95_ms"],
                         **{k: row[k] for k in ("glass_draws", "copy_bytes", "cache_bytes",
                                                "icon_paints", "icon_bytes")})
     return out
+
+
+def work(rows, case, field):
+    # Never pool the six AA samples with the independent comparison trials.
+    values = {k: median(r["cases"][case][field] for r in rows[6:] if r["side"] == k)
+              for k in "AB"}
+    a, b = values["A"], values["B"]
+    return {"base": a, "candidate": b, "difference": b-a,
+            "pct": 100*(b-a)/a if a else None}
 
 
 def assess(rows):
@@ -82,6 +95,7 @@ def assess(rows):
         c = compare([(v[0], v[1]), (v[2], v[3]), (v[4], v[5])],
                     [(v[6], v[7]), (v[9], v[8]), (v[10], v[11])])
         require(c["alert"] is not None, "invalid duration")
+        c["work"] = {k: work(rows, case, k) for k in rows[0]["cases"][case] if k != "total"}
         result[case] = c
     return result
 
@@ -103,6 +117,44 @@ def decide(groups):
             value = "no-claim"
         decisions[key] = value
     return decisions
+
+
+def report(data):
+    ids = data["versions"]
+    lines = ["## I9.1 同机 WARP 对照", "",
+             f"对照 `{ids['A']['sha']}`，候选 `{ids['B']['sha']}`。每轮独立估计噪声。",
+             "总耗时为三轮 P95 中位数，仅用于同机比较。工作量列按对照 → 候选显示。",
+             "图标为每轮 CPU 总计和单帧 P95。测试无显示回执，不能换算成实际帧率。"]
+    for index, group in enumerate(data["groups"], 1):
+        lines += ["", f"### 第 {index} 组", "",
+                  "| 档位与场景 | A / B (ms) | 变化 | A/A 噪声 | 每帧复制 (B) | 重绘 / 160 | 图标总计 (ms) | 图标 P95 (ms) | 判定 |",
+                  "|---|---:|---:|---:|---:|---:|---:|---:|---|"]
+        for case, r in group.items():
+            def pair(key, scale=1):
+                w = r["work"][key]
+                return f"{w['base']/scale:.4g} → {w['candidate']/scale:.4g}"
+            lines.append(f"| {case} | {r['a_ms']:.3f} / {r['b_ms']:.3f} | {r['delta_pct']:+.2f}% "
+                         f"| {r['noise_pct']:.2f}% | {pair('copy_bytes', 160)} | {pair('glass_draws')} "
+                         f"| {pair('icons_sum')} | {pair('icons')} | {data['decisions'][case]} |")
+    return "\n".join(lines)+"\n"
+
+
+def replay(directory, expected):
+    data = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+    require(data["versions"]["B"]["sha"] == expected, "wrong candidate")
+    groups = []
+    trials = data["trials"]
+    require(len(trials) in (12, 24), "missing trials")
+    for offset in range(0, len(trials), 12):
+        rows = trials[offset:offset+12]
+        for i, row in enumerate(rows, 1):
+            name = f"{offset//12+1}-{i:02d}-{ORDER[i-1]}.csv"
+            path = directory / name
+            require(row["csv"] == name and row["trial"] == i and row["group"] == offset//12+1
+                    and digest(path) == row["sha256"] and sample(path) == row["cases"], "receipt mismatch")
+        groups.append(assess(rows))
+    require(data["groups"] == groups and decide(groups) == data["decisions"], "decision mismatch")
+    return data
 
 
 def run(args):
@@ -147,6 +199,13 @@ def run(args):
             if not args.pilot and not any(c["alert"] for c in result.values()):
                 break
         data["decisions"] = decide(data["groups"])
+        save()
+        checked = replay(out, os.environ["GITHUB_SHA"])
+        md = report(checked)
+        (out / "comparison.md").write_text(md, encoding="utf-8")
+        if "GITHUB_STEP_SUMMARY" in os.environ:
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as page:
+                page.write(md)
         for key, c in data["groups"][0].items():
             print(f"{key} delta={c['delta_pct']:.2f}% noise={c['noise_pct']:.2f}% "
                   f"decision={data['decisions'][key]}")
