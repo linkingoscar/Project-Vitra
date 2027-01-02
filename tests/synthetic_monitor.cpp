@@ -101,14 +101,20 @@ int desktopRuntime()
 dock::Displays::Screens scriptedDisplays()
 {
     wchar_t value[2]{};
-    if (GetEnvironmentVariableW(L"VITRA_TEST_DISPLAY_PAIR", value, 2) != 1 || value[0] != '1') return nullptr;
+    const bool pair = GetEnvironmentVariableW(L"VITRA_TEST_DISPLAY_PAIR", value, 2) == 1 && value[0] == '1';
+    if (!pair && !GetEnvironmentVariableW(L"VITRA_GUARD_TEMP", nullptr, 0)) return nullptr;
     wchar_t root[MAX_PATH]{};
     const auto n = GetEnvironmentVariableW(L"LOCALAPPDATA", root, ARRAYSIZE(root));
     if (!n || n >= ARRAYSIZE(root)) return nullptr;
     const std::filesystem::path dir(root);
-    if (dir.parent_path() != std::filesystem::current_path() ||
-        !dir.filename().native().starts_with(L"cycle-")) return nullptr;
-    return displayPair;
+    if (dir.parent_path() != std::filesystem::current_path()) return nullptr;
+    if (pair && dir.filename().native().starts_with(L"cycle-")) return displayPair;
+    if (pair || !dir.filename().native().starts_with(L"VitraInstance-")) return nullptr;
+    return [] {
+        auto screens = displayPair();
+        if (screens.size() == 2) screens.pop_back();
+        return screens;
+    };
 }
 
 static std::atomic<HWND> scriptedPanel{};
