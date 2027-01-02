@@ -225,6 +225,14 @@ struct DesktopRuntime::Impl {
                                 total, std::size_t(readyCount) + 1, routesReady);
     }
 
+    void showRecovery()
+    {
+        recoveryStatus = recovery.relinquished() ? L"已让出控制，保留系统更改" : L"已恢复 Windows 任务栏";
+        if (recovery.preference != i9::PreferenceWrite::Saved)
+            recoveryStatus += L" · 共存偏好未保存";
+        changed();
+    }
+
     Result mode(ShellMode requested)
     {
         if (!primary) {
@@ -250,10 +258,7 @@ struct DesktopRuntime::Impl {
             else if (store.mode == unsigned(requested) || save(items, unsigned(requested)) == Result::Accepted)
                 recovery.preference = i9::PreferenceWrite::Saved;
             else recovery.preference = i9::PreferenceWrite::Failed;
-            recoveryStatus = recovery.relinquished() ? L"已让出控制，保留系统更改" : L"已恢复 Windows 任务栏";
-            if (recovery.preference != i9::PreferenceWrite::Saved)
-                recoveryStatus += L" · 共存偏好未保存，下次启动请核对";
-            changed();
+            showRecovery();
             return Result::Accepted;
         }
         if (!shell.recovery().settled() || shell.status().issue == ShellIssue::RecoveryPending)
@@ -552,6 +557,7 @@ struct DesktopRuntime::Impl {
         state.system = status;
         if (production && primary && !store.safe && store.mode) state.system.preference = ShellMode(store.mode);
         state.recoveryStatus = recoveryStatus;
+        state.recoveryOperation = recovery.operation;
         state.fresh = fresh && firstScreen == here.screen;
         state.suspended = suspended;
         state.committed = items;
@@ -651,6 +657,17 @@ struct DesktopRuntime::Impl {
                 started = true;
                 shell.start(owner, ShellMode(store.mode), ready);
             } else shell.tick(ready);
+            // The independent command can settle a retained lease after
+            // an earlier menu attempt failed. Drop its stale warning only
+            // for a verified result from the same transaction.
+            const auto retry = shell.recovery();
+            if (recovery.lease && !recovery.settled() && retry.lease == recovery.lease &&
+                retry.settled() && retry.operation != recovery.operation) {
+                recovery = retry;
+                if (!store.safe && writable && store.mode == unsigned(ShellMode::Coexist))
+                    recovery.preference = i9::PreferenceWrite::Saved;
+                showRecovery();
+            }
             if (different(published, shell.status())) changed();
         }
         if (auto queued = std::exchange(after, {}); queued && !stopped) dispatch(*queued);

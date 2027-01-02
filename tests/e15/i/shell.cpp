@@ -76,8 +76,8 @@ void exercise()
 int main()
 {
     try {
-        exercise();
-        std::puts("E15 owned bar: tray visibility, nested reveals, stop and stale release passed");
+        for (int round = 0; round < 10; ++round) exercise();
+        std::puts("E15 owned bar x10: tray visibility, nested reveals, stop and stale release passed");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "E15 owned bar: %s\n", error.what());
         return 1;

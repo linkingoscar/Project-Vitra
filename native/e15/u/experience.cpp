@@ -76,7 +76,8 @@ bool sameSnapshot(const Snapshot& a, const Snapshot& b)
     const auto fields = [](const Snapshot& s) {
         return std::tie(s.suspended, s.dpi, s.fresh, s.dockHandoff, s.audioEndpoint,
             s.system.preference, s.system.effective, s.system.issue, s.system.guarded, s.system.reveals,
-            s.app, s.time, s.date, s.power, s.network, s.sound, s.captureStatus, s.recoveryStatus, s.committed);
+            s.app, s.time, s.date, s.power, s.network, s.sound, s.captureStatus, s.recoveryStatus,
+            s.recoveryOperation, s.committed);
     };
     return EqualRect(&a.work, &b.work) && display(a.here, b.here) && fields(a) == fields(b) &&
            std::equal(a.others.begin(), a.others.end(), b.others.begin(), b.others.end(), display);
@@ -192,7 +193,7 @@ void Experience::Impl::update(Snapshot next)
     const bool expired = state.here.context.epoch != next.here.context.epoch;
     if (changed || expired || next.suspended || (state.system.reveals && !next.system.reveals)) release();
     if (state.captureStatus != next.captureStatus || state.recoveryStatus != next.recoveryStatus ||
-        state.system.issue != next.system.issue ||
+        state.recoveryOperation != next.recoveryOperation || state.system.issue != next.system.issue ||
         state.system.effective != next.system.effective) message.clear();
     state = std::move(next);
     if (review && (expired || !validReview())) {
@@ -251,6 +252,7 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
         add(Item::Settings, L"材质与 Dock 设置");
         add(Item::Integration, L"系统集成");
         add(Item::Restore, L"立即恢复 Windows 任务栏");
+        if (!state.recoveryStatus.empty()) note(state.recoveryStatus);
         add(Item::Exit, L"退出琉境");
         break;
     case Page::Welcome:

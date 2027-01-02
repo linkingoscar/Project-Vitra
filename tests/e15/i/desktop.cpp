@@ -145,27 +145,27 @@ void stopReceipt(const wchar_t* path)
         const auto liveEpoch = app.value(L"TestLiveEpoch");
         const auto panel = app.panel;
         const auto popup = app.center();
+        const auto note = [&](PCWSTR expected) {
+            if (!IsWindowVisible(popup)) return false;
+            for (auto child = GetWindow(popup, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+                if (GetDlgCtrlID(child) != int(Item::Note) || !IsWindowVisible(child)) continue;
+                wchar_t text[160]{};
+                if (GetWindowTextW(child, text, ARRAYSIZE(text)) && wcsstr(text, expected)) return true;
+            }
+            return false;
+        };
+        app.wait([&] { return note(L"本屏玻璃采集会话已开启"); }, "active status missing on the first page");
         require(SetPropW(panel, L"TestHoldRetirement", panel), "cannot gate retirement");
         const auto began = GetTickCount64();
         app.click(popup, int(Item::Stop), "control-center stop unavailable");
         app.wait([&] { return app.value(L"TestRetiring") && !app.visible(L"VitraDockSurface"); },
                  "source did not enter controlled retirement");
-        require(GetTickCount64() - began <= 2000, "old frame not cleared in time");
+        const auto cleared = GetTickCount64() - began;
+        require(cleared <= 2000, "old frame not cleared in time");
         const auto reads = app.value(L"TestFrameReads");
         app.send(panel, vitra::DesktopSession::changed, liveEpoch);
         require(app.value(L"TestOldFrameRejected") == liveEpoch, "late notice not rejected");
-        const auto center = app.center();
-        const auto note = [&](PCWSTR expected) {
-            HWND child{};
-            while ((child = FindWindowExW(center, child, L"Static", nullptr))) {
-                wchar_t text[160]{};
-                DWORD_PTR length{};
-                if (SendMessageTimeoutW(child, WM_GETTEXT, ARRAYSIZE(text), LPARAM(text),
-                                        SMTO_ABORTIFHUNG, 1000, &length) && length && wcsstr(text, expected))
-                    return true;
-            }
-            return false;
-        };
+        require(app.center() == popup, "control center was replaced");
         const auto pending = [&](PCWSTR expected) {
             require(app.value(L"TestRetiring") && !app.visible(L"VitraDockSurface"),
                     "late frame or unexpected release");
@@ -173,15 +173,24 @@ void stopReceipt(const wchar_t* path)
                     "F02-1: stop reported before worker retirement");
             return note(expected);
         };
-        app.wait([&] { return pending(L"本屏正在停止采集"); }, "missing stopping state");
-        app.wait([&] { return pending(L"本屏停采超时 · 未确认"); }, "missing timeout state");
-        require(GetTickCount64() - began >= 2000, "premature timeout");
+        app.wait([&] {
+            require(GetTickCount64() - began < 2000, "no visible stopping state before timeout");
+            return pending(L"本屏正在停止采集");
+        }, "missing stopping state");
+        app.wait([&] {
+            require(GetTickCount64() - began < 5000, "no visible unconfirmed state during worker hold");
+            return pending(L"本屏停采超时 · 未确认");
+        }, "missing timeout state");
+        const auto timeout = GetTickCount64() - began;
+        require(timeout >= 2000, "premature timeout");
         RemovePropW(panel, L"TestHoldRetirement");
         app.wait([&] { return !app.value(L"TestRetiring") && app.caption(L"已停止采集") &&
-                             note(L"采集已停止"); }, "worker completion not reflected in control center");
+                             note(L"本屏采集已停止"); }, "worker completion not reflected in control center");
         require(app.value(L"TestConsentRequests") == 1 && app.value(L"TestFrameReads") == reads &&
                 !app.visible(L"VitraDockSurface"),
                 "reacquired without consent");
+        std::printf("F02-1: clear_ms=%llu timeout_notice_ms=%llu stale_rejected=1 no_new_reads=1\n",
+                    cleared, timeout);
         app.finish();
     }
     require(dock_fixture::clearProfile(profile.root, profile.tag), "unsafe or incomplete stop cleanup");

@@ -52,6 +52,13 @@ int main()
     f.state.recoveryStatus = L"恢复未确认，请重试或使用独立恢复命令";
     f.ui.update(f.state);
     REQUIRE(find(p, Item::Note, L"恢复未确认"));
+    // Consecutive requests can produce identical text. A new receipt
+    // still supersedes the pending message from the second request.
+    click(p, Item::Restore);
+    REQUIRE(find(p, Item::Status, L"等待系统确认"));
+    ++f.state.recoveryOperation;
+    f.ui.update(f.state);
+    REQUIRE(!find(p, Item::Status, L"等待系统确认") && find(p, Item::Note, L"恢复未确认"));
     f.state.recoveryStatus.clear();
     f.state.here = {{0, 11, 7, 20}, L"隔离", false};
     f.state.committed = {{}};

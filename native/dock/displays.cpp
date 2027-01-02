@@ -289,10 +289,10 @@ struct Displays::Child {
     {
         if (!attached()) return false;
         auto& s = *channel->state;
-        const auto current = read(s.beat);
-        if (!current || current < sequence || read(s.reportedTopology) != s.topology) return false;
-        if (current > sequence) {
-            sequence = current;
+        const auto heartbeat = read(s.beat);
+        if (!heartbeat || heartbeat < sequence || read(s.reportedTopology) != s.topology) return false;
+        if (heartbeat > sequence) {
+            sequence = heartbeat;
             advancedAt = now; // the receiver's monotonic clock, never the sender's
         }
         return i9::freshHeartbeat(now, advancedAt);

@@ -255,7 +255,7 @@ int stopPeer(HWND input, HWND owner, Displays& screens, bool sibling)
     };
     std::jthread worker(observe);
     screens.ready();
-    HANDLE previous{}, grant{}, renewed{};
+    HANDLE previous{}, grant{}, renewed{}, acknowledged{};
     while (screens.connected()) {
         const auto next = GetPropW(owner, L"I9Grant");
         if (next && grant != next && !screens.stopPending()) {
@@ -293,10 +293,13 @@ int stopPeer(HWND input, HWND owner, Displays& screens, bool sibling)
                 ShowWindow(visual, SW_HIDE);
                 if (IsWindowVisible(visual)) return 22;
                 if (worker.joinable()) worker.join();
+                acknowledged = HANDLE(UINT_PTR(round));
+                if (!SetPropW(input, L"I9AckRound", acknowledged)) return 31;
                 screens.acknowledge(round);
             }
-        } else if (previous && !IsWindowVisible(visual)) {
-            SetPropW(input, L"I9Released", previous);
+        } else if (acknowledged && !IsWindowVisible(visual)) {
+            SetPropW(input, L"I9Released", acknowledged);
+            acknowledged = nullptr;
         }
         pump();
     }
@@ -327,10 +330,14 @@ int fixture(HWND input)
     int count{};
     auto args = CommandLineToArgvW(GetCommandLineW(), &count);
     HWND owner{};
-    for (int i = 1; args && i < count; ++i)
+    bool solid{};
+    for (int i = 1; args && i < count; ++i) {
         if (std::wstring_view(args[i]).starts_with(L"--owner="))
             owner = HWND(wcstoull(args[i] + 8, nullptr, 10));
+        if (std::wstring_view(args[i]) == L"--solid") solid = true;
+    }
     if (args) LocalFree(args);
+    if (!solid) return 32;
     DWORD pid{};
     if (!GetWindowThreadProcessId(owner, &pid)) return 2;
     firstKey = uint64_t(pid) << 32;
@@ -455,8 +462,8 @@ void independentStop(HWND input)
     require(SetPropW(input, L"I9Peers", input) && screens.start(input) && screens.configure(),
             "I9 peer group");
     waitReport(screens, false, [&](const auto& s) {
-        return s.ready == 2 && screens.desktopEdgeFor(firstKey) == 1 &&
-               screens.desktopEdgeFor(firstKey + 1) == 1;
+        return s.ready == 2 && screens.desktopEdgeFor(firstKey) == 1u &&
+               screens.desktopEdgeFor(firstKey + 1) == 1u;
     }, "missing interactive entries");
     const auto first = HWND(GetPropW(input, L"I9Initiator"));
     const auto sibling = HWND(GetPropW(input, L"I9Sibling"));
@@ -467,7 +474,7 @@ void independentStop(HWND input)
     // Poll once more to consume any final UI beat before advancing time.
     screens.poll(false);
     receiverTime += 1999;
-    require(screens.desktopEdgeFor(firstKey + 1) == 1, "premature UI expiry");
+    require(screens.desktopEdgeFor(firstKey + 1) == 1u, "premature UI expiry");
     ++receiverTime;
     require(!screens.desktopEdgeFor(firstKey + 1), "UI still ready at two seconds");
     ++receiverTime;
@@ -519,10 +526,11 @@ void independentStop(HWND input)
         }
         waitReport(screens, true, [&](const auto& s) {
             return s.ready == 2 && s.stopped == 3 && !s.timeout && !IsWindowVisible(visual) &&
-                   screens.desktopEdgeFor(firstKey + 1) == 1;
+                   screens.desktopEdgeFor(firstKey + 1) == 1u;
         }, "group did not revalidate after UI recovery");
         worst = std::max(worst, GetTickCount64() - began);
         require(worst <= 2000, "I9 F4 missed the visual deadline");
+        const auto initialRound = GetPropW(first, L"I9AckRound");
         screens.present(false);
         require(screens.poll(false).pending == L"主 Dock" && screens.stopPending(),
                 "release ignored unconfirmed local teardown");
@@ -541,11 +549,16 @@ void independentStop(HWND input)
             require(screens.presentationRequested() && screens.stopPending(), "exit swallowed a concurrent F4");
             screens.present(true);
             waitReport(screens, true, [](const auto& s) { return s.stopped == 3; }, "renewed stop not settled");
+            require(GetPropW(first, L"I9AckRound") != initialRound, "renewal reused a settled round");
             screens.present(false);
         }
+        // A release can be observed just before the renewal wins. Require
+        // both peers to have seen the release of the final round itself.
+        const auto release = GetPropW(first, L"I9AckRound");
+        require(release && GetPropW(sibling, L"I9AckRound") == release, "inconsistent final receipts");
         waitReport(screens, true, [&](const auto& s) {
-            return !s.total && !screens.stopPending() && GetPropW(first, L"I9Released") == marker &&
-                   GetPropW(sibling, L"I9Released") == marker;
+            return !s.total && !screens.stopPending() && GetPropW(first, L"I9Released") == release &&
+                   GetPropW(sibling, L"I9Released") == release;
         }, "failed to release settled round");
         require(!IsWindowVisible(visual) && !screens.presentationRequested(), "release restored an old grant");
     }
@@ -872,6 +885,79 @@ void reconnect(HWND input, Displays& displays)
     RemovePropW(input, L"R4Replay");
 }
 
+// Unlike the F4 retirement replay, the first revocation here is the
+// removal of an actively rendering screen. No group stop is requested.
+void disconnectLive(HWND input, Displays& displays)
+{
+    using display_replay::Timeline;
+    const Timeline control{input};
+    const auto panel = [&] { return HWND(GetPropW(input, L"R4Panel")); };
+    const auto until = [&](auto condition, const char* reason) {
+        return waitReport(displays, false, [&](const auto& s) {
+            require(!displays.stopPending() && !s.total && !s.stopped && s.pending.empty(),
+                    "direct disconnect accidentally used group revocation");
+            return condition(s);
+        }, reason);
+    };
+    const auto solid = [&](HANDLE probe) {
+        until([&](const auto& s) { return s.ready == 1 && panel(); }, "missing solid satellite");
+        const auto current = panel();
+        require(SetPropW(current, L"R5CheckSolid", probe), "cannot probe replacement");
+        until([&](const auto& s) {
+            require(panel() == current && !GetPropW(current, L"R4LocalGrant") &&
+                    !GetPropW(current, L"R4Started") && !GetPropW(current, L"R4Surface"),
+                    "reconnected satellite inherited a grant or started rendering");
+            return s.ready == 1 && GetPropW(current, L"R5Solid") == probe;
+        }, "replacement did not confirm solid startup");
+        return current;
+    };
+    attachThird = false;
+    require(attachSecond && !GetPropW(input, L"R4Hold") && !GetPropW(input, L"R4Grant") &&
+            SetPropW(input, L"R4Replay", input) && displays.configure(), "direct disconnect setup");
+    auto active = solid(input);
+    for (UINT_PTR cycle = 1; cycle <= 10; ++cycle) {
+        const auto grant = HANDLE(2000 + cycle);
+        Process prior(active);
+        require(SetPropW(active, L"R4LocalGrant", grant), "cannot grant current satellite");
+        until([&](const auto& s) {
+            return s.ready == 1 && GetPropW(active, L"R4Started") == grant;
+        }, "direct disconnect requires an active worker");
+        const auto visual = HWND(GetPropW(active, L"R4Surface"));
+        require(visual && IsWindowVisible(visual) && panels(input) == 1 && control.holdExit(active),
+                "missing live visual before direct disconnect");
+        const auto began = GetTickCount64();
+        attachSecond = false;
+        displays.refresh(true);
+        until([&](const auto& s) {
+            return !s.ready && Timeline::closing(active) && GetPropW(active, L"R4Retired") == grant &&
+                   !GetPropW(active, L"R4Surface") && !IsWindow(visual);
+        }, "terminal signal did not retire the visible worker");
+        const auto elapsed = GetTickCount64() - began;
+        require(elapsed <= 2000 && WaitForSingleObject(prior.handle, 0) == WAIT_TIMEOUT,
+                "old surface outlived the deadline or needed process exit");
+        attachSecond = true;
+        displays.refresh(true);
+        require(!displays.poll(false).ready && panel() == active && panels(input) == 1,
+                "old satellite stayed eligible or overlapped its successor");
+        RemovePropW(input, L"R4Panel");
+        control.releaseExit();
+        prior.exited(active);
+        active = solid(grant);
+        DWORD pid{};
+        require(GetWindowThreadProcessId(active, &pid) && pid != prior.pid && panels(input) == 1,
+                "direct reconnect reused the previous process");
+        std::printf("R6 live disconnect cycle=%llu clear_ms=%llu joined=1 residual_surfaces=0 "
+                    "reconnected_solid=1 group_stops=0\n", cycle, elapsed);
+    }
+    Process last(active);
+    require(displays.configure(), "close direct disconnect group");
+    last.exited(active);
+    displays.poll(false);
+    require(!panels(input), "direct disconnect left a panel");
+    RemovePropW(input, L"R4Panel");
+    RemovePropW(input, L"R4Replay");
+}
+
 void exercise(HWND input)
 {
     const auto root = std::filesystem::current_path() / (L"displays-" + std::to_wstring(GetCurrentProcessId()));
@@ -998,6 +1084,7 @@ void exercise(HWND input)
     require(!displays.poll(true).total, "presentation release");
     reentry(input, displays);
     reconnect(input, displays);
+    disconnectLive(input, displays);
     independentStop(input);
     ownerLoss(input);
     std::filesystem::remove(root / L"Vitra");

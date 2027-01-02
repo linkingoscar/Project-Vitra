@@ -387,7 +387,11 @@ struct Panel {
             bar->notice(L"屏幕配置已隔离 · 请在主 Dock 按 F7 核对");
             return;
         }
-        if (!blocked() && !prompting && !demo && !stoppingSince && !displays.stopPending() && !editor.visible() && !finishing &&
+        // A material key on the standalone panel may follow right-click
+        // immediately. The controller keeps the new intent in Changing
+        // until the worker joins. It is not consent or a resumed grant.
+        if (!blocked() && !prompting && !demo && (!stoppingSince || (!bar && !stopOverdue)) &&
+            !displays.stopPending() && !editor.visible() && !finishing &&
             !IsIconic(input) && IsWindowVisible(input))
             host.intent(material == Material::Clear ? VG_WANT_CLEAR : VG_WANT_FROST);
     }

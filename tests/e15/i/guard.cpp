@@ -364,6 +364,25 @@ void coldRecovery(HWND bar, const fs::path& dir)
     setBits(bar, 2);
 }
 
+void replay(HWND bar, const fs::path& dir)
+{
+    for (const auto role : {L"--normal", L"--owner-crash", L"--guard-loss", L"--hang", L"--user",
+                            L"--emergency", L"--lost-record", L"--guard-lost-record", L"--preflight",
+                            L"--late-user", L"--unready", L"--lost-write", L"--partial"}) {
+        const DWORD original = !wcscmp(role, L"--normal") ? 3u : 2u;
+        setBits(bar, original);
+        run(role, !wcscmp(role, L"--owner-crash") ? 67 : 0);
+        waitFor([&] {
+            guard::Handle lease(OpenMutexW(SYNCHRONIZE, FALSE, guard::leaseName));
+            const DWORD expected = !wcscmp(role, L"--user") ? 0u :
+                                   !wcscmp(role, L"--preflight") ? (original | 1u) : original;
+            return !lease && shown(bar) && bits(bar) == expected &&
+                   workspace(bar, expected) && fs::is_empty(dir);
+        }, "guard left a hidden bar, settings, lease or journal");
+    }
+    coldRecovery(bar, dir);
+}
+
 void verify()
 {
     const auto dir = fs::temp_directory_path() / (L"VitraGuard-" + std::to_wstring(GetCurrentProcessId()) +
@@ -379,31 +398,12 @@ void verify()
     require(!fs::exists(dir) && !writes(fixture.hwnd), "empty startup provisioned a journal or changed the bar");
     require(fs::create_directory(dir), "private directory unavailable");
     run(L"--empty");
-    for (const auto role : {L"--normal", L"--owner-crash", L"--guard-loss", L"--hang", L"--user",
-                            L"--emergency", L"--lost-record", L"--guard-lost-record", L"--preflight",
-                            L"--late-user", L"--unready", L"--lost-write", L"--partial"}) {
-        const DWORD original = !wcscmp(role, L"--normal") ? 3u : 2u;
-        setBits(fixture.hwnd, original);
-        run(role, !wcscmp(role, L"--owner-crash") ? 67 : 0);
-        waitFor([&] {
-            guard::Handle lease(OpenMutexW(SYNCHRONIZE, FALSE, guard::leaseName));
-            const DWORD expected = !wcscmp(role, L"--user") ? 0u :
-                                   !wcscmp(role, L"--preflight") ? (original | 1u) : original;
-            return !lease && shown(fixture.hwnd) && bits(fixture.hwnd) == expected &&
-                   workspace(fixture.hwnd, expected) && fs::is_empty(dir);
-        }, "guard left a hidden bar, settings, lease or journal");
+    for (unsigned round = 1; round <= 10; ++round) {
+        std::printf("I9.0 R5 guard replay %u/10\n", round);
+        replay(fixture.hwnd, dir);
     }
-    for (unsigned replay = 1; replay < 10; ++replay) {
-        run(L"--owner-crash", 67);
-        waitFor([&] {
-            guard::Handle lease(OpenMutexW(SYNCHRONIZE, FALSE, guard::leaseName));
-            return !lease && shown(fixture.hwnd) && bits(fixture.hwnd) == 2 &&
-                   workspace(fixture.hwnd, 2) && fs::is_empty(dir);
-        }, "owner interruption did not leave the simulated Shell clean");
-    }
-    coldRecovery(fixture.hwnd, dir);
     require(fs::remove(dir), "fixture cleanup");
-    std::puts("I9.0 F02-5/6: safe/coexist/menu/independent recovery, corrupt and missing records, write and "
+    std::puts("I9.0 F02-5/6 x10: safe/coexist/menu/independent recovery, corrupt and missing records, write and "
               "workspace failures, retirement, Explorer replacement, nested tray, 10 owner crashes, "
               "guard restart, hang, external edit, preflight race and partial rollback passed");
 }

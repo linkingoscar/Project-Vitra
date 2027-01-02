@@ -23,7 +23,8 @@ void run()
     };
     check(load(history) == Result::Accepted, "dual screen");
     const auto old = ctx;
-    for (int fault = 0; fault < 6; ++fault) {
+    for (int step = 0; step < 10 * 6; ++step) {
+        const auto fault = (step + step / 6) % 6; // Vary the preceding topology each round.
         auto changed = history;
         auto& b = changed[1];
         switch (fault) {
@@ -71,7 +72,7 @@ void run()
               *editor.find(2) == original, "reconnect lost confirmed geometry");
     }
     check(writer.calls == 10 && writer.valid, "unexpected topology writes");
-    std::puts("R2 Displays: 6 isolation inputs, 10 disconnect/primary swap/DPI/return cycles, 10 explicit writes");
+    std::puts("R2 Displays: 6 isolation inputs x10, 10 disconnect/primary swap/DPI/return cycles, 10 explicit writes");
 }
 } // namespace
 

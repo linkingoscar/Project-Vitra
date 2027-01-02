@@ -34,6 +34,7 @@ struct Snapshot {
     std::wstring app, time, date, power, network, sound, captureStatus;
     Id audioEndpoint{}; // nonzero only for a controllable, current endpoint
     std::wstring recoveryStatus;
+    Id recoveryOperation{};
 };
 
 struct Intent {
