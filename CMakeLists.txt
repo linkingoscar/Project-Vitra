@@ -14,6 +14,19 @@ add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/W4;/utf-8;/guard:cf>"
     "$<$<COMPILE_LANGUAGE:CXX>:/permissive->")
 add_link_options(/GUARD:CF /CETCOMPAT)
 
+# Opt in only on isolated CI builds. Never reuse a diagnostic directory for
+# portable packages, Rust linkage, or the Release performance comparison.
+option(VITRA_I91_ASAN "Instrument the native synthetic test targets" OFF)
+option(VITRA_I91_ANALYZE "Analyze the ABI, session and cache boundaries" OFF)
+if(VITRA_I91_ASAN)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/fsanitize=address;/Zi>")
+    add_link_options(/INCREMENTAL:NO /DEBUG:FULL)
+elseif(VITRA_I91_ANALYZE)
+    set_property(SOURCE native/host/desktop_session.cpp native/host/host.cpp
+        native/capture/damage.cpp tests/desktop_damage.cpp tests/host_abi.cpp
+        APPEND PROPERTY COMPILE_OPTIONS /analyze /analyze:external-)
+endif()
+
 add_subdirectory(native/glass)
 
 # Header-only algorithms. Consumers decide which policies to enable.
@@ -63,7 +76,7 @@ if(CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION VERSION_GREATER_EQUAL "10.0.26100.0"
     set_source_files_properties(native/capture/monitor.cpp PROPERTIES COMPILE_DEFINITIONS VITRA_WGC_DAMAGE)
 endif()
 target_link_libraries(vitra_capture PRIVATE vitra_glass windowsapp)
-add_library(vitra_desktop STATIC native/host/desktop_session.cpp
+add_library(vitra_desktop STATIC native/host/desktop_session.cpp native/capture/damage.cpp
     native/host/desktop_chrome.cpp native/e15/g/layers.cpp)
 target_include_directories(vitra_desktop PRIVATE native/capture native)
 target_link_libraries(vitra_desktop PUBLIC vitra_scene wtsapi32 uxtheme)
@@ -192,11 +205,25 @@ if(BUILD_TESTING)
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraGlass.exe"
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraGlassSynthetic.exe")
     set_tests_properties(desktop.pixels desktop.window host.protocol PROPERTIES TIMEOUT 45)
-    add_executable(vitra_wgc_window tests/wgc_window.cpp native/capture/monitor.cpp)
+    # Link only the production region policy and its stateless dispatch.
+    # The dedicated test capture implementation rejects any foreign HWND.
+    set(window_policy "${CMAKE_BINARY_DIR}/i91_window_policy.lib")
+    add_custom_command(OUTPUT "${window_policy}"
+        COMMAND rustc --edition=2021 --crate-type=staticlib --target=x86_64-pc-windows-msvc
+            -Ctarget-feature=+crt-static -Ccontrol-flow-guard=yes -Copt-level=2
+            "${PROJECT_SOURCE_DIR}/tests/i9/window_policy.rs" -o "${window_policy}"
+        DEPENDS tests/i9/window_policy.rs crates/vitra-core/src/positioning.rs
+            crates/vitra-core/src/regions.rs crates/vitra-sys/src/damage.rs VERBATIM)
+    add_custom_target(vitra_window_policy DEPENDS "${window_policy}")
+    add_executable(vitra_wgc_window tests/wgc_window.cpp native/capture/monitor.cpp native/capture/damage.cpp)
+    add_dependencies(vitra_wgc_window vitra_window_policy)
     target_compile_definitions(vitra_wgc_window PRIVATE VITRA_WGC_TEST_WINDOW)
     target_include_directories(vitra_wgc_window PRIVATE native/capture native/host abi)
-    target_link_libraries(vitra_wgc_window PRIVATE vitra_glass windowsapp d3d11 user32 gdi32 ole32)
+    target_link_libraries(vitra_wgc_window PRIVATE vitra_glass windowsapp d3d11 user32 gdi32 ole32
+        "${window_policy}" advapi32 bcrypt ntdll userenv ws2_32 shell32 dwmapi)
     add_test(NAME desktop.wgc_window COMMAND vitra_wgc_window)
+    add_test(NAME i9.p.wgc COMMAND vitra_wgc_window --multi)
+    set_tests_properties(i9.p.wgc PROPERTIES LABELS "i9;i9.p" RUN_SERIAL TRUE TIMEOUT 65)
     add_executable(vitra_material_window tests/material_window.cpp)
     target_link_libraries(vitra_material_window PRIVATE vitra_scene comctl32)
     add_test(NAME material.window COMMAND vitra_material_window

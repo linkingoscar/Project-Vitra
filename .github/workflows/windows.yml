@@ -6,9 +6,17 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      force_repeat:
+        description: "Exercise both full paired groups including fresh A/A"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+env:
+  BASE_REVISION: 7ff0ddccf73fed7b05b62edd2d68788d2696ffbb
 
 concurrency:
   group: glass-${{ github.ref }}
@@ -37,7 +45,7 @@ jobs:
             Write-Host "WGC process $attempt exit=$LASTEXITCODE"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          ctest --test-dir build -C Release -R '^desktop[.]wgc_window$' --verbose --no-tests=error --output-junit "$PWD/build/wgc.xml"
+          ctest --test-dir build -C Release -R '^(desktop[.]wgc_window|i9[.]p[.]wgc)$' --verbose --no-tests=error --output-junit "$PWD/build/wgc.xml"
       - name: Check I9 WGC repetitions and CTest receipt
         if: always()
         run: python -B -X utf8 tests/i9/registry.py wgc
@@ -46,7 +54,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Vitra-I9-wgc
-          path: build/i9-wgc.json
+          path: |
+            build/i9-wgc.json
+            build/i91-wgc.csv
           retention-days: 14
           if-no-files-found: error
       - name: Report WGC test crash location
@@ -114,11 +124,37 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item "build/synthetic/$target/release/VitraGlass.exe" build/Release/VitraGlassSynthetic.exe
           Copy-Item "build/synthetic/$target/release/VitraDock.exe" build/Release/VitraDockSynthetic.exe
+          foreach ($marker in 'VitraGuardFixtureBar','TestI91Ready','VITRA_GUARD_TEMP','TestI91RejectTrayVersion','TestI91DenyWidget') {
+            $needle = [Text.Encoding]::Latin1.GetString([Text.Encoding]::Unicode.GetBytes($marker))
+            foreach ($app in 'VitraDock','VitraGlass','VitraDockSynthetic') {
+              $image = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("build/Release/$app.exe"))
+              if ($image.Contains($needle) -ne ($app -eq 'VitraDockSynthetic')) { throw "Guard isolation failed for $app" }
+            }
+          }
       - name: Verify synthetic frames and window behavior without desktop capture
         run: |
           ctest --test-dir build -C Release --show-only=json-v1 > build/discovered.json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ctest --test-dir build -C Release --verbose --no-tests=error --output-junit "$PWD/build/checks.xml"
+      - name: Preserve controlled visual sequences separately from performance
+        if: always() && hashFiles('Project-Vitra/build/i9-visual/frames.csv') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Vitra-I91-visual
+          path: Project-Vitra/build/i9-visual/
+          retention-days: 14
+          if-no-files-found: error
+      - name: Save measured stages, process tree and resource receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Vitra-I91-observe
+          path: |
+            Project-Vitra/build/i91-observe/*.csv
+            Project-Vitra/build/i91-observe/*.json
+            Project-Vitra/build/i91-wgc.csv
+          retention-days: 14
+          if-no-files-found: error
       - name: Check E15 coverage and report executed scenarios
         if: success() || (failure() && hashFiles('Project-Vitra/build/checks.xml') != '')
         run: |
@@ -313,17 +349,135 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  diagnostics:
+    name: I9 / ${{ matrix.mode }}
+    runs-on: windows-2022
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [ASAN, ANALYZE]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Compile a separate native host, cache and ABI test set
+        shell: pwsh
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          cmake -S . -B diagnostic -A x64 -DBUILD_TESTING=ON "-DVITRA_I91_$env:MODE=ON"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build diagnostic --config Release --target vitra_host_tests vitra_desktop_damage --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $projects = 'vitra_host','vitra_desktop','vitra_desktop_damage','vitra_host_tests'
+          foreach ($name in $projects) {
+            $project = Get-Content -LiteralPath "diagnostic/$name.vcxproj" -Raw
+            if ($env:MODE -eq 'ASAN' -and $project -notmatch 'fsanitize=address|EnableASAN>true') { throw "Missing ASan on $name" }
+            if ($env:MODE -eq 'ANALYZE') {
+              $logs = Get-ChildItem "diagnostic/$name.dir/Release" -Recurse -Filter 'CL.command.*.tlog'
+              $commands = ($logs | ForEach-Object { Get-Content $_.FullName -Encoding Unicode -Raw }) -join "`n"
+              if ($commands -notmatch '(?i)[/-]analyze(\s|$)') { throw "No analysis on $name" }
+              Write-Host "Verified /analyze command for $name"
+            }
+          }
+      - name: Exercise cancellation, buffers, window destruction and LastFrame
+        if: matrix.mode == 'ASAN'
+        shell: pwsh
+        run: |
+          $locator = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $rt = Get-ChildItem "$vs/VC/Tools/MSVC/*/bin/Hostx64/x64/clang_rt.asan_dynamic-x86_64.dll" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$rt) { throw 'MSVC AddressSanitizer runtime unavailable' }
+          $env:PATH = "$($rt.DirectoryName);$env:PATH"
+          ctest --test-dir diagnostic -C Release -R '^(host[.]protocol|desktop[.]damage)$' --no-tests=error --verbose --timeout 100
+
+  graphics-debug:
+    name: I9 / WARP debug
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check debug queues and compare live objects with the clean fixture
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 -DBUILD_TESTING=ON -DVITRA_I91_DEBUG=ON
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target vitra_i9_debug --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./build/tests/i9/debug/Release/vitra_i9_debug.exe
+          if ($LASTEXITCODE -eq 77) { throw 'Required D3D11 or DXGI debug layer missing on this runner' }
+          exit $LASTEXITCODE
+
+  paired:
+    name: I9 / paired Release
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: baseline
+          ref: ${{ env.BASE_REVISION }}
+          persist-credentials: false
+      - name: Build clean x64 matrices and run serial AA then AB BA AB
+        shell: pwsh
+        env:
+          FORCE_REPEAT: ${{ inputs.force_repeat }}
+        run: |
+          $options = @()
+          if ($env:FORCE_REPEAT -eq 'true') { $options += '--pilot' }
+          python -B -X utf8 candidate/tests/e15/p/pairs.py --base baseline --candidate candidate --base-sha $env:BASE_REVISION @options
+      - name: Publish validated samples and version identities
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Vitra-I91-paired
+          path: |
+            paired/summary.json
+            paired/comparison.md
+            paired/*-?-?.csv
+            paired/*-??-?.csv
+          retention-days: 14
+          if-no-files-found: error
+
   acceptance:
     name: I9 / required suites
-    needs: [wgc, offscreen]
+    needs: [wgc, offscreen, paired, diagnostics, graphics-debug]
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 5
     steps:
-      - name: Require both independent Windows results for this revision
+      - name: Require all independent Windows results for this revision
         env:
           WGC: ${{ needs.wgc.result }}
           OFFSCREEN: ${{ needs.offscreen.result }}
+          PAIRED: ${{ needs.paired.result }}
+          DIAGNOSTICS: ${{ needs.diagnostics.result }}
+          GRAPHICS: ${{ needs.graphics-debug.result }}
         run: |
           echo "$GITHUB_SHA WGC=$WGC offscreen=$OFFSCREEN"
-          test "$WGC" = success && test "$OFFSCREEN" = success
+          echo "paired=$PAIRED diagnostics=$DIAGNOSTICS"
+          test "$WGC" = success && test "$OFFSCREEN" = success && test "$PAIRED" = success && test "$DIAGNOSTICS" = success && test "$GRAPHICS" = success
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Retrieve the actual published matrix archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --name Vitra-I91-paired --dir paired
+      - name: Recompute every measurement and decision for this run
+        env:
+          FORCE_REPEAT: ${{ inputs.force_repeat }}
+        run: |
+          options=()
+          if [[ "$FORCE_REPEAT" == true ]]; then options+=(--pilot); fi
+          python3 -B -X utf8 tests/e15/p/pairs.py --replay paired --base-sha "$BASE_REVISION" "${options[@]}"

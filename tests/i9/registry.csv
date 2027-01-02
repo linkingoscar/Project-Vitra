@@ -81,6 +81,16 @@ offscreen,windows-2022,default,ctest,1,run,I9.0-01,P,C10+7.4,i9.p.registry
 offscreen,windows-2022,default,ctest,1,run,I9.0-02,R,C09+F02-1+R1,i9.r.stop
 offscreen,windows-2022,default,rust,1,ok,I9.0-02,R,C09+R1,protection_interleavings
 offscreen,windows-2022,default,ctest,1,run,I9.0-02,R,C09+R1,i9.r.replay
+offscreen,windows-2022,default,ctest,1,run,I9.1-03P,P,C10,i9.p.pairs
+offscreen,windows-2022,default,ctest,1,run,I9.1-03P,P,C10+R4,i9.p.wgc
+offscreen,windows-2022,default,ctest,1,run,I9.1-03P,P,C10+LG01+LG08,i9.p.visual
+offscreen,windows-2022,default,ctest,1,run,I9.1-03P,P,C10+R3,i9.p.stages
+offscreen,windows-2022,default,ctest,1,run,I9.1-03P,P,C10+R6,i9.p.tree
+offscreen,windows-2022,default,ctest,1,run,I9.1-03P,P,C10,i9.p.evidence
+offscreen,windows-2022,default,ctest,1,run,I9.1-03R,R,C12+C13+R5,i9.r.recovery
+offscreen,windows-2022,default,rust,1,ok,I9.1-03R,R,C13+R8,desktop_store::tests::i91_v1_roundtrip_across_rollback
+offscreen,windows-2022,default,rust,1,ok,I9.1-03R,R,C13+R8,desktop_store::tests::i91_rejects_unknown_and_interrupted_writes
+wgc,windows-2025,default,ctest,1,run,I9.1-03P,P,C10+R4,i9.p.wgc
 offscreen,windows-2022,default,repeat,4,run,I8,I,R7,dock.window
 offscreen,windows-2022,default,repeat,4,run,I8,I,R7,dock.repair
 offscreen,windows-2022,default,repeat,4,run,I8,I,R7,dock.grid

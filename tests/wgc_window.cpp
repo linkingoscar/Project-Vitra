@@ -2,6 +2,10 @@
 #include "last_frame.h"
 #include "monitor.h"
 #include "session_signal.h"
+#include "i9/window_plan.h"
+#include <dwmapi.h>
+#include <chrono>
+#include <fstream>
 
 #include "material_apartment.h"
 #include "desktop_apartment.h"
@@ -11,6 +15,7 @@
 
 namespace {
 constexpr int width = 320, height = 180;
+HWND extra{};
 
 // The hosted runner may not write a Windows Error Reporting event. Record
 // module offsets only, then let the OS terminate the failing test normally.
@@ -78,17 +83,43 @@ void checkLateCallbacks()
 
 LRESULT CALLBACK paint(HWND hwnd, UINT message, WPARAM w, LPARAM l)
 {
-    static COLORREF color = RGB(255, 0, 0);
+    const auto state = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (message == WM_APP+1 && extra) {
+        ShowWindow(extra, SW_SHOWMINNOACTIVE);
+        ShowWindow(extra, SW_RESTORE);
+        if (!SetWindowPos(extra, hwnd, 45, 60, 384, 216, SWP_NOACTIVATE)) return 0;
+        InvalidateRect(extra, nullptr, FALSE);
+        UpdateWindow(extra);
+        return !IsIconic(extra) && SUCCEEDED(DwmFlush());
+    }
     if (message == WM_APP) {
-        color = RGB(0, 0, 255);
-        InvalidateRect(hwnd, nullptr, FALSE);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, LONG_PTR(w));
+        // Keep the historical full-window transition. In the multi-window
+        // workload move text and then change only the central color block.
+        RECT block{};
+        GetClientRect(hwnd, &block);
+        const auto cx = block.right/2, cy = block.bottom/2;
+        const RECT text{0, 0, 180, 44}, center{cx-24, cy-24, cx+24, cy+24};
+        InvalidateRect(hwnd, w <= 1 ? nullptr : (w & 1) ? &center : &text, FALSE);
+        UpdateWindow(hwnd);
         return 0;
     }
     if (message == WM_PAINT) {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hwnd, &ps);
-        SetDCBrushColor(dc, color);
+        SetDCBrushColor(dc, state == 1 ? RGB(0, 0, 255) : RGB(255, 0, 0));
         FillRect(dc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        if (state > 1) {
+            TextOutW(dc, int(state & ~1)*4, 8, L"Vitra 03P", 9);
+            if (state & 1) {
+                RECT bounds{};
+                GetClientRect(hwnd, &bounds);
+                const auto cx = bounds.right/2, cy = bounds.bottom/2;
+                const RECT block{cx-24, cy-24, cx+24, cy+24};
+                SetDCBrushColor(dc, RGB(0, 0, 255));
+                FillRect(dc, &block, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            }
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -99,8 +130,11 @@ LRESULT CALLBACK paint(HWND hwnd, UINT message, WPARAM w, LPARAM l)
     return DefWindowProcW(hwnd, message, w, l);
 }
 
-void capture(HWND owned, HANDLE cancel)
+void capture(HWND owned, HANDLE cancel, int w, int h, std::ostream* samples)
 {
+    const bool multi = samples != nullptr;
+    using Clock = std::chrono::steady_clock;
+    using Micros = std::chrono::duration<double, std::micro>;
     std::puts("WGC creating GPU and readback texture");
     auto gpu = atrium::Gpu::ForMonitor(MonitorFromWindow(owned, MONITOR_DEFAULTTONEAREST));
     const D3D11_TEXTURE2D_DESC desc{1, 1, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
@@ -109,8 +143,12 @@ void capture(HWND owned, HANDLE cancel)
     winrt::check_hresult(gpu.device->CreateTexture2D(&desc, nullptr, pixel.put()));
 
     std::puts("WGC creating session for test window");
-    vitra::MonitorCapture source(gpu, owned, width, height, cancel);
-    vitra::LastFrame cache;
+    if (multi) window_plan::fixtures(gpu);
+    vitra::MonitorCapture source(gpu, owned, w, h, cancel);
+    vitra::LastFrame cache, full;
+    const VgArea frameArea{0, 0, w, h};
+    const auto started = Clock::now();
+    ULONGLONG lastComplete{};
     const HANDLE signals[]{cancel, source.event()};
     const ULONGLONG until = GetTickCount64() + 12000;
     bool blue = false;
@@ -122,6 +160,11 @@ void capture(HWND owned, HANDLE cancel)
         if (signaled == WAIT_FAILED) winrt::throw_last_error();
         if (signaled != WAIT_OBJECT_0 + 1) throw winrt::hresult_error(E_ABORT);
         bool coversCenter = false;
+        vitra::CopyResult update{};
+        VgCopyPlan plan{};
+        double copyUs{};
+        unsigned count{};
+        const auto notified = Clock::now();
         if (!source.take([&](ID3D11Texture2D* frame, const VgDamage& damage) {
             ++frames;
             if (damage.count) ++reports;
@@ -129,15 +172,43 @@ void capture(HWND owned, HANDLE cancel)
             coversCenter = !damage.count;
             for (uint32_t i = 0; i < damage.count; ++i) {
                 const auto& r = damage.areas[i];
-                coversCenter |= r.x <= width / 2 && r.y <= height / 2 &&
-                                int64_t(r.x) + r.width > width / 2 && int64_t(r.y) + r.height > height / 2;
+                coversCenter |= r.x <= w / 2 && r.y <= h / 2 &&
+                                int64_t(r.x) + r.width > w / 2 && int64_t(r.y) + r.height > h / 2;
             }
-            cache.copy(gpu, frame);
+            const auto now = GetTickCount64();
+            count = damage.count;
+            plan = vitra::framePlan(cache.get() != nullptr, now-lastComplete,
+                                    frameArea, frameArea, frameArea, damage);
+            if (!plan.valid) lastComplete = now;
+            const auto start = Clock::now();
+            update = cache.copy(gpu, frame, {}, plan);
+            copyUs = Micros(Clock::now()-start).count();
+            full.copy(gpu, frame);
             return true;
         })) continue;
+        const auto timing = source.sample();
+        const auto ready = Clock::now();
+        winrt::check_bool(window_plan::read(gpu, cache.get()) == window_plan::read(gpu, full.get()));
+        if (samples) {
+            const char* reason = frames == 1 ? "seed" : !timing.enabled ? "disabled" :
+                timing.arrivals != 1 ? "coalesced-or-missed" : !count ? "no-usable-report" :
+                !plan.valid ? "refresh-or-invalid" : update.pixels < uint64_t(w)*h ? "partial" : "full-area";
+            *samples << w << ',' << h << ',' << frames << ',' << timing.sdk << ',' << timing.enabled
+                     << ',' << timing.arrivals << ',' << count << ',' << plan.valid << ',' << reason
+                     << ',' << update.pixels*4 << ',' << update.redraw << ',' << timing.acquireUs
+                     << ',' << copyUs << ',' << timing.flushUs << ',' << timing.releaseUs << ','
+                     << Micros(ready-started).count() << ',' << Micros(ready-notified).count() << ",1\n";
+        }
+        std::printf("I91-WGC size=%dx%d frame=%u sdk=%d enabled=%d arrivals=%u regions=%u "
+                    "valid=%u incremental=%d bytes=%llu redraw=%d acquire_us=%.2f copy_us=%.2f "
+                    "flush_us=%.2f release_us=%.2f elapsed_us=%.2f take_us=%.2f parity=1\n",
+                    w, h, frames, int(timing.sdk), int(timing.enabled), timing.arrivals, count, plan.valid,
+                    int(update.pixels < uint64_t(w)*h), update.pixels*4, int(update.redraw),
+                    timing.acquireUs, copyUs, timing.flushUs, timing.releaseUs,
+                    Micros(ready-started).count(), Micros(ready-notified).count());
 
         // Read one pixel from the owned snapshot after the WGC frame has closed.
-        constexpr D3D11_BOX center{width / 2, height / 2, 0, width / 2 + 1, height / 2 + 1, 1};
+        const D3D11_BOX center{UINT(w/2), UINT(h/2), 0, UINT(w/2 + 1), UINT(h/2 + 1), 1};
         gpu.context->CopySubresourceRegion(pixel.get(), 0, 0, 0, 0, cache.get(), 0, &center);
         D3D11_MAPPED_SUBRESOURCE map{};
         winrt::check_hresult(gpu.context->Map(pixel.get(), 0, D3D11_MAP_READ, 0, &map));
@@ -153,15 +224,22 @@ void capture(HWND owned, HANDLE cancel)
         }
         std::puts("WGC red verified, requesting blue");
         blue = true;
-        winrt::check_bool(PostMessageW(owned, WM_APP, 0, 0));
+        if (multi) {
+            for (int i = 2; i <= 12; i += 2)
+                winrt::check_bool(PostMessageW(owned, WM_APP, i, 0));
+        }
+        winrt::check_bool(PostMessageW(owned, WM_APP, multi ? 13 : 1, 0));
     }
     std::printf("WGC timeout waiting for %s, frames=%u reports=%u\n", blue ? "blue" : "red", frames, reports);
     throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
 }
 } // namespace
 
-int main() try
+int main(int argc, char** argv) try
 {
+    const bool multi = argc == 2 && std::strcmp(argv[1], "--multi") == 0;
+    if (argc != 1 && !multi) return 2;
+    i91_register_window_policy();
     // CTest redirects stdout. Keep the final completed stage even if a
     // driver or provider terminates the process before normal CRT cleanup.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -184,13 +262,37 @@ int main() try
     if (!owned) return failure("CreateWindowExW");
     ShowWindow(owned, SW_SHOWNORMAL);
     UpdateWindow(owned);
+    if (multi) {
+        extra = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"Vitra pattern", WS_POPUP,
+            40, 40, width, height, nullptr, nullptr, wc.hInstance, nullptr);
+        if (!extra) return failure("Create second pattern");
+        ShowWindow(extra, SW_SHOWNOACTIVATE);
+        UpdateWindow(extra);
+    }
     int result = 1;
     std::thread worker([&] {
         std::printf("WGC capture thread %lu\n", GetCurrentThreadId());
         try {
             vitra::MaterialApartment apartment;
             checkLateCallbacks();
-            capture(owned, cancel.get());
+            std::ofstream samples;
+            if (multi) {
+                samples.exceptions(std::ios::failbit | std::ios::badbit);
+                samples.open("i91-wgc.csv");
+                samples << "width,height,frame,sdk,enabled,arrivals,regions,valid,reason,bytes,redraw,"
+                           "acquire_us,copy_us,flush_us,release_us,elapsed_us,take_us,parity\n";
+            }
+            capture(owned, cancel.get(), width, height, multi ? &samples : nullptr);
+            if (multi) {
+                // First source partly covered by the second. Reverse their order
+                // and recreate at a new size, never switching to monitor capture.
+                DWORD_PTR resized{};
+                winrt::check_bool(SendMessageTimeoutW(owned, WM_APP+1, 0, 0,
+                    SMTO_ABORTIFHUNG, 2000, &resized) && resized);
+                capture(extra, cancel.get(), 384, 216, &samples);
+                samples.close();
+                std::puts("WGC second window rebuilt and verified");
+            }
             std::puts("WGC capture resources released");
             result = 0;
         } catch (const winrt::hresult_error& error) {
@@ -208,6 +310,7 @@ int main() try
     std::puts("WGC test window message loop finished");
     SetEvent(cancel.get());
     worker.join();
+    if (extra && !DestroyWindow(extra)) return failure("destroy second pattern");
     std::puts("WGC worker joined");
     if (!DestroyWindow(owned)) return failure("DestroyWindow");
     std::puts("WGC test window destroyed");

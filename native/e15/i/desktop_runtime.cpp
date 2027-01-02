@@ -1,5 +1,8 @@
 #include "desktop_runtime.h"
 #include "shell_manager.h"
+#ifdef VITRA_GUARD_FIXTURE
+#include "guard_runtime.h"
+#endif
 #include "widgets.h"
 #include "quick_settings.h"
 #include "../u/experience.h"
@@ -113,6 +116,16 @@ struct DesktopRuntime::Impl {
         changed(); // A missed wake is covered by the normal state check.
     }
     bool enterPresentation() { return displays.requestPresentation(); }
+    bool shellEnabled() const
+    {
+#ifdef VITRA_GUARD_FIXTURE
+        // Only the separately linked fixture entry can bind the simulated
+        // taskbar. Quick settings and other production ports stay disabled.
+        return guard::plan != nullptr;
+#else
+        return production;
+#endif
+    }
     void defer(Action action, Context ctx, uint64_t id = 0)
     {
         after = Deferred{action, ctx, id};
@@ -227,7 +240,10 @@ struct DesktopRuntime::Impl {
 
     void showRecovery()
     {
-        recoveryStatus = recovery.relinquished() ? L"已让出控制，保留系统更改" : L"已恢复 Windows 任务栏";
+        if (recovery.relinquished()) recoveryStatus = L"已让出控制，保留系统更改";
+        else if (recovery.journal == i9::RecoveryJournal::Missing)
+            recoveryStatus = L"无待恢复项，保留当前设置";
+        else recoveryStatus = L"已恢复 Windows 任务栏";
         if (recovery.preference != i9::PreferenceWrite::Saved)
             recoveryStatus += L" · 共存偏好未保存";
         changed();
@@ -242,7 +258,7 @@ struct DesktopRuntime::Impl {
             changed();
             return sent ? Result::Accepted : Result::Failed;
         }
-        if (!production) return Result::Blocked;
+        if (!shellEnabled()) return Result::Blocked;
         if (requested == ShellMode::Coexist) {
             // Restore first, even with an invalid profile. A hub request
             // before the first tick must also disarm startup takeover.
@@ -288,7 +304,7 @@ struct DesktopRuntime::Impl {
     bool revealTray()
     {
         if (!primary) return displays.requestHub(dock::Displays::Hub::Tray);
-        if (!production || (!shell.status().guarded && shell.status().effective == ShellMode::Coexist))
+        if (!shellEnabled() || (!shell.status().guarded && shell.status().effective == ShellMode::Coexist))
             return true;
         if (!trayHeld && !shell.reveal(trayToken)) return false;
         trayHeld = true;
@@ -379,7 +395,25 @@ struct DesktopRuntime::Impl {
     bool create()
     {
         u::Routes routes;
-        routes.route = [this](u::Intent intent) { return route(intent); };
+        routes.route = [this](u::Intent intent) {
+            const auto result = route(intent);
+#ifdef VITRA_GUARD_FIXTURE
+            const auto& c = intent.command;
+            if (shellEnabled() && (c.action == Action::RestoreWindows ||
+                                  c.action == Action::SelectFusion || c.action == Action::SelectImmersive)) {
+                SetPropW(owner, L"TestI91Action", HANDLE(UINT_PTR(c.action)));
+                SetPropW(owner, L"TestI91Screen", HANDLE(c.context.screen));
+                SetPropW(owner, L"TestI91Topology", HANDLE(c.context.topology));
+                SetPropW(owner, L"TestI91Revision", HANDLE(c.context.revision + 1));
+                SetPropW(owner, L"TestI91Result", HANDLE(UINT_PTR(result)));
+                SetPropW(owner, L"TestI91Lease", HANDLE(recovery.lease));
+                SetPropW(owner, L"TestI91Failure", HANDLE(UINT_PTR(recovery.failure) + 1));
+                SetPropW(owner, L"TestI91Preference", HANDLE(UINT_PTR(recovery.preference) + 1));
+                SetPropW(owner, L"TestI91Request", HANDLE(c.request));
+            }
+#endif
+            return result;
+        };
         routes.release = [this](Command c) { shell.release(c.request); };
         routes.shortcut = [this](u::Shortcut what, Context ctx, uint64_t id) {
             if (!production || !current(ctx) || ctx != here) return Result::Blocked;
@@ -387,7 +421,7 @@ struct DesktopRuntime::Impl {
             changed();
             return result;
         };
-        routes.shellAvailable = production && primary;
+        routes.shellAvailable = shellEnabled() && primary;
         routes.dockMoveAvailable = true;
         routes.preview = [this](Context ctx, uint64_t id) -> std::optional<Placement> {
             r::Editor scratch({});
@@ -400,6 +434,7 @@ struct DesktopRuntime::Impl {
         SetWindowDisplayAffinity(ui.panel(), WDA_EXCLUDEFROMCAPTURE);
         WidgetRoutes callbacks;
         callbacks.stopCapture = [this] { enterPresentation(); };
+        callbacks.exclusionFailed = [this] { stopCapture(); };
         callbacks.timeChanged = [this] { changed(); };
         callbacks.pin = [this] { defer(Action::AddCalendar, here); };
         callbacks.hide = [this](uint64_t id) { defer(Action::Update, here, id); };
@@ -535,7 +570,7 @@ struct DesktopRuntime::Impl {
         u::Snapshot state;
         const bool visible = top(here.screen);
         auto status = shell.status();
-        if (!production)
+        if (!shellEnabled())
             status = {ShellMode::Coexist, ShellMode::Coexist, ShellIssue::None};
         else if (!primary)
             status = {ShellMode(store.mode), ShellMode::Unknown, ShellIssue::UnknownOwner};
@@ -555,7 +590,7 @@ struct DesktopRuntime::Impl {
         state.work = work;
         state.dpi = dpi;
         state.system = status;
-        if (production && primary && !store.safe && store.mode) state.system.preference = ShellMode(store.mode);
+        if (shellEnabled() && primary && !store.safe && store.mode) state.system.preference = ShellMode(store.mode);
         state.recoveryStatus = recoveryStatus;
         state.recoveryOperation = recovery.operation;
         state.fresh = fresh && firstScreen == here.screen;
@@ -647,7 +682,7 @@ struct DesktopRuntime::Impl {
         // session. A lock, loss of route or unready surface still disarms it.
         if (!suspended) desktopReady = current(here) && controlsReady;
         if (!primary) displays.desktopEdge(eligible(fullscreen) ? std::optional{edge} : std::nullopt);
-        if (primary && production) {
+        if (primary && shellEnabled()) {
             if (auto intent = displays.takeHub()) {
                 if (*intent == dock::Displays::Hub::Restore) mode(ShellMode::Coexist);
                 else if (!suspended && !demo) dispatch({Action::RevealTaskbar, here});
@@ -657,6 +692,14 @@ struct DesktopRuntime::Impl {
                 started = true;
                 shell.start(owner, ShellMode(store.mode), ready);
             } else shell.tick(ready);
+#ifdef VITRA_GUARD_FIXTURE
+            if ((GetPropW(owner, L"TestI91Ready") != nullptr) != ready) {
+                const auto receipt = shell.recovery();
+                SetPropW(owner, L"TestI91YieldedLease", HANDLE(receipt.relinquished() ? receipt.lease : 0));
+                if (ready) SetPropW(owner, L"TestI91Ready", owner);
+                else RemovePropW(owner, L"TestI91Ready");
+            }
+#endif
             // The independent command can settle a retained lease after
             // an earlier menu attempt failed. Drop its stale warning only
             // for a verified result from the same transaction.

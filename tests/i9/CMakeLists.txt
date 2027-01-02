@@ -9,3 +9,10 @@ set_tests_properties(i9.r.stop PROPERTIES LABELS "i9;i9.r" RUN_SERIAL TRUE TIMEO
 vitra_register_test(i9 r replay replay.cpp)
 target_link_libraries(vitra_i9_r_replay PRIVATE vitra_host vitra_synthetic)
 set_tests_properties(i9.r.replay PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>")
+add_test(NAME i9.p.pairs COMMAND Python3::Interpreter -B -X utf8
+    "${PROJECT_SOURCE_DIR}/tests/e15/p/test_pairs.py")
+set_tests_properties(i9.p.pairs PROPERTIES LABELS "i9;i9.p" TIMEOUT 30)
+add_subdirectory(p/visual)
+add_subdirectory(p)
+add_subdirectory(r)
+add_subdirectory(debug)

@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from registry import audit, registry, rust_case
+from registry import audit, registry, rust_case, HOST_CASES
 
 
 class RegistryTests(unittest.TestCase):
@@ -21,6 +21,20 @@ class RegistryTests(unittest.TestCase):
         for i in range(1, 5):
             self.junit(f"repeat-{i}", self.cases["offscreen", "repeat"])
         self.cargo()
+        self.write("i91-wgc.csv", "width,height,frame,bytes,redraw,regions,parity,acquire_us,"
+                   "copy_us,flush_us,release_us,take_us,elapsed_us\n" + "".join(
+                       f"{w},{h},{i},{w*h*4},1,0,1,2,1,1,1,6,2000\n"
+                       for w, h in [(320, 180), (384, 216)] for i in (1, 2)))
+
+    def test_capture_receipt_requires_both_windows_and_proven_partial_copies(self):
+        path = self.root / "i91-wgc.csv"
+        content = path.read_text()
+        for invalid in ("", content.replace("320,180,2,230400", "320,180,2,128"),
+                        content.replace("384,216,2", "384,216,3")):
+            self.write("i91-wgc.csv", invalid)
+            self.assertTrue(any(e.startswith("capture:") for e in self.errors()))
+        path.unlink()
+        self.assertTrue(any(e.startswith("capture:") for e in self.errors()))
 
     def write(self, name, data):
         (self.root / name).write_text(data, encoding="utf-8")
@@ -49,7 +63,7 @@ class RegistryTests(unittest.TestCase):
     def test_no_empty_line_or_duplicate_in_registry(self):
         path = Path(__file__).with_name("registry.csv")
         lines = path.read_text(encoding="utf-8").splitlines()
-        for bad in (lines + [lines[-1]], [line for line in lines if not line.endswith(",i9.p.registry")]):
+        for bad in (lines + [lines[-1]], [line for line in lines if ",i9.p." not in line]):
             self.write("bad.csv", "\n".join(bad))
             with self.assertRaises(ValueError):
                 registry(self.root / "bad.csv")
@@ -64,9 +78,11 @@ class RegistryTests(unittest.TestCase):
         self.assertIn("repeat-4: missing dock.window", errors)
 
     def test_libtest_ignored_duplicate_and_doctests(self):
-        self.assertEqual(rust_case(r"test src\lib.rs - Host (line 43) - compile fail ... ok")["id"],
+        send, sync = HOST_CASES
+        self.assertEqual(rust_case(rf"test src\lib.rs - Host (line {send}) - compile fail ... ok")["id"],
                          "Host::not_send")
-        self.assertEqual(rust_case("test src/lib.rs - Host (line 47) ... ok")["id"], "Host::not_sync")
+        self.assertEqual(rust_case(f"test src/lib.rs - Host (line {sync}) ... ok")["id"], "Host::not_sync")
+        self.assertEqual(rust_case("test src/lib.rs - Host (line 0) ... ok")["id"], "Host::unknown")
         name = self.rust[0]["id"]
         self.rust[0] = rust_case(f"test {name} ... ignored, unavailable")
         self.rust[-1] = self.rust[0]
@@ -78,7 +94,7 @@ class RegistryTests(unittest.TestCase):
     def test_wgc_exit_and_junit_are_separate(self):
         rows = [{"id": f"wgc-{i}", "exit": 0, "seconds": 1} for i in range(1, 13)]
         self.write("i9-times.jsonl", "\n".join(map(json.dumps, rows)))
-        self.junit("wgc", ["desktop.wgc_window"])
+        self.junit("wgc", self.cases["wgc", "ctest"])
         self.assertEqual(self.errors("wgc"), [])
         rows[0]["exit"] = 77
         rows[-1] = rows[1]

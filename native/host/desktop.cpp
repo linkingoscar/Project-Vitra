@@ -49,7 +49,11 @@ LRESULT CALLBACK visualProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 {
     if (msg == WM_NCHITTEST) return HTTRANSPARENT;
     if (msg == WM_PAINT) {
-        ValidateRect(hwnd, nullptr);
+        // DComp supplies the pixels. Consume the entire paint request even
+        // when this display is still solid and has never shown its surface.
+        PAINTSTRUCT ps{};
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
         return 0;
     }
     if (msg == WM_ERASEBKGND) return 1;
@@ -211,8 +215,11 @@ struct Panel {
                 return false;
             }
         }
-        if (visual && !SetWindowPos(visual, nullptr, r.left + screen.left, r.top + screen.top, width(r), height(r), flags))
-            return false;
+        if (visual) {
+            const auto surfaceFlags = IsWindowVisible(visual) ? flags : flags | SWP_NOREDRAW;
+            if (!SetWindowPos(visual, nullptr, r.left + screen.left, r.top + screen.top,
+                              width(r), height(r), surfaceFlags)) return false;
+        }
         if (bar && IsWindowVisible(input) && !blocked() && !bar->show()) return false;
         if (session && !session->cancelled()) session->submit(renderView());
         if (!live && resized) InvalidateRect(input, nullptr, FALSE);

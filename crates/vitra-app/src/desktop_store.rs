@@ -367,4 +367,110 @@ mod tests {
         assert_eq!(store.commit(&mut value).unwrap(), 1);
         assert_eq!(root.store(false).load().unwrap(), value);
     }
+
+    // Frozen v1 wire sample independent of the current Layout serializer.
+    // Protect locally in the scratch profile, never check in a user's DPAPI blob.
+    fn legacy() -> serde_json::Value {
+        serde_json::json!({
+            "version": 1, "revision": 11, "mode": 2,
+            "items": [{
+                "id": 27, "screen": 9, "x": 1.25, "y": 2.5, "width": 230.25,
+                "height": 81.75, "kind": 2, "style": 0, "locked": 0, "visible": 1
+            }]
+        })
+    }
+
+    fn seal(value: &serde_json::Value) -> Vec<u8> {
+        dock_storage::protect(&serde_json::to_vec(value).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn i91_v1_roundtrip_across_rollback() {
+        let root = Scratch::new("i91-rollback");
+        let file = root.0.join(FILE);
+        let backup = root.0.join(BACKUP);
+        let mut wire = legacy();
+        let old = seal(&wire);
+        fs::write(&file, &old).unwrap();
+        let mut current = root.store(false);
+        let mut snapshot = current.load().unwrap();
+        assert_eq!((snapshot.revision, snapshot.fresh, snapshot.safe), (11, 0, 0));
+        snapshot.items[0].locked = 1;
+        assert_eq!(current.commit(&mut snapshot).unwrap(), 1);
+        assert_eq!(fs::read(&backup).unwrap(), old);
+
+        // Compare the entire projected payload, including the absence of
+        // consent, startup flags, tokens or new fields the old reader rejects.
+        wire["revision"] = 12.into();
+        wire["items"][0]["locked"] = 1.into();
+        let saved = fs::read(&file).unwrap();
+        let json = dock_storage::unprotect(&saved).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&json).unwrap(), wire);
+
+        // An older editor writes a newer revision while the modern editor
+        // still has a draft. It must win, including after the next restart.
+        wire["revision"] = 13.into();
+        wire["mode"] = 1.into();
+        wire["items"][0]["screen"] = 22.into();
+        let rollback = seal(&wire);
+        fs::write(&backup, &saved).unwrap();
+        fs::write(&file, &rollback).unwrap();
+        assert_eq!(current.commit(&mut snapshot).unwrap(), -1);
+        assert_eq!(fs::read(&file).unwrap(), rollback);
+        let mut upgraded = root.store(false);
+        let mut again = upgraded.load().unwrap();
+        assert_eq!(again, current.load().unwrap());
+        assert_eq!((again.revision, again.mode, again.items[0].screen), (13, COEXIST, 22));
+        assert_eq!((again.items[0].id, again.items[0].locked), (27, 1));
+        again.items[0].visible = 0;
+        assert_eq!(upgraded.commit(&mut again).unwrap(), 1);
+        assert_eq!(again.revision, 14);
+        assert_eq!(fs::read(backup).unwrap(), rollback);
+        assert_eq!(root.store(false).load().unwrap(), again);
+    }
+
+    #[test]
+    fn i91_rejects_unknown_and_interrupted_writes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = Scratch::new("i91-interrupt");
+        let file = root.0.join(FILE);
+        let backup = root.0.join(BACKUP);
+        let old = seal(&legacy());
+        fs::write(&file, &old).unwrap();
+        let mut writer = root.store(false);
+        let mut draft = writer.load().unwrap();
+        draft.items[0].visible = 0;
+
+        // Allow the CAS read but deny replacement of the destination. The
+        // actual Windows rename fails after the backup has been published.
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        assert!(writer.commit(&mut draft).is_err());
+        drop(held);
+        assert_eq!(draft.revision, 11);
+        assert_eq!(fs::read(&file).unwrap(), old);
+        assert_eq!(fs::read(&backup).unwrap(), old);
+        assert!(fs::read_dir(&root.0).unwrap().all(|e| {
+            !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")
+        }));
+        assert_eq!(root.store(false).load().unwrap().items[0].visible, 1);
+
+        for n in 0..3 {
+            let mut unknown = legacy();
+            match n {
+                0 => unknown["version"] = 2.into(),
+                1 => unknown["unrecognized"] = true.into(),
+                _ => unknown["items"][0]["unrecognized"] = 3.into(),
+            }
+            let future = seal(&unknown);
+            fs::write(&file, &future).unwrap();
+            let mut restart = root.store(false);
+            assert!(restart.load().is_err());
+            let mut safe = restart.recover().unwrap();
+            assert_eq!((safe.safe, safe.mode, safe.fresh), (1, COEXIST, 0));
+            assert!(restart.commit(&mut safe).is_err());
+            assert_eq!(writer.commit(&mut draft).unwrap(), -1);
+            assert_eq!(fs::read(&file).unwrap(), future);
+            assert_eq!(fs::read(&backup).unwrap(), old);
+        }
+    }
 }

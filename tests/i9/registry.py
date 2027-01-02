@@ -1,4 +1,4 @@
-"""I9.0 Windows checks. The reviewed CSV is independent of build/test discovery.
+"""I9 Windows checks. The reviewed CSV is independent of build/test discovery.
 
 From the source root, prefix commands with registry.py time native|rust|wgc-N.
 Use cargo test --color never -- --format pretty. Then run registry.py offscreen
@@ -59,15 +59,31 @@ def registry(path=Path(__file__).with_suffix(".csv")):
     return cases
 
 
+def rustdoc_cases():
+    # Bind stable Host assertions to the source fence lines Rustdoc reports.
+    src = Path(__file__).resolve().parents[2] / "crates/vitra-sys/src/lib.rs"
+    lines = src.read_text(encoding="utf-8").splitlines()
+    cases = {}
+    for trait in ("send", "sync"):
+        key = f"/// must_be_{trait}::<vitra_sys::Host>();"
+        if lines.count(key) != 1 or lines[lines.index(key)-2] != "/// ```compile_fail":
+            raise ValueError(f"review the compile_fail assertion for {trait}")
+        cases[str(lines.index(key)-1)] = "Host::not_" + trait
+    return cases
+
+
+HOST_CASES = rustdoc_cases()
+
+
 def rust_case(line):
     match = re.fullmatch(r"test (.+?) \.\.\. (ok|FAILED|ignored)(?:, .*)?", line)
     if not match:
         return None
     name, status = match.groups()
     # Rustdoc embeds a path and source line. Keep only the stable ABI assertion.
-    doc = re.fullmatch(r"(?:.*[/\\])?lib\.rs - (?:vitra_sys::)?Host \(line (43|47)\)(?: - compile fail)?", name)
+    doc = re.fullmatch(r"(?:.*[/\\])?lib\.rs - (?:vitra_sys::)?Host \(line (\d+)\)(?: - compile fail)?", name)
     if doc:
-        name = {"43": "Host::not_send", "47": "Host::not_sync"}[doc[1]]
+        name = HOST_CASES.get(doc[1], "Host::unknown")
     return {"id": name, "status": status}
 
 
@@ -113,6 +129,38 @@ def junit(path):
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError("invalid duration")
         yield {"id": case.attrib["name"], "status": status, "seconds": seconds}
+
+
+def capture_receipt(path):
+    # The two resolutions identify only generated test patterns. A report
+    # with a full-area rectangle is not evidence of reduced transfer.
+    expected = {"320x180": 0, "384x216": 0}
+    reduced = reports = total = 0
+    with path.open(encoding="ascii", newline="") as stream:
+        for row in csv.DictReader(stream):
+            w, h = int(row["width"]), int(row["height"])
+            key = f"{w}x{h}"
+            expected[key] += 1
+            n, size = int(row["frame"]), int(row["bytes"])
+            regions = int(row["regions"])
+            if (row["parity"] != "1" or n != expected[key] or not 0 < size <= 4*w*h
+                    or not 0 <= regions <= 16 or row["redraw"] != "1"):
+                raise ValueError("invalid frame, work or parity")
+            if regions and (row["enabled"] != "1" or row["sdk"] != "1" or row["arrivals"] != "1"):
+                raise ValueError("ambiguous damage report")
+            if size < w*h*4:
+                if n == 1 or not regions or row["valid"] != "1" or row["reason"] != "partial":
+                    raise ValueError("unsafe incremental transfer")
+                reduced += 1
+            for field in ("acquire_us", "copy_us", "flush_us", "release_us", "take_us", "elapsed_us"):
+                value = float(row[field])
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError("invalid WGC timing")
+            reports += int(regions > 0)
+            total += size
+    if min(expected.values()) < 2:
+        raise ValueError("missing window transition")
+    return dict(frames=expected, reports=reports, reduced=reduced, copied_bytes=total)
 
 
 def audit(job, build, cases):
@@ -173,6 +221,11 @@ def audit(job, build, cases):
         commands = {f"wgc-{i}" for i in range(1, LAYERS[job, "process"][1] + 1)}
         check("commands", commands, timings(), "exit0")
         check("ctest", tests, junit(build / "wgc.xml"), "run")
+    if "i9.p.wgc" in tests:
+        try:
+            report["capture"] = capture_receipt(build / "i91-wgc.csv")
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            errors.append(f"capture: invalid or missing receipt ({type(exc).__name__})")
     report["passed"] = not errors
     return report
 

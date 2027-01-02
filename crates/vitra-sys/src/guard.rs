@@ -4,6 +4,8 @@ use vitra_core::taskbar::{target, Mode, Shell};
 
 type Plan = extern "C" fn(u32, u32, u32) -> i32;
 unsafe extern "C" {
+    // A synthetic build cannot resolve its entry point against the shipping host.
+    #[cfg_attr(feature = "synthetic", link_name = "vg_fixture_guard_entry")]
     fn vg_guard_entry(plan: Plan) -> i32;
 }
 

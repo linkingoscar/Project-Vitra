@@ -227,7 +227,7 @@ def summary(report):
                if c["scope"] == "one-build-plan-control" else
                f"同一场景 · {c['trials'][0]['scene']} · {c['baseline']} 与 {c['candidate']} 各三轮。"),
               f"三轮 P95 中位数 {fmt(ab['a_ms'])} / {fmt(ab['b_ms'])} ms，"
-              f"A/A 最大成对差 {fmt(ab['noise_ms'])} ms，{ab['status']}。"]
+              f"A/A 最大相对差 {fmt(ab['noise_pct'])}%，{ab['status']}。"]
     if "repeat" in c:
         lines.append("复跑结果 · " + c["repeat"]["status"])
     return "\n".join(lines)+"\n"

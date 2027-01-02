@@ -7,7 +7,7 @@ fn cmake(command: &mut Command) {
     assert!(status.success(), "CMake failed: {command:?}");
 }
 
-fn build_native(source: &str) -> PathBuf {
+fn build_native(host: &str, source: &str) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
@@ -43,7 +43,7 @@ fn build_native(source: &str) -> PathBuf {
             .arg("--build")
             .arg(&build)
             .args(["--config", config])
-            .args(["--target", "vitra_host", "vitra_res", source]),
+            .args(["--target", host, "vitra_res", source]),
     );
     build.join(config)
 }
@@ -57,20 +57,20 @@ fn main() {
             .any(|feature| feature == "crt-static"),
         "Vitra requires the static MSVC runtime (+crt-static)"
     );
-    let source = if cfg!(feature = "synthetic") {
-        "vitra_synthetic"
+    let (host, source) = if cfg!(feature = "synthetic") {
+        ("vitra_synthetic_host", "vitra_synthetic")
     } else {
-        "vitra_capture"
+        ("vitra_host", "vitra_capture")
     };
     println!("cargo::rerun-if-env-changed=VITRA_NATIVE_DIR");
     let dir = env::var_os("VITRA_NATIVE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| build_native(source));
+        .unwrap_or_else(|| build_native(host, source));
     assert!(dir.is_absolute(), "VITRA_NATIVE_DIR must be absolute");
     println!("cargo::metadata=root={}", dir.display());
     println!("cargo::rustc-link-search=native={}", dir.display());
     for lib in [
-        "vitra_host",
+        host,
         "vitra_desktop",
         source,
         "vitra_scene",

@@ -8,6 +8,7 @@ on:
         type: choice
         options:
           - three-hosted-rounds
+          - three-tree-rounds
           - one-hosted-machine
           - eight-hour-cloud-soak
         default: three-hosted-rounds
@@ -17,10 +18,61 @@ permissions:
   contents: read
 
 jobs:
+  tree:
+    # Only synthetic sources on fresh hosted workers. The original soak's
+    # dedicated runner remains restricted to the owner's main branch below.
+    if: inputs.profile == 'three-tree-rounds' && github.actor == github.repository_owner
+    runs-on: windows-2022
+    timeout-minutes: 38
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build isolated Dock, simulated Shell and process observer
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -B verify.py
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON "-DVITRA_SOURCE_REVISION=$env:GITHUB_SHA"
+          cmake --build build --config Release --target vitra_synthetic_host vitra_res vitra_synthetic vitra_i9_p_tree --parallel 4
+          $env:VITRA_NATIVE_DIR = (Resolve-Path build/Release).Path
+          $target = 'x86_64-pc-windows-msvc'
+          cargo build --release --locked -p vitra-app --bin VitraDock --features synthetic --target $target --target-dir build/synthetic
+          Copy-Item "build/synthetic/$target/release/VitraDock.exe" build/Release/VitraDockSynthetic.exe
+      - name: Compare closed control and warmed idle, then recompute from process samples
+        working-directory: build
+        shell: pwsh
+        env:
+          ROUND: ${{ matrix.round }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $identity = [ordered]@{
+            sha=$env:GITHUB_SHA; tree=(git rev-parse 'HEAD^{tree}'); run=$env:GITHUB_RUN_ID
+            attempt=$env:GITHUB_RUN_ATTEMPT; round=$env:ROUND; image=$env:ImageVersion
+            dock=(Get-FileHash Release/VitraDockSynthetic.exe).Hash
+            observer=(Get-FileHash tests/i9/p/Release/vitra_i9_p_tree.exe).Hash
+          }
+          $identity | ConvertTo-Json | Set-Content i91-observe/identity.json
+          ./tests/i9/p/Release/vitra_i9_p_tree.exe ./Release/VitraDockSynthetic.exe --round $env:ROUND
+          python -B -X utf8 ../tests/i9/p/evidence.py i91-observe $env:ROUND
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: Vitra-I91-tree-${{ matrix.round }}
+          path: |
+            build/i91-observe/identity.json
+            build/i91-observe/tree-*.csv
+          retention-days: 14
+          if-no-files-found: error
+
   measure:
     # Never route a pull request to a dedicated machine. The optional long
     # run requires a disposable, isolated Windows cloud runner with this label.
-    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner && inputs.profile != 'three-tree-rounds'
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +90,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python verify.py
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON "-DVITRA_SOURCE_REVISION=$env:GITHUB_SHA"
-          cmake --build build --config Release --target vitra_host vitra_res vitra_synthetic vitra_perf --parallel 4
+          cmake --build build --config Release --target vitra_synthetic_host vitra_res vitra_synthetic vitra_perf --parallel 4
           $env:VITRA_NATIVE_DIR = (Resolve-Path build/Release).Path
           $target = 'x86_64-pc-windows-msvc'
           cargo build --release --locked -p vitra-app --bins --features synthetic --target $target --target-dir build/synthetic
