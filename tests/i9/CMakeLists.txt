@@ -14,3 +14,5 @@ add_test(NAME i9.p.pairs COMMAND Python3::Interpreter -B -X utf8
 set_tests_properties(i9.p.pairs PROPERTIES LABELS "i9;i9.p" TIMEOUT 30)
 add_subdirectory(p/visual)
 add_subdirectory(p)
+add_subdirectory(r)
+add_subdirectory(debug)

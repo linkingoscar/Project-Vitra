@@ -96,8 +96,8 @@ Stats exercise(Lens& lens, SIZE size, float dpi, LONG taskbar)
     winrt::com_ptr<ID3D11Texture2D> pool;
     // Neither the stripes nor the gradient repeats at the 64-pixel mip grid.
     const auto colorAt = [](LONG x, LONG y) {
-        return 0xff000000u | (((3 * x + 11 * y) & 255) << 16) |
-            ((x / 13 + y / 7) % 2 ? 0xf000 : 0x1000) | ((7 * y + x) & 255);
+        const auto stripe = (x / 13 + y / 7) % 2 != 0 ? 0xf000u : 0x1000u;
+        return 0xff000000u | (((3 * x + 11 * y) & 255) << 16) | stripe | ((7 * y + x) & 255);
     };
     {
         Image pattern(size_t(size.cx) * size.cy);

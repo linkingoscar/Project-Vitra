@@ -1,4 +1,4 @@
-"""I9.0 Windows checks. The reviewed CSV is independent of build/test discovery.
+"""I9 Windows checks. The reviewed CSV is independent of build/test discovery.
 
 From the source root, prefix commands with registry.py time native|rust|wgc-N.
 Use cargo test --color never -- --format pretty. Then run registry.py offscreen
@@ -59,15 +59,31 @@ def registry(path=Path(__file__).with_suffix(".csv")):
     return cases
 
 
+def rustdoc_cases():
+    # Bind stable Host assertions to the source fence lines Rustdoc reports.
+    src = Path(__file__).resolve().parents[2] / "crates/vitra-sys/src/lib.rs"
+    lines = src.read_text(encoding="utf-8").splitlines()
+    cases = {}
+    for trait in ("send", "sync"):
+        key = f"/// must_be_{trait}::<vitra_sys::Host>();"
+        if lines.count(key) != 1 or lines[lines.index(key)-2] != "/// ```compile_fail":
+            raise ValueError(f"review the compile_fail assertion for {trait}")
+        cases[str(lines.index(key)-1)] = "Host::not_" + trait
+    return cases
+
+
+HOST_CASES = rustdoc_cases()
+
+
 def rust_case(line):
     match = re.fullmatch(r"test (.+?) \.\.\. (ok|FAILED|ignored)(?:, .*)?", line)
     if not match:
         return None
     name, status = match.groups()
     # Rustdoc embeds a path and source line. Keep only the stable ABI assertion.
-    doc = re.fullmatch(r"(?:.*[/\\])?lib\.rs - (?:vitra_sys::)?Host \(line (43|47)\)(?: - compile fail)?", name)
+    doc = re.fullmatch(r"(?:.*[/\\])?lib\.rs - (?:vitra_sys::)?Host \(line (\d+)\)(?: - compile fail)?", name)
     if doc:
-        name = {"43": "Host::not_send", "47": "Host::not_sync"}[doc[1]]
+        name = HOST_CASES.get(doc[1], "Host::unknown")
     return {"id": name, "status": status}
 
 

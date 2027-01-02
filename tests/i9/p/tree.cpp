@@ -1,11 +1,8 @@
 // This controller only starts the synthetic executable in a private profile.
-// The optional Shell fixture must be present for any long idle claim.
+// Both smoke and long idle runs require a separate verified guard.
 #include "../../e15/i/host_fixture.h"
 #include "e15/u/internal.h"
-#if __has_include("../r/shell_fixture.h")
 #include "../r/shell_fixture.h"
-#define VITRA_I91_WITH_GUARD 1
-#endif
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <array>
@@ -443,25 +440,15 @@ void run(const fs::path& path, bool pair, unsigned round)
     DWORD guard{};
     const int warmup = full ? 120 : 2;
     {
-#ifdef VITRA_I91_WITH_GUARD
         ShellFixture fixture(path.c_str());
-#else
-        require(!full, "independent guard route not installed");
-#endif
         Dock dock;
         dock.start(path);
         if (pair) awaitState([&] { return dock.prop(L"TestSatelliteReady") == 1; }, "satellite not ready");
-#ifdef VITRA_I91_WITH_GUARD
         fixture.activate(dock.panel);
         awaitState([&] { return fixture.guarded() && (guard = fixture.guardPid()) != 0; }, "missing guard");
-#endif
         dock.live();
         result = observe(dock, guard, pair, full ? 600 : 6, warmup, round, [&] {
-#ifdef VITRA_I91_WITH_GUARD
             return fixture.guarded() && fixture.guardPid() == guard;
-#else
-            return true;
-#endif
         }, out);
         if (!pair && !full) controls(dock);
         dock.finish();

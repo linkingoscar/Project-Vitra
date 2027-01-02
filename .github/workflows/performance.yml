@@ -38,7 +38,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python verify.py
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON "-DVITRA_SOURCE_REVISION=$env:GITHUB_SHA"
-          cmake --build build --config Release --target vitra_host vitra_res vitra_synthetic vitra_perf --parallel 4
+          cmake --build build --config Release --target vitra_synthetic_host vitra_res vitra_synthetic vitra_perf --parallel 4
           $env:VITRA_NATIVE_DIR = (Resolve-Path build/Release).Path
           $target = 'x86_64-pc-windows-msvc'
           cargo build --release --locked -p vitra-app --bins --features synthetic --target $target --target-dir build/synthetic

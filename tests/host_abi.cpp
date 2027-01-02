@@ -2,9 +2,11 @@
 #include "host.h"
 #include <windows.h>
 
+#include <array>
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -21,12 +23,16 @@ void cycleProtocol()
     VgHost host;
     host.dock = std::make_unique<VgHost::Dock>();
     constexpr uint64_t token = 0x100000001ull;
-    VgDockInventory inventory{sizeof(VgDockInventory), VG_DOCK_VERSION, 3, 0, 5};
+    struct CycleData {
+        VgDockInventory inventory{sizeof(VgDockInventory), VG_DOCK_VERSION, 3, 0, 5};
+        VgDockScene scene{sizeof(VgDockScene), VG_DOCK_VERSION, 1, 0, 5};
+    };
+    const auto data = std::make_unique<CycleData>();
+    auto& [inventory, scene] = *data;
     inventory.windows[0] = {1, 7, 1};
     inventory.windows[1] = {2, 8};
     inventory.windows[2] = {1, token};
     host.inventory(inventory);
-    VgDockScene scene{sizeof(VgDockScene), VG_DOCK_VERSION, 1, 0, 5};
     auto& tile = scene.items[0];
     tile.app = 1;
     tile.flags = 3;
@@ -128,7 +134,8 @@ void pinUndoProtocol()
 {
     VgHost host;
     host.dock = std::make_unique<VgHost::Dock>();
-    VgDockPin pin{}, copy{};
+    const auto pins = std::make_unique<std::array<VgDockPin, 2>>();
+    auto& [pin, copy] = *pins;
     pin.app = 16;
     pin.label[0] = pin.source[0] = pin.target[0] = 'A';
     pin.args[0] = '1';
@@ -156,11 +163,12 @@ void repairProtocol()
 {
     VgHost host;
     host.dock = std::make_unique<VgHost::Dock>();
-    VgDockPin pin{}, out{};
+    const auto pins = std::make_unique<std::array<VgDockPin, 3>>();
+    auto& [pin, out, candidate] = *pins;
     pin.app = 16;
     pin.label[0] = pin.source[0] = pin.target[0] = 'A';
     pin.args[0] = 'X';
-    auto candidate = pin;
+    candidate = pin;
     candidate.args[0] = 'x';
     VgEvent event{sizeof(VgEvent)};
     require(host.propose(pin) && host.poll(0, event) == VG_OK, "fixture pin");
@@ -373,8 +381,9 @@ void exercise(VgHost* host)
             "host must start solid");
     const auto panel = ownWindow(L"VitraDesktopPanel");
     const auto surface = ownWindow(L"VitraDesktopSurface");
+    if (!panel || !surface) throw std::runtime_error("missing host windows at startup");
     const auto prompts = [&] { return reinterpret_cast<UINT_PTR>(GetPropW(panel, L"TestConsentRequests")); };
-    require(panel && surface && !IsWindowVisible(surface) && !prompts(), "startup requested capture");
+    require(!IsWindowVisible(surface) && !prompts(), "startup requested capture");
     auto* running = host;
     require(vg_destroy(&running) == VG_BUSY && running == host, "destroyed a running host");
 
@@ -502,15 +511,15 @@ int main()
         scene.items[0].label[0] = 'A';
         require(vg_create_dock(VG_ABI_VERSION, &scene, &host) == VG_INVALID && !host,
                 "unbound application ID was launchable");
-        VgDockPin pin{};
-        pin.app = 16;
-        pin.label[0] = 'B';
-        pin.source[0] = pin.target[0] = 'X';
-        require(vg_create_dock_with_pins(VG_ABI_VERSION, &scene, &pin, 1, &host) == VG_INVALID && !host,
+        const auto pin = std::make_unique<VgDockPin>();
+        pin->app = 16;
+        pin->label[0] = 'B';
+        pin->source[0] = pin->target[0] = 'X';
+        require(vg_create_dock_with_pins(VG_ABI_VERSION, &scene, pin.get(), 1, &host) == VG_INVALID && !host,
                 "unmatched launch label accepted");
-        pin.label[0] = 'A';
-        pin.args[2047] = '!';
-        require(vg_create_dock_with_pins(VG_ABI_VERSION, &scene, &pin, 1, &host) == VG_INVALID && !host,
+        pin->label[0] = 'A';
+        pin->args[2047] = '!';
+        require(vg_create_dock_with_pins(VG_ABI_VERSION, &scene, pin.get(), 1, &host) == VG_INVALID && !host,
                 "unterminated arguments accepted");
         require(vg_create(VG_ABI_VERSION, &host) == VG_OK && host, "create failed");
         exercise(host);

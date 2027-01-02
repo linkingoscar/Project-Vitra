@@ -103,11 +103,11 @@ def analyze(frames):
     return results
 
 
-def process(directory, name, pair=False, full=0, require_guard=True):
+def process(directory, name, pair=False, full=0):
     summary, = read(directory, name+"-summary")
     require(summary["round"] == full and summary["satellite"] == int(pair) and summary["exit_clean"] == 1,
             "tree identity or teardown")
-    require(summary["guard"] == 1 or not require_guard, "missing guard")
+    require(summary["guard"] == 1, "missing guard")
     expected = {"dock"} | ({"guard"} if summary["guard"] else set()) | ({"satellite"} if pair else set())
     raw = read(directory, name, {"scene", "role"})
     by_tick = defaultdict(list)
@@ -176,11 +176,8 @@ def main(directory):
         except ValueError:
             continue
         raise ValueError("invalid sample accepted")
-    # 03P can be reviewed on its own. Once the 03R fixture lands, guard
-    # evidence becomes mandatory even for the six-second smoke path.
-    guard = (ROOT / "tests/i9/r/shell_fixture.h").is_file()
-    single = process(directory, "tree", require_guard=guard)
-    pair = process(directory, "tree-pair", True, require_guard=guard)
+    single = process(directory, "tree")
+    pair = process(directory, "tree-pair", True)
     sha, run, attempt = [os.environ.get(k, "local") for k in
                          ("GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")]
     require(all(value == "local" or re.fullmatch(pattern, value) for value, pattern in

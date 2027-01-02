@@ -119,6 +119,13 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item "build/synthetic/$target/release/VitraGlass.exe" build/Release/VitraGlassSynthetic.exe
           Copy-Item "build/synthetic/$target/release/VitraDock.exe" build/Release/VitraDockSynthetic.exe
+          foreach ($marker in 'VitraGuardFixtureBar','TestI91Ready','VITRA_GUARD_TEMP') {
+            $needle = [Text.Encoding]::Latin1.GetString([Text.Encoding]::Unicode.GetBytes($marker))
+            foreach ($app in 'VitraDock','VitraDockSynthetic') {
+              $image = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("build/Release/$app.exe"))
+              if ($image.Contains($needle) -ne ($app -eq 'VitraDockSynthetic')) { throw "Guard isolation failed for $app" }
+            }
+          }
       - name: Verify synthetic frames and window behavior without desktop capture
         run: |
           ctest --test-dir build -C Release --show-only=json-v1 > build/discovered.json
@@ -361,7 +368,12 @@ jobs:
           foreach ($name in $projects) {
             $project = Get-Content -LiteralPath "diagnostic/$name.vcxproj" -Raw
             if ($env:MODE -eq 'ASAN' -and $project -notmatch 'fsanitize=address|EnableASAN>true') { throw "Missing ASan on $name" }
-            if ($env:MODE -eq 'ANALYZE' -and $project -notmatch '/analyze|EnablePREfast>true') { throw "No analysis on $name" }
+            if ($env:MODE -eq 'ANALYZE') {
+              $logs = Get-ChildItem "diagnostic/$name.dir/Release" -Recurse -Filter 'CL.command.*.tlog'
+              $commands = ($logs | ForEach-Object { Get-Content $_.FullName -Encoding Unicode -Raw }) -join "`n"
+              if ($commands -notmatch '(?i)[/-]analyze(\s|$)') { throw "No analysis on $name" }
+              Write-Host "Verified /analyze command for $name"
+            }
           }
       - name: Exercise cancellation, buffers, window destruction and LastFrame
         if: matrix.mode == 'ASAN'
@@ -373,6 +385,25 @@ jobs:
           if (!$rt) { throw 'MSVC AddressSanitizer runtime unavailable' }
           $env:PATH = "$($rt.DirectoryName);$env:PATH"
           ctest --test-dir diagnostic -C Release -R '^(host[.]protocol|desktop[.]damage)$' --no-tests=error --verbose --timeout 100
+
+  graphics-debug:
+    name: I9 / WARP debug
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check debug queues and compare live objects with the clean fixture
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 -DBUILD_TESTING=ON -DVITRA_I91_DEBUG=ON
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target vitra_i9_debug --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./build/tests/i9/debug/Release/vitra_i9_debug.exe
+          if ($LASTEXITCODE -eq 77) { throw 'Required D3D11 or DXGI debug layer missing on this runner' }
+          exit $LASTEXITCODE
 
   paired:
     name: I9 / paired Release
@@ -412,7 +443,7 @@ jobs:
 
   acceptance:
     name: I9 / required suites
-    needs: [wgc, offscreen, paired, diagnostics]
+    needs: [wgc, offscreen, paired, diagnostics, graphics-debug]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -423,7 +454,8 @@ jobs:
           OFFSCREEN: ${{ needs.offscreen.result }}
           PAIRED: ${{ needs.paired.result }}
           DIAGNOSTICS: ${{ needs.diagnostics.result }}
+          GRAPHICS: ${{ needs.graphics-debug.result }}
         run: |
           echo "$GITHUB_SHA WGC=$WGC offscreen=$OFFSCREEN"
           echo "paired=$PAIRED diagnostics=$DIAGNOSTICS"
-          test "$WGC" = success && test "$OFFSCREEN" = success && test "$PAIRED" = success && test "$DIAGNOSTICS" = success
+          test "$WGC" = success && test "$OFFSCREEN" = success && test "$PAIRED" = success && test "$DIAGNOSTICS" = success && test "$GRAPHICS" = success
