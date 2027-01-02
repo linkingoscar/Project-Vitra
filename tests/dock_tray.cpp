@@ -93,6 +93,7 @@ void run(HWND owner)
     require(recreated != 0, "missing restart event");
     tray.start(owner);
     expect({NIM_ADD, NIM_MODIFY}, "registration did not try existing icon");
+    require(!tray.ready(), "failed registration certified the taskbar entry");
     require(replay(tray, 4, NIN_SELECT).action == Tray::Action::None, "inactive icon accepted callbacks");
     require(!tray.handle(WM_TIMER, 42, 0) && !tray.handle(WM_APP + 32, 0, 0),
             "swallowed animation or layout message");
@@ -103,6 +104,7 @@ void run(HWND owner)
     shell.add = true;
     tray.handle(WM_TIMER, Tray::retryTimer, 0);
     expect({NIM_ADD, NIM_SETVERSION}, "retry did not add and negotiate");
+    require(tray.ready(), "successful retry stayed disarmed");
     constexpr UINT flags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
     require(shell.owner == owner && shell.id == 1 && shell.callback == Tray::callback &&
             shell.version == NOTIFYICON_VERSION_4 && shell.hasIcon && (shell.flags & flags) == flags &&
@@ -131,20 +133,35 @@ void run(HWND owner)
     shell.modify = false;
     tray.status(false, false);
     expect({NIM_MODIFY}, "missed transition to solid");
+    require(!tray.ready() && replay(tray, 4, NIN_SELECT).action == Tray::Action::None,
+            "failed tooltip update retained readiness or stale callbacks");
     shell.add = false;
+    tray.handle(WM_TIMER, Tray::retryTimer, 0);
+    expect({NIM_ADD, NIM_MODIFY}, "retry did not verify the failed icon");
+    require(!tray.ready(), "failed re-registration certified a stale icon");
     shell.modify = true;
     tray.handle(recreated, 0, 0);
     tray.handle(WM_TIMER, Tray::retryTimer, 0);
     expect({NIM_ADD, NIM_MODIFY, NIM_SETVERSION}, "restart recovery or pending retry cancellation failed");
-    require(shell.tip.find(L"纯色") != std::wstring::npos, "restored tip claimed capture was active");
+    require(tray.ready() && shell.tip.find(L"纯色") != std::wstring::npos,
+            "restored entry missing or claimed capture was active");
 
     shell.add = true;
     shell.v4 = false;
     tray.handle(recreated, 0, 0);
     expect({NIM_ADD, NIM_SETVERSION}, "restart did not renegotiate");
+    require(!tray.ready(), "legacy callbacks certified as v4");
     sequence(tray, 0, HostAction::Left, Tray::Action::Focus);
     sequence(tray, 0, HostAction::Right, Tray::Action::Menu);
     require(replay(tray, 0, WM_RBUTTONUP, 2).action == Tray::Action::None, "foreign legacy ID accepted");
+    shell.v4 = true;
+    tray.handle(WM_TIMER, Tray::retryTimer, 0);
+    expect({NIM_ADD, NIM_SETVERSION}, "legacy registration never retried v4");
+    require(tray.ready(), "v4 retry not confirmed");
+    shell.modify = false;
+    tray.groupStatus(L"等待停采");
+    expect({NIM_MODIFY}, "missing group update");
+    require(!tray.ready(), "failed group update retained readiness");
     tray.stop();
     tray.stop();
     require(!tray.handle(recreated, 0, 0) && !tray.handle(WM_TIMER, Tray::retryTimer, 0),

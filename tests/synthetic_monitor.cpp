@@ -36,11 +36,9 @@ void observeActivation(HWND input, ActivationResult result)
 
 dock::Tray::Notify scriptedTray()
 {
-    wchar_t enabled[2]{};
-    if (GetEnvironmentVariableW(L"VITRA_TEST_TRAY", enabled, ARRAYSIZE(enabled)) != 1 || enabled[0] != L'1')
-        return nullptr;
-    // The controlled restart never calls Explorer. Acknowledge each completed
-    // version negotiation on the owning window, including the initial install.
+    // Synthetic hosts never call Explorer, even outside a tray-specific
+    // scenario. Acknowledge each version negotiation on the owning window,
+    // including the initial install.
     return [](DWORD operation, NOTIFYICONDATAW& info) -> bool {
         if (operation == NIM_SETVERSION) {
             const auto count = UINT_PTR(GetPropW(info.hWnd, L"TestTrayVersion"));
@@ -352,7 +350,18 @@ MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR, int width, int 
     winrt::check_bool(SetWaitableTimer(event(), &due, panel && !state->staticEdge ? 40 : 0, nullptr, nullptr, FALSE));
 }
 
-MonitorCapture::~MonitorCapture() = default;
+MonitorCapture::~MonitorCapture()
+{
+    // This implementation is linked only into the synthetic hosts. Keep a
+    // real worker alive at teardown so hiding and release can be observed
+    // separately. A failed test must not leave the worker blocked forever.
+    const auto panel = scriptedPanel.load();
+    if (!panel || !GetPropW(panel, L"TestHoldRetirement")) return;
+    SetPropW(panel, L"TestRetiring", panel);
+    const auto until = GetTickCount64() + 6500;
+    while (GetPropW(panel, L"TestHoldRetirement") && GetTickCount64() < until) Sleep(10);
+    RemovePropW(panel, L"TestRetiring");
+}
 HANDLE MonitorCapture::event() const noexcept { return state->ready.get(); }
 bool MonitorCapture::lost() const noexcept { return state->closed; }
 

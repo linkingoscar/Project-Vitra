@@ -226,7 +226,7 @@ if(BUILD_TESTING)
     add_test(NAME dock.session COMMAND vitra_material_window
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe" --session)
     set_tests_properties(dock.session PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
-    set_tests_properties(dock.displays PROPERTIES RUN_SERIAL TRUE TIMEOUT 50)
+    set_tests_properties(dock.displays PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
     add_test(NAME dock.static_edge COMMAND vitra_material_window
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe" --static-edge)
     set_tests_properties(dock.static_edge PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
@@ -241,6 +241,7 @@ if(BUILD_TESTING)
     include(tests/line_test.cmake)
     add_subdirectory(tests/e13)
     add_subdirectory(tests/e15)
+    add_subdirectory(tests/i9)
     # Reading a sealed profile pulls in display preflight. These standalone
     # tests use the same link-time source as the other host fixtures.
     foreach(fixture IN ITEMS vitra_e13_i_layout vitra_e13_l_layout vitra_e13_s_icons)

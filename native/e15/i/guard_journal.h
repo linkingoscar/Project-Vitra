@@ -1,14 +1,27 @@
 #pragma once
 #include "guard_port.h"
+#include "../../i9/recovery.h"
 #include "secure_profile.h"
+#include <atomic>
 #include <cstring>
 
 namespace vitra::e15::guard {
 
 enum class Load { Missing, Valid, Failed };
+using i9::RecoveryResult;
+using i9::RecoveryJournal;
+using i9::RecoveryReadback;
+using i9::RecoveryFailure;
+
+inline uint64_t nextOperation()
+{
+    static std::atomic_uint64_t serial{birth(GetCurrentProcess())};
+    return ++serial;
+}
 
 class Journal {
     std::filesystem::path path;
+    Load unavailable{Load::Failed};
 public:
     Journal()
     {
@@ -29,14 +42,18 @@ public:
         // The Dock's configuration owner provisions its own folder first.
 #endif
         const auto attrs = GetFileAttributesW(dir.c_str());
-        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
-            (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            const auto error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) unavailable = Load::Missing;
+            return;
+        }
+        if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return;
         path = dir / (L"shell-restore-" + std::to_wstring(session()) + L".bin");
     }
 
     Load read(Snapshot& s) const
     {
-        if (path.empty()) return Load::Failed;
+        if (path.empty()) return unavailable;
         Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                 FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
         if (!file) return GetLastError() == ERROR_FILE_NOT_FOUND ? Load::Missing : Load::Failed;
@@ -101,15 +118,31 @@ public:
 
     // At most one writer is alive in a session. Existing taskbar windows
     // are still validated separately. Never restore by PID or HWND alone.
-    bool restore(uint64_t expected = 0, const Snapshot* memory = nullptr) const
+    RecoveryResult restore(uint64_t expected = 0, const Snapshot* memory = nullptr) const
     {
+        using Read = RecoveryReadback;
+        RecoveryResult result{nextOperation(), expected};
+        const auto fail = [&](RecoveryFailure reason) {
+            result.failure = reason;
+            return result;
+        };
         Snapshot saved{};
-        const auto loaded = read(saved);
+        auto loaded = read(saved);
         if (loaded == Load::Missing) {
-            if (!memory) return !expected;
+            if (!memory) {
+                result.journal = RecoveryJournal::Missing;
+                if (expected) return fail(RecoveryFailure::Journal);
+                result.taskbar = result.workspace = Read::Unchanged;
+                return result;
+            }
             saved = *memory;
-        } else if (loaded != Load::Valid) return false;
-        if (expected && expected != saved.generation) return false;
+        } else if (loaded != Load::Valid) {
+            result.journal = RecoveryJournal::Failed;
+            return fail(RecoveryFailure::Journal);
+        }
+        result.journal = RecoveryJournal::Pending;
+        if (expected && expected != saved.generation) return fail(RecoveryFailure::UnknownOwner);
+        result.lease = saved.generation;
         const auto disk = saved;
         if (memory) {
             // The live writer may know that a prepared write was cancelled
@@ -117,34 +150,81 @@ public:
             // narrow ownership, never authorize a different record.
             saved.autoArmed &= memory->autoArmed;
             saved.barsArmed &= memory->barsArmed;
-            if (saved != *memory) return false;
+            if (saved != *memory) return fail(RecoveryFailure::UnknownOwner);
+            // If the original disappeared, keep a retryable record through
+            // a second failure. Never replace another or unreadable record.
+            if (loaded == Load::Missing) {
+                if (create(saved)) loaded = Load::Valid;
+                else {
+                    Snapshot proof{};
+                    if (read(proof) != Load::Missing) return fail(RecoveryFailure::Journal);
+                }
+            }
         }
-        auto retire = [&] { return loaded == Load::Missing || clear(disk); };
-        if (!saved.autoArmed && !saved.barsArmed) return retire();
+        const auto retire = [&] {
+            Snapshot proof{};
+            if ((loaded != Load::Missing && !clear(disk)) || read(proof) != Load::Missing)
+                return fail(RecoveryFailure::Journal);
+            result.journal = RecoveryJournal::Retired;
+            return result;
+        };
+        if (!saved.autoArmed && !saved.barsArmed) {
+            result.taskbar = result.workspace = Read::Unchanged;
+            return retire();
+        }
         Snapshot live{};
-        if (!collect(live)) return false;
+        if (!collect(live)) return fail(RecoveryFailure::UnknownOwner);
         // Once Explorer has been recreated, the window changes no longer
         // exist. An old record cannot authorize a write to a new generation.
-        if (live.explorer != saved.explorer || live.pid != saved.pid) return retire();
-        bool restored = true;
+        if (live.explorer != saved.explorer || live.pid != saved.pid ||
+            live.bars[0].hwnd != saved.bars[0].hwnd) {
+            result.taskbar = result.workspace = Read::Relinquished;
+            return retire();
+        }
+        bool restored = true, external = false;
         if (saved.hide) {
             for (DWORD i = saved.count; i-- > 0;) {
-                if (!(saved.barsArmed & (1u << i)) || !saved.bars[i].visible || !validBar(saved, i)) continue;
+                if (!(saved.barsArmed & (1u << i)) || !saved.bars[i].visible) continue;
                 DWORD j{};
                 while (j < live.count && live.bars[j].hwnd != saved.bars[i].hwnd) ++j;
-                if (j == live.count || !visible(live, j, true)) restored = false;
+                if (j == live.count) external = true;
+                else if (!visible(live, j, true)) restored = false;
             }
         }
         const auto bits = flags(live);
-        if (!bits) return false;
+        if (!bits) return fail(RecoveryFailure::Readback);
+        // Even a cold start must preserve an intervening edit back to
+        // the original bits. It is not consent to hide the taskbar again.
+        external = external || *bits != saved.target;
+        DWORD desired = *bits;
         if (saved.autoArmed && ((saved.target ^ saved.original) & 1)) {
             // A user change to any other Shell bit must survive rollback.
             if (!((*bits ^ saved.target) & 1)) {
-                const auto original = (*bits & ~1u) | (saved.original & 1u);
-                if (flags(live, original) != original) restored = false;
+                desired = (*bits & ~1u) | (saved.original & 1u);
+                if (flags(live, desired) != desired) restored = false;
+            }
+        } else if (*bits != saved.original) external = true;
+        if (!restored) return fail(RecoveryFailure::Write);
+        if (!sameBars(live) || flags(live) != desired) return fail(RecoveryFailure::Readback);
+        result.taskbar = external ? Read::Relinquished : Read::Restored;
+        result.workspace = Read::Unchanged;
+        if (saved.autoArmed) {
+            result.workspace = Read::Unknown;
+            const auto until = GetTickCount64() + 450;
+            const bool autoHide = (desired & 1u) != 0;
+            while (!workspaceMatches(live, autoHide) && GetTickCount64() < until) Sleep(15);
+            if (!workspaceMatches(live, autoHide) || !sameBars(live) || flags(live) != desired)
+                return fail(RecoveryFailure::Readback);
+            result.workspace = Read::Restored;
+        }
+        for (DWORD i = 0; i < saved.count; ++i) {
+            if ((saved.barsArmed & (1u << i)) && saved.bars[i].visible && validBar(saved, i) &&
+                !IsWindowVisible(saved.bars[i].hwnd)) {
+                result.taskbar = Read::Unknown;
+                return fail(RecoveryFailure::Readback);
             }
         }
-        return restored && retire();
+        return retire();
     }
 };
 } // namespace vitra::e15::guard

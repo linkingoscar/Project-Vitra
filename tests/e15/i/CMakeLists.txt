@@ -9,7 +9,8 @@ set_tests_properties(e15.i.instance PROPERTIES LABELS "e15;e15.i" RUN_SERIAL TRU
 vitra_e15_test(i guard guard.cpp "${PROJECT_SOURCE_DIR}/native/e15/i/shell_manager.cpp")
 target_compile_definitions(vitra_e15_i_guard PRIVATE VITRA_GUARD_FIXTURE)
 target_link_libraries(vitra_e15_i_guard PRIVATE crypt32 advapi32)
-set_tests_properties(e15.i.guard PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+# Ten distinct process trees, each including a real guard heartbeat expiry.
+set_tests_properties(e15.i.guard PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 vitra_e15_test(i widgets widgets.cpp)
 target_link_libraries(vitra_e15_i_widgets PRIVATE vitra_host vitra_synthetic)
 set_tests_properties(e15.i.widgets PROPERTIES RUN_SERIAL TRUE)

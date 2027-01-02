@@ -6,8 +6,10 @@
 #include "profile_directory.h"
 #include "reliability/display_paths.h"
 #include "vitra_preferences.h"
+#include "../i9/contracts.h"
 #include <shellscalingapi.h>
 #include <array>
+#include <limits>
 #include <span>
 #include <algorithm>
 #include <string>
@@ -128,20 +130,72 @@ HWND panelOf(DWORD pid)
     return nullptr;
 }
 
-// Only the intended child inherits a handle to this anonymous mapping. Window
-// messages are wake-ups, never proof that another process has stopped.
+// Immutable for one channel. Monitor handles and screen origins can differ
+// between processes. Match the route and physical extent on each side.
+struct Route {
+    DisplayPath path;
+    UINT dpi;
+    LONG width, height;
+    bool hasPath;
+    bool matches(const Screen& s) const
+    {
+        if (dpi != s.dpi || width != s.monitor.right - s.monitor.left ||
+            height != s.monitor.bottom - s.monitor.top || s.paths.size() != size_t(hasPath)) return false;
+        if (!hasPath) return true;
+        const auto& p = s.paths.front();
+        return p.adapter.LowPart == path.adapter.LowPart && p.adapter.HighPart == path.adapter.HighPart &&
+               p.target == path.target && p.interfaceKey == path.interfaceKey && p.model == path.model;
+    }
+};
+
+// A fresh anonymous channel for each process instance. Only its intended
+// child inherits it. No acknowledgements are shared between siblings.
 struct Signals {
     uint64_t key;
     UINT_PTR groupId;
-    volatile LONG request; // zero: released, positive: presentation generation, -1: close
+    DWORD coordinator;
+    HANDLE stopMapping;
+    Route route;
+    LONG64 topology;
+    volatile LONG64 reportedTopology;
+    volatile LONG64 beat;
+    volatile LONG terminal;
     volatile LONG confirmed;
-    volatile LONG ready;
+    volatile LONG ready; // PID of the UI that completed startup
     volatile LONG detached; // topology loss, not the user choosing Exit
-    volatile LONG edge; // zero unavailable, otherwise 1 + Dock edge
+    volatile LONG edge; // 1 + Dock edge, zero unavailable, negative if protected
     volatile LONG hub;
 };
 
 LONG read(volatile LONG& field) { return InterlockedCompareExchange(&field, 0, 0); }
+LONG64 read(volatile LONG64& field) { return InterlockedCompareExchange64(&field, 0, 0); }
+
+// Every worker maps the same word. A positive value stops capture even
+// while the coordinator is waiting to release it. Preserve the trigger
+// tick in the low DWORD across lost or delayed window messages.
+constexpr LONG64 exiting = LONG64{1} << 62;
+constexpr LONG64 released = (std::numeric_limits<LONG64>::min)();
+constexpr LONG maxRound = 0x3fffffff;
+LONG roundOf(LONG64 word) { return LONG((uint64_t(word) >> 32) & maxRound); }
+
+LONG64 latch(volatile LONG64* signal, bool explicitRequest)
+{
+    auto before = read(*signal);
+    const auto tick = DWORD(GetTickCount64());
+    for (;;) {
+        // A passive satellite adopting an old stop must not re-enter on
+        // behalf of its user. An explicit F4 supersedes a pending exit.
+        if (before > 0 && (!(before & exiting) || !explicitRequest)) return before;
+        const auto previous = roundOf(before);
+        const auto next = previous == maxRound ? 1 : previous + 1;
+        const auto value = (LONG64(next) << 32) | tick;
+        const auto other = InterlockedCompareExchange64(signal, value, before);
+        if (other == before) return value;
+        // A competing request can be adopted. If release won instead,
+        // issue a fresh stop against the released word.
+        before = other;
+    }
+}
 
 // An incomplete child command line must never silently open the main
 // profile. Inspect the inherited channel before Rust can create a journal.
@@ -157,12 +211,13 @@ bool verifiedOwner()
     auto* state = static_cast<Signals*>(MapViewOfFile(HANDLE(s.channel), FILE_MAP_READ | FILE_MAP_WRITE,
                                                     0, 0, sizeof(Signals)));
     if (!state) return false;
-    const bool valid = state->key == s.key && state->groupId == s.group && read(state->request) >= 0;
+    const bool valid = state->key == s.key && state->groupId == s.group && state->coordinator == pid &&
+                       state->stopMapping && state->topology > 0 && !read(state->terminal);
     UnmapViewOfFile(state);
     return valid;
 }
 
-HANDLE startDock(HWND parent, uint64_t key, UINT_PTR generation, HANDLE channel)
+HANDLE startDock(HWND parent, uint64_t key, UINT_PTR generation, HANDLE channel, HANDLE stopMapping)
 {
     wchar_t exe[32768]{}, args[168]{};
     const auto n = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
@@ -179,8 +234,9 @@ HANDLE startDock(HWND parent, uint64_t key, UINT_PTR generation, HANDLE channel)
     startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
     if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &length)) return nullptr;
     PROCESS_INFORMATION process{};
+    HANDLE inherited[]{channel, stopMapping};
     const bool ok = UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                              &channel, sizeof(channel), nullptr, nullptr) &&
+                                              inherited, sizeof(inherited), nullptr, nullptr) &&
         CreateProcessW(exe, command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
                        nullptr, nullptr, &startup.StartupInfo, &process);
     DeleteProcThreadAttributeList(startup.lpAttributeList);
@@ -216,21 +272,44 @@ struct Displays::Channel {
 struct Displays::Child {
     std::unique_ptr<Channel> channel;
     HANDLE process{};
-    ULONGLONG started{}, retryAt{}, closingAt{}, joined{};
+    ULONGLONG started{}, retryAt{}, closingAt{}, joined{}, advancedAt{};
+    LONG64 sequence{};
     bool wanted{}, gaveUp{}, dismissed{};
     unsigned attempts{};
     std::wstring label;
+    bool attached() const
+    {
+        if (!wanted || !process || closingAt || !channel ||
+            WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return false;
+        auto& s = *channel->state;
+        const auto pid = DWORD(read(s.ready));
+        return pid && pid == GetProcessId(process) && !read(s.terminal) && !read(s.detached);
+    }
+    bool responsive(ULONGLONG now)
+    {
+        if (!attached()) return false;
+        auto& s = *channel->state;
+        const auto heartbeat = read(s.beat);
+        if (!heartbeat || heartbeat < sequence || read(s.reportedTopology) != s.topology) return false;
+        if (heartbeat > sequence) {
+            sequence = heartbeat;
+            advancedAt = now; // the receiver's monotonic clock, never the sender's
+        }
+        return i9::freshHeartbeat(now, advancedAt);
+    }
     void release()
     {
         if (process) CloseHandle(process);
         process = nullptr;
+        sequence = 0;
+        advancedAt = 0;
         channel.reset();
     }
     ~Child() { release(); }
 };
 
-Displays::Displays(Screens screens) : profile(Profile::startup()),
-    enumerate(screens ? screens : connectedDisplays) {}
+Displays::Displays(Screens screens, Clock clock, Wake notify) : profile(Profile::startup()),
+    enumerate(screens ? screens : connectedDisplays), heartbeatClock(clock), wake(notify) {}
 
 namespace {
 bool sameRoute(const DisplayPath& a, const DisplayPath& b)
@@ -325,6 +404,7 @@ HMONITOR resolveScreen(const std::vector<Screen>& screens, uint64_t home, uint64
 bool Displays::start(HWND owner)
 {
     if (!verifiedOwner()) return false;
+    uiThread = GetCurrentThreadId();
     input = owner;
     if (const auto key = displayKey()) {
         wchar_t name[64]{};
@@ -341,9 +421,14 @@ bool Displays::start(HWND owner)
         if (!ownerProcess || !generation || UINT_PTR(GetPropW(parent, group)) != generation) return false;
         incoming = std::make_unique<Channel>();
         if (!incoming->open(channel) || incoming->state->key != key ||
-            incoming->state->groupId != generation || requested() < 0) return false;
+            incoming->state->groupId != generation || incoming->state->coordinator != pid ||
+            !openSignal(incoming->state->stopMapping)) return false;
+        terminal = &incoming->state->terminal;
+        if (requested() < 0) return false;
         SetHandleInformation(channel, HANDLE_FLAG_INHERIT, 0);
     } else {
+        if (!openSignal(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                           0, sizeof(LONG64), nullptr))) return false;
         home = profile->managed ? profile->links.home : savedHome();
         if (home) {
             generation = GetTickCount64() | 1;
@@ -352,6 +437,15 @@ bool Displays::start(HWND owner)
     }
     refresh(false);
     return current != nullptr;
+}
+
+bool Displays::openSignal(HANDLE mapping)
+{
+    if (!mapping || mapping == INVALID_HANDLE_VALUE) return false;
+    stopMapping = mapping;
+    if (!SetHandleInformation(mapping, HANDLE_FLAG_INHERIT, 0)) return false;
+    signal = static_cast<LONG64*>(MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(LONG64)));
+    return signal != nullptr;
 }
 
 bool Displays::configure()
@@ -388,7 +482,10 @@ void Displays::refresh(bool spawn)
         // A satellite may notice a short disconnect on its own, after the
         // coordinator has already seen the monitor come back. Its ordinary
         // WM_CLOSE still exits with code zero. Remember why it had to exit.
-        if (!current && incoming) InterlockedExchange(&incoming->state->detached, 1);
+        if (!current && incoming) {
+            InterlockedExchange(&incoming->state->detached, 1);
+            InterlockedExchange(terminal, 1);
+        }
         return;
     }
     const bool resolved = home && current;
@@ -421,6 +518,9 @@ void Displays::refresh(bool spawn)
             child = std::make_unique<Child>();
             child->joined = GetTickCount64();
         }
+        // An unchanged rescan does not invalidate the entry. A changed
+        // physical route needs a fresh channel and a new UI receipt.
+        if (child->channel && !child->channel->state->route.matches(screen)) stop(*child);
         child->wanted = true;
         child->label = screen.label.empty() ? L"副屏" : screen.label;
     }
@@ -431,6 +531,11 @@ void Displays::launch(Child& child, uint64_t key)
     child.started = GetTickCount64();
     child.closingAt = 0;
     ++child.attempts;
+    const auto match = std::find_if(scan.matches.begin(), scan.matches.end(), [key](const ScreenMatch& item) {
+        return item.identity == ScreenIdentity::Unique && item.screen.key == key;
+    });
+    if (match == scan.matches.end()) return;
+    const auto& screen = match->screen;
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     const auto mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(Signals), nullptr);
     auto channel = std::make_unique<Channel>();
@@ -441,8 +546,17 @@ void Displays::launch(Child& child, uint64_t key)
     auto& s = *channel->state;
     s.key = key;
     s.groupId = generation;
-    InterlockedExchange(&s.request, active ? round : 0);
-    child.process = startDock(input, key, generation, mapping);
+    s.coordinator = GetCurrentProcessId();
+    s.route = {screen.paths.empty() ? DisplayPath{} : screen.paths.front(), screen.dpi,
+               screen.monitor.right - screen.monitor.left, screen.monitor.bottom - screen.monitor.top,
+               !screen.paths.empty()};
+    s.topology = LONG64(scan.revision);
+    HANDLE inherited{};
+    if (!DuplicateHandle(GetCurrentProcess(), stopMapping, GetCurrentProcess(), &inherited,
+                         0, TRUE, DUPLICATE_SAME_ACCESS)) return;
+    s.stopMapping = inherited;
+    child.process = startDock(input, key, generation, mapping, inherited);
+    CloseHandle(inherited);
     SetHandleInformation(mapping, HANDLE_FLAG_INHERIT, 0);
     if (child.process) child.channel = std::move(channel);
 }
@@ -455,36 +569,56 @@ bool Displays::connected() const
 
 LONG Displays::requested() const
 {
-    return incoming && incoming->state ? read(incoming->state->request) : 0;
+    if (!incoming || !signal) return 0;
+    if (read(*terminal)) return -1;
+    const auto word = read(*signal);
+    return word > 0 ? roundOf(word) : 0;
 }
 
-volatile LONG* Displays::cancellation() const
+bool Displays::presentationRequested() const
 {
-    return incoming ? &incoming->state->request : nullptr;
+    if (parent || !signal || active) return false;
+    const auto word = read(*signal);
+    return word > 0 && roundOf(word) != round;
 }
 
 void Displays::ready()
 {
-    if (incoming) InterlockedExchange(&incoming->state->ready, 1);
+    if (!incoming || uiThread != GetCurrentThreadId()) return;
+    heartbeat();
+    InterlockedExchange(&incoming->state->ready, LONG(GetCurrentProcessId()));
+}
+
+void Displays::heartbeat()
+{
+    if (!incoming || uiThread != GetCurrentThreadId()) return;
+    auto& s = *incoming->state;
+    const bool same = current && !quarantine && std::any_of(scan.matches.begin(), scan.matches.end(),
+        [&](const ScreenMatch& m) {
+            return m.identity == ScreenIdentity::Unique && m.screen.handle == current && m.screen.key == s.key &&
+                   s.route.matches(m.screen);
+        });
+    InterlockedExchange64(&s.reportedTopology, same ? s.topology : 0);
+    InterlockedIncrement64(&s.beat);
 }
 
 void Displays::desktopEdge(std::optional<unsigned> edge)
 {
-    if (incoming)
-        InterlockedExchange(&incoming->state->edge, edge && *edge < 4 ? LONG(1 + *edge) : 0);
+    if (!incoming || uiThread != GetCurrentThreadId()) return;
+    const LONG value = edge && *edge < 4 ? LONG(1 + *edge) : 0;
+    InterlockedExchange(&incoming->state->edge, stopPending() ? -value : value);
+    heartbeat();
 }
 
 std::optional<unsigned> Displays::desktopEdgeFor(uint64_t key) const
 {
     const auto it = running.find(key);
     if (it == running.end()) return {};
-    const auto& child = *it->second;
-    if (!child.process || child.closingAt || !child.channel || !child.wanted ||
-        WaitForSingleObject(child.process, 0) != WAIT_TIMEOUT) return {};
-    auto& state = *child.channel->state;
-    const auto edge = read(state.edge);
-    if (!read(state.ready) || read(state.detached) || edge < 1 || edge > 4) return {};
-    return unsigned(edge - 1);
+    auto& child = *it->second;
+    if (!child.responsive(heartbeatClock())) return {};
+    const auto edge = read(child.channel->state->edge);
+    if (!edge || edge < -4 || edge > 4 || (edge < 0) != stopPending()) return {};
+    return unsigned((edge < 0 ? -edge : edge) - 1);
 }
 
 bool Displays::requestHub(Hub action)
@@ -505,7 +639,7 @@ std::optional<Displays::Hub> Displays::takeHub()
         const auto intent = InterlockedExchange(&state.hub, 0);
         if (read(state.detached) || !read(state.ready)) continue;
         if (intent == LONG(Hub::Restore)) return Hub::Restore;
-        if (intent == LONG(Hub::Tray)) tray = true;
+        if (intent == LONG(Hub::Tray) && desktopEdgeFor(key)) tray = true;
     }
     return tray ? std::optional{Hub::Tray} : std::nullopt;
 }
@@ -516,46 +650,51 @@ void Displays::acknowledge(LONG request)
         InterlockedExchange(&incoming->state->confirmed, request);
 }
 
-void Displays::releaseWhenStopped(Child& child)
+void Displays::wakeChildren()
 {
-    // A rapid second F4 must not erase an unread stop before the satellite's
-    // worker or its modal UI loop has run. Only that generation's receipt can
-    // release it. Never overwrite the terminal close request or a newer stop.
-    auto& s = *child.channel->state;
-    const auto request = read(s.request);
-    if (request <= 0 || read(s.confirmed) != request ||
-        InterlockedCompareExchange(&s.request, 0, request) != request) return;
-    if (auto panel = panelOf(GetProcessId(child.process))) PostMessageW(panel, stopForPresentation, 0, 0);
+    for (const auto& [_, child] : running) {
+        if (!child->process || child->closingAt || WaitForSingleObject(child->process, 0) != WAIT_TIMEOUT) continue;
+        if (auto panel = panelOf(GetProcessId(child->process))) wake(panel, stopForPresentation, 0, 0);
+    }
+}
+
+bool Displays::requestPresentation()
+{
+    if (!signal || GetCurrentThreadId() != uiThread || (parent && !connected())) return false;
+    latch(signal, true);
+    wake(parent ? parent : input, stopForPresentation, 0, 0);
+    return true;
 }
 
 void Displays::present(bool enable)
 {
+    if (!signal) return;
     if (parent) {
-        if (enable) PostMessageW(parent, stopForPresentation, 0, 0);
+        if (enable && connected()) {
+            latch(signal, false);
+            wake(parent, stopForPresentation, 0, 0);
+        }
         return;
     }
     if (active == enable) return;
     active = enable;
-    began = GetTickCount64();
-    if (active) round = round >= LONG_MAX ? 1 : round + 1;
-    for (const auto& [_, child] : running) {
-        if (!child->process || child->closingAt || WaitForSingleObject(child->process, 0) != WAIT_TIMEOUT) continue;
-        if (!active) {
-            releaseWhenStopped(*child);
-            continue;
-        }
-        auto& state = *child->channel->state;
-        InterlockedExchange(&state.confirmed, 0);
-        InterlockedExchange(&state.request, round);
-        if (auto panel = panelOf(GetProcessId(child->process))) PostMessageW(panel, stopForPresentation, 0, 0);
+    // Exit is an intent. Only poll() can release a fully settled round.
+    if (!enable) {
+        InterlockedOr64(signal, exiting);
+        return;
     }
+    const auto word = latch(signal, true);
+    round = roundOf(word);
+    const auto now = GetTickCount64();
+    began = now - (DWORD(now) - DWORD(word));
+    wakeChildren();
 }
 
 void Displays::stop(Child& child)
 {
     if (!child.process || child.closingAt) return;
     child.closingAt = GetTickCount64();
-    InterlockedExchange(&child.channel->state->request, -1);
+    InterlockedExchange(&child.channel->state->terminal, 1);
     if (WaitForSingleObject(child.process, 0) == WAIT_TIMEOUT)
         if (auto panel = panelOf(GetProcessId(child.process))) PostMessageW(panel, WM_CLOSE, 0, 0);
     // Keep the handle and mapping. A successor must wait for the kernel to
@@ -567,15 +706,17 @@ Displays::Report Displays::poll(bool localStopped, bool allowStart)
     Report report{};
     if (parent) return report;
     const auto now = GetTickCount64();
+    const auto word = signal ? read(*signal) : 0;
+    const bool settling = word > 0 && roundOf(word) == round;
     const auto pending = [&](const std::wstring& label, ULONGLONG joined) {
         append(report.pending, label);
-        if (now >= std::max(began, joined) + 2000) report.timeout = true;
+        if (now >= std::max(began, joined) + i9::confirmationLimitMs) report.timeout = true;
     };
     if (active) {
         report.total = 1;
         if (localStopped) ++report.stopped;
-        else pending(L"主 Dock", 0);
     }
+    if (settling && !localStopped) pending(L"主 Dock", 0);
     for (auto it = running.begin(); it != running.end();) {
         auto& child = *it->second;
         auto retry = [&] {
@@ -603,28 +744,28 @@ Displays::Report Displays::poll(bool localStopped, bool allowStart)
         ++it;
         // A satellite can observe loss before the coordinator's next scan.
         // Its old receipt must not cover a replug while it still owns the mutex.
-        const bool ready = child.process && !child.closingAt && read(child.channel->state->ready) &&
-                           !read(child.channel->state->detached);
+        const bool attached = child.attached();
+        const bool ready = child.responsive(heartbeatClock());
         if (ready && now >= child.started + 15000) child.attempts = 0;
-        if (child.process && !ready && !child.closingAt && now >= child.started + 12000) {
+        if (child.process && !attached && !child.closingAt && now >= child.started + 12000) {
             // A slow or blocked child must really exit before retrying.
             stop(child);
             retry();
         }
-        if (child.gaveUp || (child.closingAt && now >= child.closingAt + 2500))
+        if (child.gaveUp || (child.closingAt && now >= child.closingAt + 2500) || (attached && !ready))
             append(report.unavailable, child.label);
         if (ready) ++report.ready;
-        if (!active) {
-            if (child.process && !child.closingAt && read(child.channel->state->request) > 0) {
-                releaseWhenStopped(child);
-                if (read(child.channel->state->request) > 0) pending(child.label, child.joined);
-            }
-            continue;
+        if (!settling) continue;
+        // A current stop receipt certifies disposal, not an interactive UI.
+        const bool confirmed = attached && read(child.channel->state->confirmed) == round;
+        if (active) {
+            ++report.total;
+            if (confirmed) ++report.stopped;
         }
-        ++report.total;
-        if (ready && read(child.channel->state->confirmed) == round) ++report.stopped;
-        else pending(child.label, child.joined);
+        if (!confirmed) pending(child.label, child.joined);
     }
+    if (settling && !active && (word & exiting) && report.pending.empty() &&
+        InterlockedCompareExchange64(signal, word | released, word) == word) wakeChildren();
     return report;
 }
 
@@ -645,6 +786,8 @@ Displays::~Displays()
         RemovePropW(input, group);
     if (instance) CloseHandle(instance);
     if (ownerProcess) CloseHandle(ownerProcess);
+    if (signal) UnmapViewOfFile(const_cast<LONG64*>(signal));
+    if (stopMapping) CloseHandle(stopMapping);
 }
 } // namespace vitra::dock
 

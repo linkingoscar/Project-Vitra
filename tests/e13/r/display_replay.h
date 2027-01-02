@@ -55,6 +55,7 @@ inline int satellite(HWND input, HWND owner, Displays& screens, bool third, void
         if (screens.requested() <= 0 || !SetPropW(owner, L"R4Third", input)) return 10;
         screens.ready();
         while (screens.connected()) {
+            screens.heartbeat();
             if (const auto round = screens.requested(); round > 0) screens.acknowledge(round);
             pump();
         }
@@ -82,6 +83,7 @@ inline int satellite(HWND input, HWND owner, Displays& screens, bool third, void
         return SetPropW(input, L"R4Retired", grant) != FALSE;
     };
     while (screens.connected()) {
+        screens.heartbeat();
         const auto round = screens.requested();
         if (round < 0) break;
         if (round > 0) {
@@ -108,7 +110,10 @@ inline int satellite(HWND input, HWND owner, Displays& screens, bool third, void
                 SetPropW(input, L"R4Released", grant);
                 previous = 0;
             }
-            const auto next = GetPropW(owner, L"R4Grant");
+            // A direct-disconnect grant belongs only to the current panel.
+            // Older F4 replays intentionally keep a stale owner-side grant.
+            const auto local = GetPropW(input, L"R4LocalGrant");
+            const auto next = local ? local : GetPropW(owner, L"R4Grant");
             if (next && next != grant) {
                 if (worker.joinable() || visual || brush) return 14;
                 grant = next;
@@ -119,13 +124,16 @@ inline int satellite(HWND input, HWND owner, Displays& screens, bool third, void
                 ShowWindow(visual, SW_SHOWNOACTIVATE);
                 if (!IsWindowVisible(visual)) return 16;
                 observed = false;
-                worker = std::jthread([&, signal = screens.cancellation()](std::stop_token token) {
-                    while (!token.stop_requested() && !InterlockedCompareExchange(signal, 0, 0)) Sleep(1);
+                worker = std::jthread([&](std::stop_token token) {
+                    while (!token.stop_requested() && !screens.stopPending()) Sleep(1);
                     observed = true;
                     while (!token.stop_requested() && GetPropW(owner, L"R4Hold")) Sleep(1);
                 });
                 SetPropW(input, L"R4Surface", visual);
                 SetPropW(input, L"R4Started", grant);
+            } else if (!grant && !worker.joinable() && !visual && !brush && !screens.stopPending()) {
+                if (const auto probe = GetPropW(input, L"R5CheckSolid"))
+                    SetPropW(input, L"R5Solid", probe);
             }
         }
         pump();
@@ -133,7 +141,10 @@ inline int satellite(HWND input, HWND owner, Displays& screens, bool third, void
     if (screens.requested() < 0) {
         if (worker.joinable()) {
             ShowWindow(visual, SW_HIDE);
-            worker.request_stop();
+            // The unblocked direct-disconnect worker must retire on the
+            // real terminal signal. F4 may have a deliberately held worker.
+            if (!screens.stopPending()) return 19;
+            if (!GetPropW(input, L"R4LocalGrant")) worker.request_stop();
             if (!retire()) return 13;
         }
         // Keep the panel, process, mapping and per-screen mutex alive even

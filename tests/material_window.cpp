@@ -455,9 +455,16 @@ void recovery(const wchar_t* exe, const fs::path& dir)
         return !app.visible(app.surface) && GetLayeredWindowAttributes(panel, nullptr, &alpha, nullptr) &&
                alpha == 255 && (!GetWindowDisplayAffinity(panel, &affinity) || affinity == WDA_NONE);
     };
-    const auto resume = [&] {
+    ULONGLONG slowestInput{};
+    const auto resume = [&](ULONGLONG released = 0) {
         auto approvals = property(L"TestConsentRequests");
         post(panel, WM_KEYDOWN, VK_F5);
+        if (released) {
+            app.wait([&] { return property(L"TestConsentRequests") == approvals + 1; },
+                     "visible Dock did not process F5");
+            slowestInput = std::max(slowestInput, GetTickCount64() - released);
+            require(slowestInput <= 2000, "fullscreen release to F5 handling exceeded 2 seconds");
+        }
         app.wait([&] { return app.showing(895) && property(L"TestConsentRequests") == approvals + 1; },
                  "explicit retry did not obtain a fresh source");
     };
@@ -514,10 +521,11 @@ void recovery(const wchar_t* exe, const fs::path& dir)
                      "solid Dock did not recover its committed position");
             require(GetTickCount64() - released <= 2000 && stopped() && stoppedReads == property(L"TestFrameReads") &&
                     approvals == property(L"TestConsentRequests"), "stale frame, delayed reveal or implicit consent");
-            resume();
+            resume(event == 4 ? released : 0);
         }
     }
-    std::printf("Recovery: device, sleep, lock, display and fullscreen x10, worst clear=%llu ms\n", slowest);
+    std::printf("Recovery: device, sleep, lock, display and fullscreen x10, worst clear=%llu ms, "
+                "fullscreen release to F5=%llu ms\n", slowest, slowestInput);
     editor = app.open(895);
     app.preview(editor, 625);
     post(GetDlgItem(editor, Editor::Apply), BM_CLICK, 0);
@@ -529,9 +537,12 @@ void recovery(const wchar_t* exe, const fs::path& dir)
         victim.start(625);
         auto edit = victim.open(625);
         victim.preview(edit, 750);
+        const auto began = GetTickCount64();
         require(TerminateProcess(victim.child.hProcess, 90) &&
-                WaitForSingleObject(victim.child.hProcess, 4000) == WAIT_OBJECT_0 &&
-                readProfile(config) == saved, "killed preview overwrote committed configuration");
+                WaitForSingleObject(victim.child.hProcess, 2000) == WAIT_OBJECT_0 &&
+                !victim.visible(victim.surface) && !victim.visible(victim.panelClass) &&
+                GetTickCount64() - began <= 2000, "interrupted process left a stale visual");
+        require(readProfile(config) == saved, "killed preview overwrote committed configuration");
     }
     Host finalApp(exe, true);
     finalApp.start(625);

@@ -55,6 +55,7 @@ void Tray::schedule()
 
 void Tray::install()
 {
+    registered = version4 = false;
     auto info = data();
     info.uFlags |= NIF_ICON | NIF_MESSAGE;
     info.uCallbackMessage = callback;
@@ -69,13 +70,27 @@ void Tray::install()
         schedule();
         return;
     }
-    cancel();
-    retryMs = 1000;
-    installed = true;
+    owned = registered = true;
     info.uFlags = 0;
     info.hIcon = nullptr;
     info.uVersion = NOTIFYICON_VERSION_4;
     version4 = notify(NIM_SETVERSION, info);
+    if (!version4) {
+        schedule();
+        return;
+    }
+    cancel();
+    retryMs = 1000;
+}
+
+void Tray::update()
+{
+    if (!window || waiting) return;
+    auto info = data();
+    if (registered && notify(NIM_MODIFY, info)) return;
+    // Revocation is immediate, including when SetTimer itself fails.
+    registered = version4 = false;
+    schedule();
 }
 
 void Tray::status(bool live, bool frost, bool presenting)
@@ -83,18 +98,14 @@ void Tray::status(bool live, bool frost, bool presenting)
     const auto next = presenting ? Mode::Presentation : !live ? Mode::Solid : frost ? Mode::Frost : Mode::Clear;
     if (mode == next) return;
     mode = next;
-    if (!window || waiting) return;
-    auto info = data();
-    if (!installed || !notify(NIM_MODIFY, info)) schedule();
+    update();
 }
 
 void Tray::groupStatus(const std::wstring& text)
 {
     if (text == group) return;
     group = text;
-    if (!window || waiting || !installed) return;
-    auto info = data();
-    if (!notify(NIM_MODIFY, info)) schedule();
+    update();
 }
 
 void Tray::stop()
@@ -103,8 +114,9 @@ void Tray::stop()
     cancel();
     auto info = data();
     window = nullptr;
-    if (installed) notify(NIM_DELETE, info);
-    installed = version4 = false;
+    registered = version4 = false;
+    if (owned) notify(NIM_DELETE, info);
+    owned = false;
 }
 
 POINT Tray::menuPoint(WPARAM w) const
@@ -136,7 +148,7 @@ std::optional<Tray::Event> Tray::handle(UINT msg, WPARAM w, LPARAM l)
 {
     if (!window) return {};
     if (isShellRestart(msg)) {
-        installed = version4 = false;
+        owned = false;
         install();
         return Event{};
     }
@@ -148,7 +160,7 @@ std::optional<Tray::Event> Tray::handle(UINT msg, WPARAM w, LPARAM l)
         return Event{};
     }
     if (msg != callback) return {};
-    if (!installed || (version4 ? HIWORD(l) != id : w != id || HIWORD(l))) return Event{};
+    if (!registered || (version4 ? HIWORD(l) != id : w != id || HIWORD(l))) return Event{};
 
     // In v4 an ordinary mouse-up is followed by NIN_SELECT or WM_CONTEXTMENU.
     // Accept only the terminal notification so a click opens exactly one menu.

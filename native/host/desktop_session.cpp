@@ -1,4 +1,5 @@
 #include "desktop_session.h"
+#include "displays.h"
 #include "last_frame.h"
 #include "capture_area.h"
 #include "monitor.h"
@@ -30,7 +31,7 @@ namespace vitra {
 
 DesktopSession::DesktopSession(HWND owner, HWND surface, HMONITOR monitor, SIZE extent,
                                DesktopView initial, UINT_PTR generation, std::shared_ptr<winrt::handle> cancellation,
-                               volatile LONG* groupRequest)
+                               const dock::Displays* groupRequest)
     : stop(std::move(cancellation)), groupStop(groupRequest), view(initial), input(owner), epoch(generation)
 {
     if (!stop || !stop->get()) throw winrt::hresult_invalid_argument();
@@ -59,9 +60,9 @@ DesktopSession::~DesktopSession()
 void DesktopSession::cancel() { SetEvent(stop->get()); }
 bool DesktopSession::cancelled() const
 {
-    // A busy satellite UI must not keep consuming frames until it processes
-    // a posted window message. Latch the request on the one-shot session.
-    if (groupStop && InterlockedCompareExchange(groupStop, 0, 0)) SetEvent(stop->get());
+    // Neither the coordinator nor the local UI pump is on the stop path.
+    // Latch group revocation or owner loss on this one-shot session.
+    if (groupStop && groupStop->stopPending()) SetEvent(stop->get());
     return WaitForSingleObject(stop->get(), 0) != WAIT_TIMEOUT;
 }
 
