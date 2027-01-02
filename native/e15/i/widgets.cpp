@@ -225,7 +225,9 @@ bool Widgets::Impl::Pane::draw(Reason reason)
         trace.finish(plan.frame, host.context, g::nowUs(), g::Outcome::Skipped);
         return true;
     }
-    const bool ok = host.canvas.submit(hwnd, face, view, look.colors) &&
+    const auto submitted = host.canvas.submit(hwnd, face, view, look.colors);
+    SetPropW(host.owner,L"didSubmit",HANDLE(UINT_PTR(submitted)));SetPropW(host.owner,L"after",HANDLE(UINT_PTR(protectedWindow(hwnd))));
+    const bool ok = submitted &&
                     (!host.requireExclusion || protectedWindow(hwnd));
     const auto sample = trace.finish(plan.frame, host.context, g::nowUs(),
                                      ok ? g::Outcome::Submitted : g::Outcome::Failed);
@@ -250,17 +252,21 @@ bool Widgets::Impl::Pane::place(RECT pixels, Style requested)
     geo.radiusDip = 21.f;
     face.confirmed = true;
     style = requested;
+    SetPropW(host.owner,L"placing",HANDLE(1));
     if (!face.fits(role) || size_t(pixels.right - pixels.left) * (pixels.bottom - pixels.top) > 16u*1024*1024) {
         hide();
         return false;
     }
     if (!hwnd && !create()) return false;
+    SetPropW(host.owner,L"placing",HANDLE(2));
     if (host.requireExclusion && !protectedWindow(hwnd)) {
         const auto enabled = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         const auto e = GetLastError();
         const auto before = protectedWindow(hwnd);
         const auto primed = before || host.canvas.prime(hwnd);
         std::fprintf(stderr, "widget exclusion enabled=%d error=%lu before=%d primed=%d\n", int(enabled), e, int(before), int(primed));
+        SetPropW(host.owner,L"enabled",HANDLE(UINT_PTR(enabled)));SetPropW(host.owner,L"err",HANDLE(UINT_PTR(e)));
+        SetPropW(host.owner,L"prime",HANDLE(UINT_PTR(primed)));
         if (!enabled || !primed) {
             hide();
             return false;
@@ -269,7 +275,9 @@ bool Widgets::Impl::Pane::place(RECT pixels, Style requested)
     visible = true;
     view.show(true);
     if (role == g::Role::Popup) view.key(VK_HOME);
+    SetPropW(host.owner,L"placing",HANDLE(3));
     if (!draw()) return false;
+    SetPropW(host.owner,L"placing",HANDLE(4));
     if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     return IsWindowVisible(hwnd) != FALSE;
 }

@@ -1623,9 +1623,15 @@ int run(HINSTANCE instance, VgHost& host)
         if (panel.bar && !panel.closing) {
             // WM_TIMER is low priority. Keep the same deadline even during
             // sustained posted messages. The HWND timer covers modal pumps.
+            static UINT_PTR spins{}, timeouts{}, checks{}, empty{}, messages[65536]{}, most{}, peak{}, zero{};
+            if ((++spins%4096)==0) {
+                SetPropW(panel.input,L"spins",HANDLE(spins));SetPropW(panel.input,L"empty",HANDLE(empty));
+                SetPropW(panel.input,L"checks",HANDLE(checks));SetPropW(panel.input,L"timeouts",HANDLE(timeouts));
+                SetPropW(panel.input,L"zero",HANDLE(zero));SetPropW(panel.input,L"most",HANDLE(most));SetPropW(panel.input,L"peak",HANDLE(peak));
+            }
             const auto now = GetTickCount64();
             if (now >= panel.nextCheck) {
-                panel.check();
+                ++checks; panel.check();
                 continue;
             }
             const auto timeout = panel.bar->motionWait(DWORD(panel.nextCheck - now),
@@ -1633,7 +1639,10 @@ int run(HINSTANCE instance, VgHost& host)
             const auto wait = MsgWaitForMultipleObjectsEx(0, nullptr, timeout,
                                                            QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if (wait == WAIT_FAILED) return 1;
-            if (wait == WAIT_TIMEOUT || !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) continue;
+            if (!timeout) ++zero;
+            if (wait == WAIT_TIMEOUT) {++timeouts; continue;}
+            if (!PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {++empty;continue;}
+            if (msg.message<65536 && ++messages[msg.message]>peak) {most=msg.message;peak=messages[most];}
             if (msg.message == WM_QUIT) break;
         } else if ((result = GetMessageW(&msg, nullptr, 0, 0)) <= 0) break;
         if (panel.desktop && panel.desktop->translate(msg)) continue;

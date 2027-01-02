@@ -148,6 +148,8 @@ struct Dock {
         try {
             awaitState([&] { return (target = visible(pid, type, name)) != nullptr; }, "missing product surface");
         } catch (...) {
+            for (auto n:{L"placing",L"enabled",L"err",L"prime",L"didSubmit",L"after"})
+                std::fprintf(stderr,"I9.1 %ls=%llu\n",n,prop(n));
             char label[128]{};
             WideCharToMultiByte(CP_UTF8, 0, name, -1, label, sizeof(label), nullptr, nullptr);
             std::fprintf(stderr, "tree waiting for %ls %s, panel=%d active=%llu live=%llu\n", type, label,
@@ -347,6 +349,10 @@ Totals observe(const Dock& dock, DWORD guard, bool pair, int seconds, int warmup
         if (at >= seconds) break;
         pump(1000);
     }
+    for (auto& m: tracked) if(m->satellite) {
+        for(auto n:{L"spins",L"empty",L"checks",L"timeouts",L"zero",L"most",L"peak"})
+            std::printf("I9.1 sat %ls=%llu\n",n,UINT_PTR(GetPropW(m->satellite,n)));
+    }
     totals.cpu = work * 100. / (totals.elapsed * cpus);
     totals.average = weighted / totals.elapsed;
     require(totals.intervals && totals.average > 0, "empty idle sample");
@@ -491,6 +497,7 @@ int wmain(int argc, wchar_t** argv) try
     require(path.filename() == L"VitraDockSynthetic.exe" && fs::is_regular_file(path), "expected synthetic image");
     fs::create_directories("i91-observe");
     if (argc == 3 && std::wstring_view(argv[2]) == L"--smoke") {
+        run(path, true, 0);
         run(path, false, 0);
     } else {
         require(argc == 4 && std::wstring_view(argv[2]) == L"--round" && wcslen(argv[3]) == 1 &&
