@@ -148,7 +148,7 @@ struct Dock {
         try {
             awaitState([&] { return (target = visible(pid, type, name)) != nullptr; }, "missing product surface");
         } catch (...) {
-            for (auto n:{L"placing",L"enabled",L"err",L"prime",L"didSubmit",L"after"})
+            for (auto n:{L"placing",L"enabled",L"err",L"prime",L"didSubmit",L"after",L"nonlayer",L"post"})
                 std::fprintf(stderr,"I9.1 %ls=%llu\n",n,prop(n));
             char label[128]{};
             WideCharToMultiByte(CP_UTF8, 0, name, -1, label, sizeof(label), nullptr, nullptr);
@@ -350,7 +350,10 @@ Totals observe(const Dock& dock, DWORD guard, bool pair, int seconds, int warmup
         pump(1000);
     }
     for (auto& m: tracked) if(m->satellite) {
-        for(auto n:{L"spins",L"empty",L"checks",L"timeouts",L"zero",L"most",L"peak"})
+        wchar_t windowClass[160]{};
+        GetClassNameW(HWND(GetPropW(m->satellite,L"paintHwnd")),windowClass,160);
+        std::printf("I9.1 class=%ls\n",windowClass);
+        for(auto n:{L"paintRole",L"update",L"spins",L"empty",L"checks",L"timeouts",L"zero",L"most",L"peak"})
             std::printf("I9.1 sat %ls=%llu\n",n,UINT_PTR(GetPropW(m->satellite,n)));
     }
     totals.cpu = work * 100. / (totals.elapsed * cpus);
@@ -375,6 +378,8 @@ void controls(const Dock& dock)
     dock.click(popup(L"控制中心"), Item::Widgets);
     dock.click(popup(L"组件中心"), Item::Clock);
     const auto clock = widget(L"时钟 ");
+    for (auto n:{L"placing",L"enabled",L"err",L"prime",L"didSubmit",L"after",L"nonlayer",L"post"})
+        std::fprintf(stderr,"I9.1 clock %ls=%llu\n",n,dock.prop(n));
     dock.click(popup(L"组件中心"), Item::Month);
     const auto calendar = widget(L"月历 ");
     const auto panel = popup(L"组件中心");

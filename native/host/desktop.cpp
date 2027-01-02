@@ -1642,6 +1642,11 @@ int run(HINSTANCE instance, VgHost& host)
             if (!timeout) ++zero;
             if (wait == WAIT_TIMEOUT) {++timeouts; continue;}
             if (!PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {++empty;continue;}
+            if (msg.message==WM_PAINT && !(spins%256)) {
+                SetPropW(panel.input,L"paintHwnd",msg.hwnd);
+                SetPropW(panel.input,L"update",HANDLE(UINT_PTR(GetUpdateRect(msg.hwnd,nullptr,FALSE))));
+                SetPropW(panel.input,L"paintRole",HANDLE(UINT_PTR(msg.hwnd==panel.input?1:msg.hwnd==panel.visual?2:3)));
+            }
             if (msg.message<65536 && ++messages[msg.message]>peak) {most=msg.message;peak=messages[most];}
             if (msg.message == WM_QUIT) break;
         } else if ((result = GetMessageW(&msg, nullptr, 0, 0)) <= 0) break;

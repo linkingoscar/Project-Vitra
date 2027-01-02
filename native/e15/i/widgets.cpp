@@ -260,14 +260,20 @@ bool Widgets::Impl::Pane::place(RECT pixels, Style requested)
     if (!hwnd && !create()) return false;
     SetPropW(host.owner,L"placing",HANDLE(2));
     if (host.requireExclusion && !protectedWindow(hwnd)) {
-        const auto enabled = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        const auto e = GetLastError();
-        const auto before = protectedWindow(hwnd);
-        const auto primed = before || host.canvas.prime(hwnd);
-        std::fprintf(stderr, "widget exclusion enabled=%d error=%lu before=%d primed=%d\n", int(enabled), e, int(before), int(primed));
+        auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd,GWL_EXSTYLE,style & ~WS_EX_LAYERED);
+        SetWindowLongPtrW(hwnd,GWL_EXSTYLE,style);
+        auto enabled = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        auto e = GetLastError();
         SetPropW(host.owner,L"enabled",HANDLE(UINT_PTR(enabled)));SetPropW(host.owner,L"err",HANDLE(UINT_PTR(e)));
-        SetPropW(host.owner,L"prime",HANDLE(UINT_PTR(primed)));
-        if (!enabled || !primed) {
+        if(!enabled || !protectedWindow(hwnd)) {
+            SetWindowLongPtrW(hwnd,GWL_EXSTYLE,style & ~WS_EX_LAYERED);
+            enabled=SetWindowDisplayAffinity(hwnd,WDA_EXCLUDEFROMCAPTURE);
+            SetPropW(host.owner,L"nonlayer",HANDLE(UINT_PTR(enabled)));
+            SetWindowLongPtrW(hwnd,GWL_EXSTYLE,style);
+            SetPropW(host.owner,L"post",HANDLE(UINT_PTR(protectedWindow(hwnd))));
+        }
+        if (!enabled || !protectedWindow(hwnd)) {
             hide();
             return false;
         }
