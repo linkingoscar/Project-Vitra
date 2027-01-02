@@ -147,8 +147,9 @@ def product(directory):
         dpi, step = (96, 120, 144, 192, 96)[phase], i%8+1
         misses = count if step == 1 and phase != 4 else 0
         require((row["items"], row["dpi"], row["step"]) == (count, dpi, step) and
-                row["hits"] == count-misses and row["misses"] == misses and row["cache_bytes"] > 0,
-                "unexpected decode or cache reuse")
+                row["hits"] == count-misses and row["misses"] == row["png_verified"] == misses and
+                row["cache_bytes"] > 0 and row["lookup_us"] is not None and row["foreground_us"] is not None,
+                "unexpected PNG decode, timing or cache reuse")
     widgets = read(directory, "widgets", {"layer"})
     require([(r["round"], r["layer"]) for r in widgets] ==
             [(n, layer) for n in range(1, 7) for layer in ("clock", "calendar")], "missing widget")
@@ -160,7 +161,8 @@ def product(directory):
     for key in ("retired_gdi", "retired_user"):
         require(not all(row[key] > prior[key] for row, prior in zip(lifetime[2:], lifetime[1:])),
                 "sustained UI object growth")
-    return dict(bitmap_paints=len(bitmaps), widget_submissions=len(widgets),
+    return dict(bitmap_paints=len(bitmaps), png_verified=sum(r["png_verified"] for r in bitmaps),
+                widget_submissions=len(widgets),
                 controls_delta_6_minus_2={k: controls[5][k]-controls[1][k]
                                          for k in ("gdi", "user", "handles", "threads", "private_mib")},
                 widgets_delta_6_minus_2={k: lifetime[5][k]-lifetime[1][k] for k in ("retired_gdi","retired_user")})

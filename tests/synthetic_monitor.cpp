@@ -37,10 +37,10 @@ void observeActivation(HWND input, ActivationResult result)
 dock::Tray::Notify scriptedTray()
 {
     // Synthetic hosts never call Explorer, even outside a tray-specific
-    // scenario. Acknowledge each version negotiation on the owning window,
-    // including the initial install.
+    // scenario. A failed negotiation leaves the previous receipt unchanged.
     return [](DWORD operation, NOTIFYICONDATAW& info) -> bool {
         if (operation == NIM_SETVERSION) {
+            if (GetPropW(info.hWnd, L"TestI91RejectTrayVersion")) return false;
             const auto count = UINT_PTR(GetPropW(info.hWnd, L"TestTrayVersion"));
             return info.uVersion == NOTIFYICON_VERSION_4 &&
                    SetPropW(info.hWnd, L"TestTrayVersion", reinterpret_cast<HANDLE>(count + 1));
@@ -108,7 +108,10 @@ dock::Displays::Screens scriptedDisplays()
     if (!n || n >= ARRAYSIZE(root)) return nullptr;
     const std::filesystem::path dir(root);
     if (dir.parent_path() != std::filesystem::current_path()) return nullptr;
-    if (pair && dir.filename().native().starts_with(L"cycle-")) return displayPair;
+    const auto& name = dir.filename().wstring();
+    if (pair && (name.starts_with(L"cycle-") ||
+                 (name.starts_with(L"VitraInstance-") && name.ends_with(L"-Tree") &&
+                  GetEnvironmentVariableW(L"VITRA_GUARD_TEMP", nullptr, 0)))) return displayPair;
     if (pair || !dir.filename().native().starts_with(L"VitraInstance-")) return nullptr;
     return [] {
         auto screens = displayPair();

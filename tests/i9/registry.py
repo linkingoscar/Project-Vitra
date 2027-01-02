@@ -131,6 +131,38 @@ def junit(path):
         yield {"id": case.attrib["name"], "status": status, "seconds": seconds}
 
 
+def capture_receipt(path):
+    # The two resolutions identify only generated test patterns. A report
+    # with a full-area rectangle is not evidence of reduced transfer.
+    expected = {"320x180": 0, "384x216": 0}
+    reduced = reports = total = 0
+    with path.open(encoding="ascii", newline="") as stream:
+        for row in csv.DictReader(stream):
+            w, h = int(row["width"]), int(row["height"])
+            key = f"{w}x{h}"
+            expected[key] += 1
+            n, size = int(row["frame"]), int(row["bytes"])
+            regions = int(row["regions"])
+            if (row["parity"] != "1" or n != expected[key] or not 0 < size <= 4*w*h
+                    or not 0 <= regions <= 16 or row["redraw"] != "1"):
+                raise ValueError("invalid frame, work or parity")
+            if regions and (row["enabled"] != "1" or row["sdk"] != "1" or row["arrivals"] != "1"):
+                raise ValueError("ambiguous damage report")
+            if size < w*h*4:
+                if n == 1 or not regions or row["valid"] != "1" or row["reason"] != "partial":
+                    raise ValueError("unsafe incremental transfer")
+                reduced += 1
+            for field in ("acquire_us", "copy_us", "flush_us", "release_us", "take_us", "elapsed_us"):
+                value = float(row[field])
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError("invalid WGC timing")
+            reports += int(regions > 0)
+            total += size
+    if min(expected.values()) < 2:
+        raise ValueError("missing window transition")
+    return dict(frames=expected, reports=reports, reduced=reduced, copied_bytes=total)
+
+
 def audit(job, build, cases):
     errors = []
     report = {"job": job, "runner": RUNNERS[job], "errors": errors}
@@ -189,6 +221,11 @@ def audit(job, build, cases):
         commands = {f"wgc-{i}" for i in range(1, LAYERS[job, "process"][1] + 1)}
         check("commands", commands, timings(), "exit0")
         check("ctest", tests, junit(build / "wgc.xml"), "run")
+    if "i9.p.wgc" in tests:
+        try:
+            report["capture"] = capture_receipt(build / "i91-wgc.csv")
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            errors.append(f"capture: invalid or missing receipt ({type(exc).__name__})")
     report["passed"] = not errors
     return report
 

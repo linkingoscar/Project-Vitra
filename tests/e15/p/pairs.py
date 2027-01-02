@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 from statistics import median
 import subprocess
 import time
@@ -21,6 +22,9 @@ INPUTS = ("tests/e15/p/trace.h", "tests/e15/p/warp.h", "tests/dock_4k_scene.h",
 FIELDS = ("tier,scene,step,source_ms,glass_cpu_ms,icons_ms,wait_ms,total_ms,"
           "copy_bytes,paint_bytes,redraw,reason,cache_bytes").split(",")
 MATRIX = "build/tests/e15/p/Release/vitra_e15_p_matrix.exe"
+# Forced two-group pilot 53306052856: 68.62 s max, 795.49 s slowest group.
+# Leave 12 minutes of the hour for the two builds, validation and uploads.
+TRIAL_LIMIT, GROUP_LIMIT = 120, 1440
 
 
 def digest(path):
@@ -36,13 +40,17 @@ def revision(root, expected):
     return dict(sha=commit, tree=tree, inputs={f: digest(root / f) for f in INPUTS})
 
 
-def build(root, identity):
-    start = time.monotonic()
-    commands = [
+def build_commands(sha):
+    return [
         ["cmake", "-S", ".", "-B", "build", "-G", "Visual Studio 17 2022", "-A", "x64",
-         "-DBUILD_TESTING=ON", "-DVITRA_SOURCE_REVISION=" + identity["sha"]],
+         "-DBUILD_TESTING=ON", "-DVITRA_SOURCE_REVISION=" + sha],
         ["cmake", "--build", "build", "--config", "Release", "--target", "vitra_e15_p_matrix",
          "--parallel", "4"]]
+
+
+def build(root, identity):
+    start = time.monotonic()
+    commands = build_commands(identity["sha"])
     require(not (root / "build").exists(), "expected a clean build directory")
     for cmd in commands:
         subprocess.run(cmd, cwd=root, check=True, timeout=600)
@@ -139,9 +147,11 @@ def report(data):
     return "\n".join(lines)+"\n"
 
 
-def replay(directory, expected):
+def replay(directory, expected, *, receipt=None):
     data = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
     require(data["versions"]["B"]["sha"] == expected, "wrong candidate")
+    if receipt is not None:
+        check_receipt(data, receipt)
     groups = []
     trials = data["trials"]
     require(len(trials) in (12, 24), "missing trials")
@@ -154,7 +164,43 @@ def replay(directory, expected):
                     and digest(path) == row["sha256"] and sample(path) == row["cases"], "receipt mismatch")
         groups.append(assess(rows))
     require(data["groups"] == groups and decide(groups) == data["decisions"], "decision mismatch")
+    if receipt is not None:
+        require("block" not in data["decisions"].values(), "blocked result")
+        require((directory / "comparison.md").read_text(encoding="utf-8") == report(data),
+                "missing or inconsistent comparison report")
     return data
+
+
+def check_receipt(data, receipt):
+    # Validate a downloaded run independently of the producer's exit status.
+    # No command or file path supplied by the archive is executed or followed.
+    def hex_id(value, size):
+        return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{%d}" % size, value)
+
+    def seconds(value):
+        return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+    require(data["passed"] is True and data["protocol"] == 1 and data["order"] == ORDER
+            and data["config"] == "Release/x64/WARP" and seconds(data["seconds"])
+            and (data["run"], data["attempt"]) == (receipt["run"], receipt["attempt"]),
+            "incomplete, stale or unsuccessful paired receipt")
+    ids = data["versions"]
+    require(set(ids) == {"A", "B"} and ids["A"]["sha"] == receipt["base"]
+            and ids["A"]["inputs"] == ids["B"]["inputs"], "wrong baseline or input mismatch")
+    for identity in ids.values():
+        require(hex_id(identity["sha"], 40) and hex_id(identity["tree"], 40)
+                and hex_id(identity["exe"], 64) and set(identity["inputs"]) == set(INPUTS)
+                and all(hex_id(v, 64) for v in identity["inputs"].values())
+                and seconds(identity["build_s"])
+                and identity["commands"] == build_commands(identity["sha"]), "invalid build identity")
+    trials = data["trials"]
+    require(not receipt["pilot"] or len(trials) == 24, "missing forced repeat")
+    require(data["max_trial_s"] == TRIAL_LIMIT and data["max_group_s"] == GROUP_LIMIT,
+            "unexpected time limits")
+    for offset in range(0, len(trials), 12):
+        durations = [r["seconds"] for r in trials[offset:offset+12]]
+        require(all(seconds(v) and v <= TRIAL_LIMIT for v in durations)
+                and sum(durations) < GROUP_LIMIT, "invalid or timed-out trial")
 
 
 def run(args):
@@ -168,7 +214,7 @@ def run(args):
     data = dict(protocol=1, versions=ids, run=os.environ["GITHUB_RUN_ID"],
                 attempt=os.environ["GITHUB_RUN_ATTEMPT"], os=platform.version(), cpus=os.cpu_count(),
                 image=os.getenv("ImageVersion"), config="Release/x64/WARP", order=ORDER,
-                max_trial_s=180, max_group_s=2160, trials=[], groups=[], passed=False)
+                max_trial_s=TRIAL_LIMIT, max_group_s=GROUP_LIMIT, trials=[], groups=[], passed=False)
     def save():
         (out / "summary.json").write_text(json.dumps(data, allow_nan=False, indent=2), encoding="utf-8")
     try:
@@ -218,8 +264,21 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--base", type=Path, required=True)
-    parser.add_argument("--candidate", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--base", type=Path)
+    mode.add_argument("--replay", type=Path, help="verify a downloaded paired artifact, no execution")
+    parser.add_argument("--candidate", type=Path)
     parser.add_argument("--base-sha", required=True)
     parser.add_argument("--pilot", action="store_true", help="exercise all 24 trials")
-    run(parser.parse_args())
+    args = parser.parse_args()
+    if args.replay is not None:
+        if args.candidate is not None:
+            parser.error("--candidate cannot be used with --replay")
+        receipt = dict(base=args.base_sha, run=os.environ["GITHUB_RUN_ID"],
+                       attempt=os.environ["GITHUB_RUN_ATTEMPT"], pilot=args.pilot)
+        verified = replay(args.replay, os.environ["GITHUB_SHA"], receipt=receipt)
+        print(f"Paired receipt verified: {len(verified['trials'])} matrices, {len(CASES)} cases")
+    elif args.candidate is None:
+        parser.error("--base requires --candidate")
+    else:
+        run(args)

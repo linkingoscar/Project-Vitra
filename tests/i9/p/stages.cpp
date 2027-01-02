@@ -4,8 +4,9 @@
 #include "probe.h"
 #include "i9/contracts.h"
 #include "e15/i/widgets.h"
-#include "icons.h"
+#include "icon_pack.h"
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <utility>
 
@@ -181,41 +182,63 @@ Pixels trace(Lens& lens, const Producer& source, Tier tier, std::ostream& out,
     return glass;
 }
 
-// Build private 32-bit alpha HICONs. No file, shell lookup or user artwork.
-atrium::IconImage decode(int index, int target)
-{
-    const int w = index%3 == 1 ? 32 : 64;
-    const int h = index%3 == 2 ? 32 : 64;
-    BITMAPINFO info{};
-    info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
-    void* data{};
-    const auto color = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &data, nullptr, 0);
-    const std::array<unsigned char, 64*8> clear{};
-    const auto mask = CreateBitmap(w, h, 1, 1, clear.data());
-    HICON handle{};
-    if (color && mask && data) {
-        auto* pixels = static_cast<uint32_t*>(data);
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x)
-                pixels[y*w+x] = x < 5 || y < 5 || x >= w-5 || y >= h-5 ? 0 :
-                    (x < w/2 ? 0x80387544u : 0xff976441u) + unsigned(index);
-        ICONINFO icon{TRUE, 0, 0, mask, color};
-        handle = CreateIconIndirect(&icon);
+// Encode fixture PNGs outside all timed intervals. Cold lookups use the same
+// bounded PNG reader, decoder and aspect-preserving scaler as a local pack.
+struct Pictures {
+    std::array<IconSource, 32> sources{};
+    const std::filesystem::path folder = std::filesystem::current_path() /
+        (L"I91Pictures-" + std::to_wstring(GetCurrentProcessId()));
+
+    void create()
+    {
+        constexpr CLSID encoder{0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
+        check(CreateDirectoryW(folder.c_str(), nullptr) != FALSE, "private PNG directory");
+        for (int i = 0; i < 32; ++i) {
+            auto& source = sources[i];
+            source.style = IconSource::Style::Pack;
+            source.picture = (folder / (std::to_wstring(i) + L".png")).native();
+            const int w = i%3 == 1 ? 32 : 64;
+            const int h = i%3 == 2 ? 32 : 64;
+            Gdiplus::Bitmap bitmap(w, h, PixelFormat32bppARGB);
+            {
+                Gdiplus::Graphics g(&bitmap);
+                Gdiplus::SolidBrush left(Gdiplus::Color(128, 112, 218, BYTE(80 + i)));
+                Gdiplus::SolidBrush right(Gdiplus::Color(255, 151, 100, BYTE(65 + i)));
+                check(g.Clear(Gdiplus::Color(0, 0, 0, 0)) == Gdiplus::Ok &&
+                      g.FillRectangle(&left, 4, 4, w/2-4, h-8) == Gdiplus::Ok &&
+                      g.FillRectangle(&right, w/2, 4, w/2-4, h-8) == Gdiplus::Ok, "paint alpha PNG");
+            }
+            check(bitmap.Save(source.picture.c_str(), &encoder) == Gdiplus::Ok, "encode alpha PNG");
+        }
     }
-    if (mask) DeleteObject(mask);
-    if (color) DeleteObject(color);
-    check(handle != nullptr, "synthetic alpha icon");
-    struct Release { HICON h; ~Release() { DestroyIcon(h); } } release{handle};
-    auto image = decodeIcon(handle, target);
-    check(!image.Empty() && image.width == target && image.height == target && image.Data()[3] == 0 &&
-          image.Data()[(target*target/2 + target/2)*4 + 3] > 0, "decoded bitmap alpha or extent");
-    return image;
+
+    ~Pictures()
+    {
+        for (const auto& source : sources)
+            if (!source.picture.empty()) DeleteFileW(source.picture.c_str());
+        if (!sources.front().picture.empty()) RemoveDirectoryW(folder.c_str());
+    }
+};
+
+void verifyBitmap(const atrium::IconImage& image, int index, int target)
+{
+    check(!image.Empty() && image.width == target && image.height == target, "decoded PNG extent");
+    const auto alpha = [&](int x, int y) {
+        return image.Data()[(y*target+x)*4 + 3];
+    };
+    const auto half = alpha(3*target/8, target/2);
+    check(alpha(0, 0) == 0 && half >= 124 && half <= 132 && alpha(5*target/8, target/2) >= 250,
+          "decoded PNG alpha");
+    check((alpha(target/5, target/2) == 0) == (index%3 == 1) &&
+          (alpha(5*target/8, target/5) == 0) == (index%3 == 2), "decoded PNG aspect ratio");
 }
 
 void bitmaps()
 {
+    Pictures pictures;
+    pictures.create();
     auto out = csv("i91-observe/bitmaps.csv",
-        "items,dpi,step,misses,hits,cache_bytes,lookup_us,foreground_us,paint_bytes");
+        "items,dpi,step,misses,hits,cache_bytes,lookup_us,foreground_us,paint_bytes,png_verified");
     for (int count : {8, 16, 32}) {
         atrium::AppIconCache cache;
         for (int dpi : {96, 120, 144, 192, 96}) {
@@ -233,7 +256,7 @@ void bitmaps()
                 for (int i = 0; i < count; ++i) {
                     const atrium::IconKey key{std::to_wstring(i), width};
                     if (!cache.icons.contains(key)) {
-                        cache.InsertIcon(key, decode(i, width));
+                        cache.InsertIcon(key, loadDecoratedIcon(pictures.sources[i], width));
                         ++misses;
                     }
                     auto& tile = art.tiles[i];
@@ -245,13 +268,20 @@ void bitmaps()
                 const auto painted = repaintArt(layer.data(), widthOf(overlay), heightOf(overlay), t.scale, art, step == 1);
                 const auto end = nowUs();
                 check(!misses || (step == 1 && misses == unsigned(count)), "cold/warm cache");
+                unsigned verified{};
+                if (misses)
+                    for (int i = 0; i < count; ++i) {
+                        verifyBitmap(art.tiles[i].icon, i, width);
+                        ++verified;
+                    }
                 if (step == 1 || step == 8) {
                     Pixels reference(layer.size());
                     paintArt(reference.data(), widthOf(overlay), heightOf(overlay), t.scale, art);
                     check(reference == layer, "bitmap repaint mismatch");
                 }
                 out << count << ',' << dpi << ',' << step << ',' << misses << ',' << count-misses << ','
-                    << cache.cacheBytes << ',' << paint-begin << ',' << end-paint << ',' << pixels(painted)*4 << '\n';
+                    << cache.cacheBytes << ',' << paint-begin << ',' << end-paint << ',' << pixels(painted)*4
+                    << ',' << verified << '\n';
             }
         }
     }

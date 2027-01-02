@@ -15,6 +15,9 @@ on:
 permissions:
   contents: read
 
+env:
+  BASE_REVISION: 7ff0ddccf73fed7b05b62edd2d68788d2696ffbb
+
 concurrency:
   group: glass-${{ github.ref }}
   cancel-in-progress: true
@@ -121,9 +124,9 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item "build/synthetic/$target/release/VitraGlass.exe" build/Release/VitraGlassSynthetic.exe
           Copy-Item "build/synthetic/$target/release/VitraDock.exe" build/Release/VitraDockSynthetic.exe
-          foreach ($marker in 'VitraGuardFixtureBar','TestI91Ready','VITRA_GUARD_TEMP') {
+          foreach ($marker in 'VitraGuardFixtureBar','TestI91Ready','VITRA_GUARD_TEMP','TestI91RejectTrayVersion') {
             $needle = [Text.Encoding]::Latin1.GetString([Text.Encoding]::Unicode.GetBytes($marker))
-            foreach ($app in 'VitraDock','VitraDockSynthetic') {
+            foreach ($app in 'VitraDock','VitraGlass','VitraDockSynthetic') {
               $image = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("build/Release/$app.exe"))
               if ($image.Contains($needle) -ne ($app -eq 'VitraDockSynthetic')) { throw "Guard isolation failed for $app" }
             }
@@ -412,8 +415,6 @@ jobs:
     name: I9 / paired Release
     runs-on: windows-2022
     timeout-minutes: 60
-    env:
-      BASE_REVISION: 7ff0ddccf73fed7b05b62edd2d68788d2696ffbb
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -450,7 +451,10 @@ jobs:
     needs: [wgc, offscreen, paired, diagnostics, graphics-debug]
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 5
     steps:
       - name: Require all independent Windows results for this revision
         env:
@@ -463,3 +467,17 @@ jobs:
           echo "$GITHUB_SHA WGC=$WGC offscreen=$OFFSCREEN"
           echo "paired=$PAIRED diagnostics=$DIAGNOSTICS"
           test "$WGC" = success && test "$OFFSCREEN" = success && test "$PAIRED" = success && test "$DIAGNOSTICS" = success && test "$GRAPHICS" = success
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Retrieve the actual published matrix archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --name Vitra-I91-paired --dir paired
+      - name: Recompute every measurement and decision for this run
+        env:
+          FORCE_REPEAT: ${{ inputs.force_repeat }}
+        run: |
+          options=()
+          if [[ "$FORCE_REPEAT" == true ]]; then options+=(--pilot); fi
+          python3 -B -X utf8 tests/e15/p/pairs.py --replay paired --base-sha "$BASE_REVISION" "${options[@]}"

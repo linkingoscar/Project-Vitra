@@ -21,6 +21,20 @@ class RegistryTests(unittest.TestCase):
         for i in range(1, 5):
             self.junit(f"repeat-{i}", self.cases["offscreen", "repeat"])
         self.cargo()
+        self.write("i91-wgc.csv", "width,height,frame,bytes,redraw,regions,parity,acquire_us,"
+                   "copy_us,flush_us,release_us,take_us,elapsed_us\n" + "".join(
+                       f"{w},{h},{i},{w*h*4},1,0,1,2,1,1,1,6,2000\n"
+                       for w, h in [(320, 180), (384, 216)] for i in (1, 2)))
+
+    def test_capture_receipt_requires_both_windows_and_proven_partial_copies(self):
+        path = self.root / "i91-wgc.csv"
+        content = path.read_text()
+        for invalid in ("", content.replace("320,180,2,230400", "320,180,2,128"),
+                        content.replace("384,216,2", "384,216,3")):
+            self.write("i91-wgc.csv", invalid)
+            self.assertTrue(any(e.startswith("capture:") for e in self.errors()))
+        path.unlink()
+        self.assertTrue(any(e.startswith("capture:") for e in self.errors()))
 
     def write(self, name, data):
         (self.root / name).write_text(data, encoding="utf-8")

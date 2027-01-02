@@ -69,6 +69,58 @@ void blocked(const Child& dock, const Integration& ui, const ShellFixture& shell
     ui.firstPage();
 }
 
+void loseTray(const Child& dock, const Integration& ui, const ShellFixture& shell, PCWSTR issue)
+{
+    // Target only our child. Let Tray::install and its own retry timer
+    // negotiate the icon version, never send a Shell broadcast.
+    const auto restart = RegisterWindowMessageW(L"TaskbarCreated");
+    const auto version = dock.value(L"TestTrayVersion");
+    require(restart && version && dock.value(L"TestI91Ready") && shell.guardPid() &&
+            Integration::owner(dock.panel) == dock.process.dwProcessId &&
+            SetPropW(dock.panel, L"TestI91RejectTrayVersion", dock.panel), "tray fault not armed");
+    ui.send(dock.panel, restart);
+    dock.wait([&] {
+        return !dock.value(L"TestI91Ready") && !shell.guardPid() && ui.note(L"偏好 融合") &&
+               ui.note(L"实际 共存") && ui.note(L"守护未就绪") && ui.note(issue);
+    }, "lost tray entry did not disarm takeover");
+    require(dock.value(L"TestTrayVersion") == version && fs::is_empty(shell.dir) &&
+            IsWindowVisible(shell.bar) && shell.value(L"VitraFixtureWorkspace") == 1 &&
+            RemovePropW(dock.panel, L"TestI91RejectTrayVersion"), "tray loss left an active lease");
+    dock.wait([&] {
+        return dock.value(L"TestTrayVersion") > version && dock.value(L"TestI91Ready");
+    }, "tray did not recover through version negotiation and readiness checks");
+}
+
+void trayAndUserEdit(const Child& dock, const Integration& ui, const ShellFixture& shell, const Profile& profile)
+{
+    invoke(dock, ui, Item::Fusion, Result::Accepted);
+    dock.wait([&] { return ui.note(L"实际 融合") && ui.note(L"守护已就绪"); }, "fusion not armed");
+    const auto first = pending(shell);
+    const auto preference = sealed(profile);
+    loseTray(dock, ui, shell, L"部分屏幕未就绪");
+    dock.wait([&] { return ui.note(L"实际 融合") && ui.note(L"守护已就绪"); }, "fusion not rearmed");
+    const auto second = pending(shell);
+    require(!first.hide && !second.hide && first.generation != second.generation &&
+            shell.value(L"VitraFixtureFlags") == 4 && shell.value(L"VitraFixtureWorkspace") == 2 &&
+            sealed(profile) == preference, "tray retry reused stale ownership or changed preference");
+
+    // The simulated user cleared both bits. The port stores bits + 1.
+    // Publish the matching work area before the guard can observe the edit.
+    const auto writes = shell.value(L"VitraFixtureWrites");
+    require(Integration::owner(shell.bar) == GetProcessId(shell.process) &&
+            SetPropW(shell.bar, L"VitraFixtureWorkspace", HANDLE(UINT_PTR(1))) &&
+            SetPropW(shell.bar, L"VitraFixtureFlags", HANDLE(UINT_PTR(1))), "user edit injection");
+    dock.wait([&] { return ui.note(L"实际 共存") && ui.note(L"琉境已让出控制"); }, "user edit missed");
+    loseTray(dock, ui, shell, L"琉境已让出控制");
+    require(!shell.guardPid() && ui.note(L"实际 共存") && ui.note(L"琉境已让出控制") &&
+            sealed(profile) == preference, "tray retry overrode the user edit");
+    invoke(dock, ui, Item::Restore, Result::Accepted, true);
+    dock.wait([&] { return ui.note(L"偏好 共存") && ui.note(L"已让出控制，保留系统更改"); },
+              "restore did not report relinquished ownership");
+    require(dock.value(L"TestI91Lease") == second.generation &&
+            shell.value(L"VitraFixtureWrites") == writes, "restore rewrote the external edit");
+}
+
 void exercise(PCWSTR path)
 {
     require(SetEnvironmentVariableW(L"VITRA_TEST_DISPLAY_PAIR", nullptr), "single display fixture");
@@ -172,11 +224,17 @@ void exercise(PCWSTR path)
         const Integration ui(dock.panel);
         require(ui.note(L"偏好 共存") && ui.note(L"实际 共存") && sealed(profile) == coexist,
                 "retry did not survive restart");
+        restored(shell);
+        trayAndUserEdit(dock, ui, shell, profile);
         dock.checkSolid(0);
         dock.finish();
     }
-    restored(shell);
+    require(!shell.guardPid() && fs::is_empty(shell.dir) && IsWindowVisible(shell.bar) &&
+            shell.value(L"VitraFixtureFlags") == 1 && shell.value(L"VitraFixtureWorkspace") == 1,
+            "shutdown did not preserve the user taskbar and workspace");
     require(profile.settled() && dock_fixture::clearProfile(profile.root, profile.tag), "private cleanup");
+    std::puts("I9.1 F02-4/6: tray version rejected -> guard exits -> verified retry with new lease; "
+              "user edit -> relinquished -> tray retry and restore preserve external flags");
     std::puts("I9.1 R5/C13: blocked save -> no system write; fusion -> stale workspace -> pending UI "
               "-> readback repaired, preference blocked -> retry -> restart in coexistence, no capture");
 }
