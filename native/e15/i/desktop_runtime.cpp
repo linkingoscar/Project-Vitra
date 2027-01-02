@@ -400,7 +400,6 @@ struct DesktopRuntime::Impl {
 #ifdef VITRA_GUARD_FIXTURE
             const auto& c = intent.command;
             if (shellEnabled() && (c.action == Action::RestoreWindows ||
-                                  c.action == Action::AddClock || c.action == Action::AddCalendar ||
                                   c.action == Action::SelectFusion || c.action == Action::SelectImmersive)) {
                 SetPropW(owner, L"TestI91Action", HANDLE(UINT_PTR(c.action)));
                 SetPropW(owner, L"TestI91Screen", HANDLE(c.context.screen));
