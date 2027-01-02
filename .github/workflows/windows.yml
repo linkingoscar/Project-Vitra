@@ -33,11 +33,22 @@ jobs:
           # Fail on the first error. Keep the child exit code for failures
           # before WGC or the CRT can finish writing its console diagnostics.
           foreach ($attempt in 1..12) {
-            & ./build/Release/vitra_wgc_window.exe
+            python -B -X utf8 tests/i9/registry.py time "wgc-$attempt" ./build/Release/vitra_wgc_window.exe
             Write-Host "WGC process $attempt exit=$LASTEXITCODE"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          ctest --test-dir build -C Release -R '^desktop[.]wgc_window$' --verbose --no-tests=error
+          ctest --test-dir build -C Release -R '^desktop[.]wgc_window$' --verbose --no-tests=error --output-junit "$PWD/build/wgc.xml"
+      - name: Check I9 WGC repetitions and CTest receipt
+        if: always()
+        run: python -B -X utf8 tests/i9/registry.py wgc
+      - name: Save WGC counts and timing
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Vitra-I9-wgc
+          path: build/i9-wgc.json
+          retention-days: 14
+          if-no-files-found: error
       - name: Report WGC test crash location
         if: failure()
         shell: pwsh
@@ -87,12 +98,12 @@ jobs:
       - name: Configure Visual Studio 2022
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON "-DVITRA_SOURCE_REVISION=$env:GITHUB_SHA"
       - name: Compile the native host, ABI checks, HLSL, demo and tests
-        run: cmake --build build --config Release --parallel 4
+        run: python -B -X utf8 tests/i9/registry.py time native cmake --build build --config Release --parallel 4
       - name: Link Rust controller and run workspace tests
         run: |
           $env:VITRA_NATIVE_DIR = (Resolve-Path build/Release).Path
           $target = 'x86_64-pc-windows-msvc'
-          cargo test --release --locked --workspace --target $target --target-dir build/cargo
+          python -B -X utf8 tests/i9/registry.py time rust cargo test --release --locked --workspace --target $target --target-dir build/cargo --color never -- --format pretty
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo build --release --locked -p vitra-app --bins --target $target --target-dir build/cargo
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -103,7 +114,10 @@ jobs:
           Copy-Item "build/synthetic/$target/release/VitraGlass.exe" build/Release/VitraGlassSynthetic.exe
           Copy-Item "build/synthetic/$target/release/VitraDock.exe" build/Release/VitraDockSynthetic.exe
       - name: Verify synthetic frames and window behavior without desktop capture
-        run: ctest --test-dir build -C Release --verbose --no-tests=error --output-junit "$PWD/build/checks.xml"
+        run: |
+          ctest --test-dir build -C Release --show-only=json-v1 > build/discovered.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir build -C Release --verbose --no-tests=error --output-junit "$PWD/build/checks.xml"
       - name: Check E15 coverage and report executed scenarios
         if: success() || (failure() && hashFiles('Project-Vitra/build/checks.xml') != '')
         run: |
@@ -151,7 +165,22 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Repeat Dock restart, repair, launcher conflicts and presentation recovery
-        run: ctest --test-dir build -C Release -R '^dock[.](window|repair|grid|cycle)$' --repeat until-fail:4 --output-on-failure --no-tests=error
+        run: |
+          foreach ($round in 1..4) {
+            ctest --test-dir build -C Release -R '^dock[.](window|repair|grid|cycle)$' --output-junit "$PWD/build/repeat-$round.xml" --output-on-failure --no-tests=error
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Check I9 inventory against discovery, Rust, JUnit and all repeats
+        if: always()
+        run: python -B -X utf8 tests/i9/registry.py offscreen
+      - name: Save I9 numeric evidence without raw logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Vitra-I9-offscreen
+          path: Project-Vitra/build/i9-offscreen.json
+          retention-days: 14
+          if-no-files-found: error
       - name: Verify and stage portable executables with licenses and checksums
         env:
           VSLANG: '1033'
@@ -282,3 +311,18 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+
+  acceptance:
+    name: I9 / required suites
+    needs: [wgc, offscreen]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require both independent Windows results for this revision
+        env:
+          WGC: ${{ needs.wgc.result }}
+          OFFSCREEN: ${{ needs.offscreen.result }}
+        run: |
+          echo "$GITHUB_SHA WGC=$WGC offscreen=$OFFSCREEN"
+          test "$WGC" = success && test "$OFFSCREEN" = success

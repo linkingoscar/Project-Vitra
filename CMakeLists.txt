@@ -241,6 +241,7 @@ if(BUILD_TESTING)
     include(tests/line_test.cmake)
     add_subdirectory(tests/e13)
     add_subdirectory(tests/e15)
+    add_subdirectory(tests/i9)
     # Reading a sealed profile pulls in display preflight. These standalone
     # tests use the same link-time source as the other host fixtures.
     foreach(fixture IN ITEMS vitra_e13_i_layout vitra_e13_l_layout vitra_e13_s_icons)
