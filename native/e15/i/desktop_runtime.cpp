@@ -435,6 +435,7 @@ struct DesktopRuntime::Impl {
         SetWindowDisplayAffinity(ui.panel(), WDA_EXCLUDEFROMCAPTURE);
         WidgetRoutes callbacks;
         callbacks.stopCapture = [this] { enterPresentation(); };
+        callbacks.exclusionFailed = [this] { stopCapture(); };
         callbacks.timeChanged = [this] { changed(); };
         callbacks.pin = [this] { defer(Action::AddCalendar, here); };
         callbacks.hide = [this](uint64_t id) { defer(Action::Update, here, id); };

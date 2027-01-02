@@ -14,6 +14,7 @@ struct WidgetRoutes {
     std::function<void()> pin, stopCapture, timeChanged;
     std::function<void(std::uint64_t)> hide;
     std::function<void(std::uint64_t, FrameSample)> sample;
+    std::function<void()> exclusionFailed;
 };
 
 // Owned by one screen's STA. Existing host GDI+ startup must outlive this.

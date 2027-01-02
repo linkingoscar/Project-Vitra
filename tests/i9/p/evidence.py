@@ -116,6 +116,7 @@ def process(directory, name, pair=False, full=0):
         by_tick[row["index"]].append(row)
     cpus = raw[0]["cpus"]
     total = weighted = peak = last_time = last_mib = 0
+    cpu_ticks = Counter()
     for i, (index, readings) in enumerate(by_tick.items()):
         require(i == index and len(readings) == len(expected) and {r["role"] for r in readings} == expected,
                 "missing, replaced or repeated process")
@@ -124,6 +125,8 @@ def process(directory, name, pair=False, full=0):
                     r["handles"] > 0 and r["threads"] > 0 for r in readings), "bad process counter")
         mib = sum(r["private_mib"] for r in readings)
         delta = sum(r["cpu_delta_100ns"] for r in readings)
+        for r in readings:
+            cpu_ticks[r["role"]] += r["cpu_delta_100ns"]
         require(0 < at-last_time < 5 if i else at == 0 and delta == 0, "unobserved sampling interval")
         total += delta
         if i:
@@ -136,6 +139,7 @@ def process(directory, name, pair=False, full=0):
         require(math.isclose(summary[key], value, rel_tol=1e-7), "tree summary inconsistent")
     if full:
         require(summary["tree_cpu_pct"] <= .5 and summary["mean_private_mib"] <= 150, "idle budget")
+    summary["by_role_cpu_pct"] = {k: 100*v/(1e7*cpus*last_time) for k, v in cpu_ticks.items()}
     return summary
 
 
