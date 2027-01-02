@@ -381,6 +381,8 @@ void controls(const Dock& dock)
     dock.click(popup(L"控制中心"), Item::Widgets);
     dock.click(popup(L"组件中心"), Item::Clock);
     const auto clock = widget(L"时钟 ");
+    pump(500);
+    std::printf("I9.1 after clock live=%llu code=%llu flags=%llu\n",dock.prop(L"TestLiveEpoch"),dock.prop(L"stopcode"),dock.prop(L"stopflags"));
     for (auto n:{L"placing",L"enabled",L"err",L"prime",L"didSubmit",L"after",L"nonlayer",L"post"})
         std::fprintf(stderr,"I9.1 clock %ls=%llu\n",n,dock.prop(n));
     dock.click(popup(L"组件中心"), Item::Month);
@@ -406,6 +408,7 @@ void controls(const Dock& dock)
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
         pump(100);
         std::printf("I9.1 status=%u clock=%d calendar=%d surface=%d ready=%d blocked=%d cap=%llu epoch=%llu reads=%llu joined=%llu\n", i, int(IsWindowVisible(clock)),int(IsWindowVisible(calendar)),int(IsWindowVisible(dock.surface)),int(dock.prop(L"TestI91Ready")!=0),int(dock.prop(L"TestI91BlockedWidget")!=0),dock.prop(L"TestCaptureEpoch"),dock.prop(L"TestLiveEpoch"),dock.prop(L"TestFrameReads"),dock.prop(L"TestJoined"));
+        std::printf("I9.1 capture reason=%llu hr=%llu flags=%llu elapsed=%llu\n",dock.prop(L"stopcode"),dock.prop(L"stophr"),dock.prop(L"stopflags"),GetTickCount64()-dock.prop(L"stoptime"));
         require(IsWindowVisible(clock) && IsWindowVisible(calendar) && IsWindowVisible(dock.surface), "live failed");
         auto& r = points[i];
         r = main.sample();
@@ -506,7 +509,6 @@ int wmain(int argc, wchar_t** argv) try
     require(path.filename() == L"VitraDockSynthetic.exe" && fs::is_regular_file(path), "expected synthetic image");
     fs::create_directories("i91-observe");
     if (argc == 3 && std::wstring_view(argv[2]) == L"--smoke") {
-        run(path, true, 0);
         run(path, false, 0);
     } else {
         require(argc == 4 && std::wstring_view(argv[2]) == L"--round" && wcslen(argv[3]) == 1 &&

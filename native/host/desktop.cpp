@@ -308,6 +308,12 @@ struct Panel {
     void pause(const wchar_t* reason, uint32_t code = VG_REVOKED, HRESULT hr = S_OK,
                Stop stop = Stop::Revoke)
     {
+        if (input && bar) {
+            SetPropW(input, L"stopcode",HANDLE(UINT_PTR(code)));
+            SetPropW(input, L"stophr",HANDLE(UINT_PTR(unsigned(hr))));
+            SetPropW(input, L"stopflags",HANDLE(UINT_PTR(1+2*excluded(input)+4*excluded(visual)+8*bar->excluded()+16*(desktop && desktop->excluded()))));
+            SetPropW(input, L"stoptime",HANDLE(UINT_PTR(GetTickCount64())));
+        }
         const bool authorized = grant == CaptureGrant::Session ||
             (grant == CaptureGrant::Reveal && stop == Stop::Retract);
         pendingResume = authorized && stop != Stop::Revoke && bar && !demo && !suspended() &&
