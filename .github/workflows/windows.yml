@@ -78,9 +78,9 @@ jobs:
       - run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cmake -S . -B build -A x64 -DBUILD_TESTING=ON "-DVITRA_SOURCE_REVISION=$env:GITHUB_SHA"
-          cmake --build build --config Release --parallel 4 --target vitra_synthetic_host vitra_res vitra_synthetic vitra_i9_p_tree vitra_i9_r_recovery
+          cmake --build build --config Release --parallel 4 --target vitra_synthetic_host vitra_res vitra_synthetic vitra_i9_p_tree vitra_i9_p_stages vitra_i9_r_recovery
           $env:VITRA_NATIVE_DIR = (Resolve-Path build/Release).Path
           $target = 'x86_64-pc-windows-msvc'
           cargo build --release --locked -p vitra-app --bin VitraDock --features synthetic --target $target --target-dir build/synthetic
           Copy-Item "build/synthetic/$target/release/VitraDock.exe" build/Release/VitraDockSynthetic.exe
-          ctest --test-dir build -C Release -R '^i9[.](p[.]tree|r[.]recovery)$' --verbose --no-tests=error
+          ctest --test-dir build -C Release -R '^i9[.](p[.](tree|stages|evidence)|r[.]recovery)$' --verbose --no-tests=error
