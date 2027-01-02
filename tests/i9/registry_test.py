@@ -78,7 +78,7 @@ class RegistryTests(unittest.TestCase):
     def test_wgc_exit_and_junit_are_separate(self):
         rows = [{"id": f"wgc-{i}", "exit": 0, "seconds": 1} for i in range(1, 13)]
         self.write("i9-times.jsonl", "\n".join(map(json.dumps, rows)))
-        self.junit("wgc", ["desktop.wgc_window"])
+        self.junit("wgc", self.cases["wgc", "ctest"])
         self.assertEqual(self.errors("wgc"), [])
         rows[0]["exit"] = 77
         rows[-1] = rows[1]

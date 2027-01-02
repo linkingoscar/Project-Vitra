@@ -13,6 +13,12 @@ class MonitorCapture {
 public:
 #ifdef VITRA_WGC_TEST_WINDOW
     MonitorCapture(const atrium::Gpu& gpu, HWND ownedTestWindow, int width, int height, HANDLE cancel);
+    struct Sample {
+        bool sdk{}, enabled{};
+        unsigned arrivals{};
+        double acquireUs{}, flushUs{}, releaseUs{};
+    };
+    Sample sample() const noexcept;
 #else
     MonitorCapture(const atrium::Gpu& gpu, HMONITOR monitor, int width, int height, HANDLE cancel);
 #endif

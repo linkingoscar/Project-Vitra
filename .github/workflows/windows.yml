@@ -37,7 +37,7 @@ jobs:
             Write-Host "WGC process $attempt exit=$LASTEXITCODE"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          ctest --test-dir build -C Release -R '^desktop[.]wgc_window$' --verbose --no-tests=error --output-junit "$PWD/build/wgc.xml"
+          ctest --test-dir build -C Release -R '^(desktop[.]wgc_window|i9[.]p[.]wgc)$' --verbose --no-tests=error --output-junit "$PWD/build/wgc.xml"
       - name: Check I9 WGC repetitions and CTest receipt
         if: always()
         run: python -B -X utf8 tests/i9/registry.py wgc
@@ -119,6 +119,14 @@ jobs:
           ctest --test-dir build -C Release --show-only=json-v1 > build/discovered.json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ctest --test-dir build -C Release --verbose --no-tests=error --output-junit "$PWD/build/checks.xml"
+      - name: Preserve controlled visual sequences separately from performance
+        if: always() && hashFiles('Project-Vitra/build/i9-visual/frames.csv') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Vitra-I91-visual
+          path: Project-Vitra/build/i9-visual/
+          retention-days: 14
+          if-no-files-found: error
       - name: Check E15 coverage and report executed scenarios
         if: success() || (failure() && hashFiles('Project-Vitra/build/checks.xml') != '')
         run: |

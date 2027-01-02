@@ -2,6 +2,7 @@
 #include "displays.h"
 #include "last_frame.h"
 #include "capture_area.h"
+#include "copy_plan.h"
 #include "monitor.h"
 #include "material_apartment.h"
 #include "e15/g/layers.h"
@@ -9,23 +10,6 @@
 
 #include <optional>
 #include <utility>
-
-namespace {
-std::atomic<VgDamagePolicy> damagePolicy{};
-}
-
-extern "C" void __cdecl vg_register_damage(VgDamagePolicy policy)
-{
-    damagePolicy.store(policy);
-}
-
-extern "C" VgCopyPlan __cdecl vg_plan_damage(VgArea frame, VgArea storage, VgArea view, VgDamage changed)
-{
-    // Pure arithmetic on up to 16 rectangles. No controller round trip.
-    const auto policy = damagePolicy.load();
-    if (!policy || !changed.count || changed.count > VG_DAMAGE_LIMIT) return {};
-    return policy(frame, storage, view, changed);
-}
 
 namespace vitra {
 
@@ -137,11 +121,8 @@ void DesktopSession::run(HWND surface, HMONITOR monitor, SIZE extent)
                 if (cancelled()) return false;
                 const auto now = GetTickCount64();
                 // Bound any missed-damage drift without polling a static screen.
-                VgCopyPlan plan{};
-                if (cache.get() && now - lastComplete < 1000) {
-                    plan = vg_plan_damage({0, 0, extent.cx, extent.cy}, asArea(region.storage),
-                                          asArea(region.view), damage);
-                }
+                const auto plan = framePlan(cache.get() != nullptr, now - lastComplete,
+                    {0, 0, extent.cx, extent.cy}, asArea(region.storage), asArea(region.view), damage);
                 const auto update = cache.copy(lens.gpu(), frame, region.storage, plan);
                 if (!plan.valid) lastComplete = now;
                 copies.pixels += update.pixels;

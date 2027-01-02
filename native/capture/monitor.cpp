@@ -2,6 +2,7 @@
 // Copyright (c) 2026 wynter-yaxley and Atrium Desktop contributors.
 // MIT license, see third-party/atrium/LICENSE.
 #include "monitor.h"
+#include "copy_plan.h"
 #include "session_signal.h"
 
 #include <winrt/Windows.Foundation.h>
@@ -15,21 +16,43 @@
 #include <windows.graphics.directx.direct3d11.interop.h>
 
 #include <optional>
+#ifdef VITRA_WGC_TEST_WINDOW
+#include <chrono>
+#endif
 #include <utility>
 
 namespace vitra {
 namespace {
 namespace capture = winrt::Windows::Graphics::Capture;
 namespace directx = winrt::Windows::Graphics::DirectX;
+#ifdef VITRA_WGC_TEST_WINDOW
+using Clock = std::chrono::steady_clock;
+using Micros = std::chrono::duration<double, std::micro>;
+#endif
 
 struct FrameLease {
     capture::Direct3D11CaptureFrame frame;
     ID3D11DeviceContext* context;
+#ifdef VITRA_WGC_TEST_WINDOW
+    MonitorCapture::Sample* sample{};
+#endif
 
     void release(bool submitted = true)
     {
+#ifdef VITRA_WGC_TEST_WINDOW
+        const auto start = Clock::now();
+#endif
         if (submitted) context->Flush(); // Submit copies before returning the borrowed surface.
+#ifdef VITRA_WGC_TEST_WINDOW
+        const auto flushed = Clock::now();
+#endif
         std::exchange(frame, nullptr).Close();
+#ifdef VITRA_WGC_TEST_WINDOW
+        if (sample) {
+            sample->flushUs = submitted ? Micros(flushed-start).count() : 0;
+            sample->releaseUs = Micros(Clock::now()-flushed).count();
+        }
+#endif
     }
     ~FrameLease()
     {
@@ -64,7 +87,7 @@ struct Reports {
     VgDamage read(const capture::Direct3D11CaptureFrame& frame, unsigned arrivals)
     {
 #ifdef VITRA_WGC_DAMAGE
-        if (!enabled || arrivals != 1) return {};
+        if (!singleReport(enabled, arrivals)) return {};
         try {
             if (frame.DirtyRegionMode() != capture::GraphicsCaptureDirtyRegionMode::ReportOnly)
                 throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
@@ -103,6 +126,9 @@ struct MonitorCapture::State {
     capture::Direct3D11CaptureFramePool pool{nullptr};
     capture::GraphicsCaptureSession session{nullptr};
     Reports reports;
+#ifdef VITRA_WGC_TEST_WINDOW
+    Sample sample{};
+#endif
     std::optional<winrt::event_token> arrived, closed;
     winrt::Windows::Graphics::SizeInt32 size{};
 
@@ -118,6 +144,8 @@ struct MonitorCapture::State {
 };
 
 #ifdef VITRA_WGC_TEST_WINDOW
+MonitorCapture::Sample MonitorCapture::sample() const noexcept { return state->sample; }
+
 MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HWND ownedTestWindow, int width, int height, HANDLE cancel)
 #else
 MonitorCapture::MonitorCapture(const atrium::Gpu& gpu, HMONITOR monitor, int width, int height, HANDLE cancel)
@@ -174,6 +202,9 @@ bool MonitorCapture::take(const Consumer& consume)
     try {
         if (lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
         const auto arrivals = s.signal->takeArrivals();
+#ifdef VITRA_WGC_TEST_WINDOW
+        const auto start = Clock::now();
+#endif
         FrameLease lease{s.pool.TryGetNextFrame(), s.context.get()};
         if (!lease.frame) return false;
         bool copied{};
@@ -191,7 +222,18 @@ bool MonitorCapture::take(const Consumer& consume)
                 desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1 ||
                 desc.MipLevels != 1 || desc.ArraySize != 1)
                 throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
-            copied = consume(source.get(), s.reports.read(lease.frame, arrivals));
+            const auto damage = s.reports.read(lease.frame, arrivals);
+#ifdef VITRA_WGC_TEST_WINDOW
+            lease.sample = &s.sample;
+            s.sample = {};
+#ifdef VITRA_WGC_DAMAGE
+            s.sample.sdk = true;
+#endif
+            s.sample.enabled = s.reports.enabled;
+            s.sample.arrivals = arrivals;
+            s.sample.acquireUs = Micros(Clock::now()-start).count();
+#endif
+            copied = consume(source.get(), damage);
         }
         lease.release(copied);
         if (lost()) throw winrt::hresult_error(DXGI_ERROR_ACCESS_LOST);
