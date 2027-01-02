@@ -491,7 +491,6 @@ int wmain(int argc, wchar_t** argv) try
     require(path.filename() == L"VitraDockSynthetic.exe" && fs::is_regular_file(path), "expected synthetic image");
     fs::create_directories("i91-observe");
     if (argc == 3 && std::wstring_view(argv[2]) == L"--smoke") {
-        try { run(path, true, 0); } catch (const std::exception& e) { std::fprintf(stderr, "pair: %s\n",e.what()); }
         run(path, false, 0);
     } else {
         require(argc == 4 && std::wstring_view(argv[2]) == L"--round" && wcslen(argv[3]) == 1 &&

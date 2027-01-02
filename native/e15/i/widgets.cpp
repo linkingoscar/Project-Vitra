@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "widgets.h"
 #include "e15/g/layers.h"
 #include "e15/g/time_view.h"
@@ -67,6 +68,18 @@ struct Canvas {
         if (!original) return false;
         size = next;
         return true;
+    }
+
+    // Some compositors cannot report affinity until the layered window has
+    // a backing surface. Only prime a hidden window with a transparent pixel.
+    bool prime(HWND hwnd)
+    {
+        if (IsWindowVisible(hwnd) || !fit({1, 1})) return false;
+        *static_cast<std::uint32_t*>(data) = 0;
+        POINT zero{};
+        BLENDFUNCTION alpha{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        const auto ok = UpdateLayeredWindow(hwnd, nullptr, nullptr, &size, dc, &zero, 0, &alpha, ULW_ALPHA);
+        return ok && protectedWindow(hwnd);
     }
 
     bool submit(HWND hwnd, const g::Face& face, g::TimeView& view, const theme::Colors& colors)
@@ -212,7 +225,8 @@ bool Widgets::Impl::Pane::draw(Reason reason)
         trace.finish(plan.frame, host.context, g::nowUs(), g::Outcome::Skipped);
         return true;
     }
-    const bool ok = host.canvas.submit(hwnd, face, view, look.colors);
+    const bool ok = host.canvas.submit(hwnd, face, view, look.colors) &&
+                    (!host.requireExclusion || protectedWindow(hwnd));
     const auto sample = trace.finish(plan.frame, host.context, g::nowUs(),
                                      ok ? g::Outcome::Submitted : g::Outcome::Failed);
     if (sample && host.routes.sample) host.routes.sample(id, *sample);
@@ -241,7 +255,17 @@ bool Widgets::Impl::Pane::place(RECT pixels, Style requested)
         return false;
     }
     if (!hwnd && !create()) return false;
-    if (host.requireExclusion && !protectedWindow(hwnd)) SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    if (host.requireExclusion && !protectedWindow(hwnd)) {
+        const auto enabled = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        const auto e = GetLastError();
+        const auto before = protectedWindow(hwnd);
+        const auto primed = before || host.canvas.prime(hwnd);
+        std::fprintf(stderr, "widget exclusion enabled=%d error=%lu before=%d primed=%d\n", int(enabled), e, int(before), int(primed));
+        if (!enabled || !primed) {
+            hide();
+            return false;
+        }
+    }
     visible = true;
     view.show(true);
     if (role == g::Role::Popup) view.key(VK_HOME);
