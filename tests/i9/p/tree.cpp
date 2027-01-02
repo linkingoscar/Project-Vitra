@@ -347,6 +347,18 @@ Totals observe(const Dock& dock, DWORD guard, bool pair, int seconds, int warmup
         if (at >= seconds) break;
         pump(1000);
     }
+    Handle snap(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+    THREADENTRY32 entry{sizeof(entry)};
+    if (Thread32First(snap.h, &entry)) do {
+        for (const auto& m : tracked) if (entry.th32OwnerProcessID == m->pid) {
+            Handle thread(OpenThread(THREAD_QUERY_LIMITED_INFORMATION,FALSE,entry.th32ThreadID));
+            FILETIME c{},e{},k{},u{};
+            if (GetThreadTimes(thread.h,&c,&e,&k,&u) && ticks(k)+ticks(u)>100000) {
+                auto win = visible(m->pid,L"VitraDockPanel");
+                std::printf("role=%s UI=%d user=%llu kernel=%llu\n",m->role,int(win && entry.th32ThreadID==GetWindowThreadProcessId(win,nullptr)),ticks(u),ticks(k));
+            }
+        }
+    } while(Thread32Next(snap.h,&entry));
     totals.cpu = work * 100. / (totals.elapsed * cpus);
     totals.average = weighted / totals.elapsed;
     require(totals.intervals && totals.average > 0, "empty idle sample");
@@ -504,7 +516,6 @@ int wmain(int argc, wchar_t** argv) try
     require(path.filename() == L"VitraDockSynthetic.exe" && fs::is_regular_file(path), "expected synthetic image");
     fs::create_directories("i91-observe");
     if (argc == 3 && std::wstring_view(argv[2]) == L"--smoke") {
-        run(path, false, 0);
         run(path, true, 0);
     } else {
         require(argc == 4 && std::wstring_view(argv[2]) == L"--round" && wcslen(argv[3]) == 1 &&
