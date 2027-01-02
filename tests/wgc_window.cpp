@@ -3,6 +3,7 @@
 #include "monitor.h"
 #include "session_signal.h"
 #include "i9/window_plan.h"
+#include <dwmapi.h>
 #include <chrono>
 
 #include "material_apartment.h"
@@ -88,7 +89,7 @@ LRESULT CALLBACK paint(HWND hwnd, UINT message, WPARAM w, LPARAM l)
         if (!SetWindowPos(extra, hwnd, 45, 60, 384, 216, SWP_NOACTIVATE)) return 0;
         InvalidateRect(extra, nullptr, FALSE);
         UpdateWindow(extra);
-        return 1;
+        return !IsIconic(extra) && SUCCEEDED(DwmFlush());
     }
     if (message == WM_APP) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, LONG_PTR(w));
@@ -234,7 +235,7 @@ int main(int argc, char** argv) try
     ShowWindow(owned, SW_SHOWNORMAL);
     UpdateWindow(owned);
     if (multi) {
-        extra = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"Vitra pattern", WS_POPUP,
+        extra = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"Vitra pattern", WS_POPUP,
             40, 40, width, height, nullptr, nullptr, wc.hInstance, nullptr);
         if (!extra) return failure("Create second pattern");
         ShowWindow(extra, SW_SHOWNOACTIVATE);

@@ -61,22 +61,40 @@ jobs:
             }
           }
 
-  optical-probe:
+  diagnostics:
+    name: I9 / ${{ matrix.mode }}
     runs-on: windows-2022
-    timeout-minutes: 12
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [ASAN, ANALYZE]
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - run: |
-          cmake -S . -B build -A x64 -DBUILD_TESTING=ON "-DVITRA_SOURCE_REVISION=$env:GITHUB_SHA"
+      - name: Compile a separate native host, cache and ABI test set
+        shell: pwsh
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          cmake -S . -B diagnostic -A x64 -DBUILD_TESTING=ON "-DVITRA_I91_$env:MODE=ON"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build build --config Release --parallel 4 --target vitra_i9_p_visual vitra_wgc_window
+          cmake --build diagnostic --config Release --target vitra_host_tests vitra_desktop_damage --parallel 4
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ctest --test-dir build -C Release -R '^i9[.]p[.](wgc|visual)$' --verbose --no-tests=error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: Vitra-I91-visual
-          path: build/i9-visual/
-          retention-days: 3
+          $projects = 'vitra_host','vitra_desktop','vitra_desktop_damage','vitra_host_tests'
+          foreach ($name in $projects) {
+            $project = Get-Content -LiteralPath "diagnostic/$name.vcxproj" -Raw
+            if ($env:MODE -eq 'ASAN' -and $project -notmatch 'fsanitize=address|EnableASAN>true') { throw "Missing ASan on $name" }
+            if ($env:MODE -eq 'ANALYZE' -and $project -notmatch '/analyze|EnablePREfast>true') { throw "No analysis on $name" }
+          }
+      - name: Exercise cancellation, buffers, window destruction and LastFrame
+        if: matrix.mode == 'ASAN'
+        shell: pwsh
+        run: |
+          $locator = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $rt = Get-ChildItem "$vs/VC/Tools/MSVC/*/bin/Hostx64/x64/clang_rt.asan_dynamic-x86_64.dll" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$rt) { throw 'MSVC AddressSanitizer runtime unavailable' }
+          $env:PATH = "$($rt.DirectoryName);$env:PATH"
+          ctest --test-dir diagnostic -C Release -R '^(host[.]protocol|desktop[.]damage)$' --no-tests=error --verbose --timeout 100
