@@ -55,6 +55,7 @@ inline int satellite(HWND input, HWND owner, Displays& screens, bool third, void
         if (screens.requested() <= 0 || !SetPropW(owner, L"R4Third", input)) return 10;
         screens.ready();
         while (screens.connected()) {
+            screens.heartbeat();
             if (const auto round = screens.requested(); round > 0) screens.acknowledge(round);
             pump();
         }
@@ -82,6 +83,7 @@ inline int satellite(HWND input, HWND owner, Displays& screens, bool third, void
         return SetPropW(input, L"R4Retired", grant) != FALSE;
     };
     while (screens.connected()) {
+        screens.heartbeat();
         const auto round = screens.requested();
         if (round < 0) break;
         if (round > 0) {
@@ -119,8 +121,8 @@ inline int satellite(HWND input, HWND owner, Displays& screens, bool third, void
                 ShowWindow(visual, SW_SHOWNOACTIVATE);
                 if (!IsWindowVisible(visual)) return 16;
                 observed = false;
-                worker = std::jthread([&, signal = screens.cancellation()](std::stop_token token) {
-                    while (!token.stop_requested() && !InterlockedCompareExchange(signal, 0, 0)) Sleep(1);
+                worker = std::jthread([&](std::stop_token token) {
+                    while (!token.stop_requested() && !screens.stopPending()) Sleep(1);
                     observed = true;
                     while (!token.stop_requested() && GetPropW(owner, L"R4Hold")) Sleep(1);
                 });

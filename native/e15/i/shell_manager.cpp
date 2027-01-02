@@ -16,6 +16,26 @@ bool available()
     return true;
 }
 
+// Only vg_guard_entry on the primary enables local recovery. Safe mode may
+// restore a previous transaction, but it never installs a takeover plan.
+std::optional<RecoveryResult> startupRecovery;
+
+RecoveryResult unconfirmed(RecoveryFailure failure, uint64_t lease = 0)
+{
+    RecoveryResult result{nextOperation(), lease};
+    result.failure = failure;
+    return result;
+}
+
+RecoveryResult recoverLocal()
+{
+    SetLastError(ERROR_SUCCESS);
+    Handle exclusive(CreateMutexW(nullptr, FALSE, leaseName));
+    if (!exclusive || GetLastError() == ERROR_ALREADY_EXISTS)
+        return unconfirmed(RecoveryFailure::UnknownOwner);
+    return Journal{}.restore();
+}
+
 int recoverNow()
 {
     SetLastError(ERROR_SUCCESS);
@@ -23,7 +43,7 @@ int recoverNow()
     const bool owned = GetLastError() != ERROR_ALREADY_EXISTS;
     if (!exclusive) return 1;
     Journal journal;
-    if (owned) return journal.restore() ? 0 : 1;
+    if (owned) return journal.restore().settled() ? 0 : 1;
     // Never race an active guard, even for the independent recovery command.
     Handle request(OpenEventW(EVENT_MODIFY_STATE, FALSE, emergencyName));
     Handle restored(OpenEventW(SYNCHRONIZE, FALSE, restoredName));
@@ -59,13 +79,7 @@ int entry(VgShellPlan callback)
     if (!satellite && available()) {
         // A simultaneous loss of both processes may leave a record. A
         // running session's lease takes precedence over every new launch.
-        SetLastError(ERROR_SUCCESS);
-        Handle exclusive(CreateMutexW(nullptr, FALSE, leaseName));
-        if (exclusive && GetLastError() != ERROR_ALREADY_EXISTS) {
-            Journal journal;
-            Snapshot pending{};
-            if (journal.read(pending) == Load::Valid) journal.restore(pending.generation);
-        }
+        startupRecovery = recoverLocal();
     }
     if (!restricted && callback) {
         // Only the real main Dock opts in. Synthetic and library callers
@@ -105,7 +119,8 @@ struct Connection {
         bus = static_cast<Channel*>(MapViewOfFile(mapping.value, FILE_MAP_WRITE, 0, 0, sizeof(Channel)));
         if (!bus) return false;
         bus->owner = owner;
-        bus->generation = birth(GetCurrentProcess());
+        bus->ownerBirth = birth(GetCurrentProcess());
+        bus->generation = nextOperation();
         bus->process = parent.value;
         bus->request = request.value;
         bus->reply = reply.value;
@@ -158,6 +173,31 @@ struct Connection {
         SetEvent(request.value);
     }
 
+    RecoveryResult recover()
+    {
+        abort();
+        // Never use the live guard's private backup until its process
+        // handle is signalled. Hold the same lease through the final probe.
+        if ((alive() && !wait(true)) || WaitForSingleObject(child.value, 0) != WAIT_OBJECT_0)
+            return unconfirmed(RecoveryFailure::MissingGuard, bus->generation);
+        Journal journal;
+        Snapshot leftover{};
+        RecoveryResult result;
+        if (read(bus->pending)) {
+            result = journal.restore(bus->generation, &bus->backup);
+        } else if (journal.read(leftover) != Load::Missing) {
+            result = journal.restore(bus->generation);
+        } else if (bus->taskbar) {
+            result = {nextOperation(), bus->generation, RecoveryJournal::Retired,
+                      RecoveryReadback(bus->taskbar), RecoveryReadback(bus->workspace)};
+        } else {
+            result = {nextOperation(), 0, RecoveryJournal::Missing,
+                      RecoveryReadback::Unchanged, RecoveryReadback::Unchanged};
+        }
+        if (result.settled()) SetEvent(restored.value);
+        return result;
+    }
+
     bool send(Order cmd)
     {
         if (!alive() || stopping()) return false;
@@ -178,6 +218,7 @@ using namespace guard;
 struct ShellManager::Impl {
     HWND owner{};
     ShellStatus state;
+    RecoveryResult receipt{startupRecovery.value_or(RecoveryResult{})};
     std::unique_ptr<Connection> connection;
     std::unique_ptr<ShellVisibility> visibility;
     std::map<uint64_t, ShellVisibility::Reveal> tokens;
@@ -194,54 +235,31 @@ struct ShellManager::Impl {
         const auto status = read(connection->bus->status);
         state.effective = Mode(status & 0xff);
         state.issue = Issue(status >> 8);
+        if (state.issue == Issue::RecoveryPending && receipt.settled()) {
+            receipt = unconfirmed(RecoveryFailure::Readback, connection->bus->generation);
+            receipt.journal = RecoveryJournal::Pending;
+        }
     }
 
-    void close(Issue issue)
+    void close(Issue issue, bool retry = false)
     {
         if (visibility) visibility->stop();
         visibility.reset();
         tokens.clear();
         state.reveals = 0;
         rearm = false;
-        bool restored = true;
         if (connection) {
-            auto& peer = *connection;
-            peer.abort();
-            if (peer.alive() && !peer.wait(true)) restored = false;
-            // The guard's process handle must be signalled before this
-            // process can take over its recovery role.
-            if (restored && WaitForSingleObject(peer.child.value, 0) == WAIT_OBJECT_0) {
-                const auto& backup = peer.bus->backup;
-                if (read(peer.bus->pending))
-                    restored = Journal{}.restore(peer.bus->generation, &backup);
-                else {
-                    Journal journal;
-                    Snapshot leftover{};
-                    const auto found = journal.read(leftover);
-                    restored = found == Load::Missing ||
-                        (found == Load::Valid && journal.restore(peer.bus->generation));
-                }
-                if (restored) SetEvent(peer.restored.value);
-            } else restored = false;
+            receipt = connection->recover();
             connection.reset();
-        } else if (state.issue == Issue::UnknownOwner || state.issue == Issue::RecoveryPending) {
-            // A second "restore" must not acknowledge a timed-out child or
-            // claim another instance's work was undone. Only the independent
-            // emergency command may notify a different owner.
-            SetLastError(ERROR_SUCCESS);
-            Handle lease(CreateMutexW(nullptr, FALSE, leaseName));
-            restored = lease && GetLastError() != ERROR_ALREADY_EXISTS;
-            if (restored) {
-                Journal journal;
-                Snapshot pending{};
-                const auto found = journal.read(pending);
-                restored = found == Load::Missing ||
-                    (found == Load::Valid && journal.restore(birth(GetCurrentProcess())));
-            }
+        } else if (retry && startupRecovery) {
+            // A prior process's lease may own the journal. Only the
+            // independent command is allowed to signal a different owner.
+            receipt = recoverLocal();
         }
         state.guarded = false;
-        state.effective = restored ? Mode::Coexist : Mode::Unknown;
-        state.issue = restored ? issue : Issue::RecoveryPending;
+        state.effective = receipt.settled() ? Mode::Coexist : Mode::Unknown;
+        state.issue = !receipt.settled() ? Issue::RecoveryPending :
+                      receipt.relinquished() ? Issue::UserOverride : issue;
     }
 
     bool command(Order cmd)
@@ -257,16 +275,27 @@ struct ShellManager::Impl {
     bool apply(Mode mode)
     {
         if (mode == Mode::Unknown || endRequested) return false;
+        if (mode != Mode::Coexist && (!receipt.settled() || state.issue == Issue::RecoveryPending)) return false;
         state.preference = mode;
         if (mode == Mode::Coexist) {
-            close(Issue::None);
-            return state.issue == Issue::None;
+            close(Issue::None, true);
+            return receipt.settled();
         }
         if (!ready) { close(Issue::UnreadyScreen); return false; }
+        if (connection && (state.issue == Issue::UnknownOwner || state.issue == Issue::UserOverride))
+            close(Issue::None);
         if (!guarded()) {
-            if (connection) close(Issue::MissingGuard);
+            if (connection) { close(Issue::MissingGuard); return false; }
+            if (!receipt.settled()) return false;
             auto next = std::make_unique<Connection>();
-            if (!next->open(owner, state.issue)) return false;
+            if (!next->open(owner, state.issue)) {
+                if (state.issue == Issue::RecoveryPending || state.issue == Issue::UnknownOwner) {
+                    state.effective = Mode::Unknown;
+                    receipt = unconfirmed(state.issue == Issue::UnknownOwner ?
+                                          RecoveryFailure::UnknownOwner : RecoveryFailure::MissingGuard);
+                }
+                return false;
+            }
             connection = std::move(next);
         }
         if (visibility) visibility->stop();
@@ -283,9 +312,10 @@ struct ShellManager::Impl {
         ~Operation()
         {
             if (manager.endRequested || manager.deferredRestore) {
+                const bool retry = manager.deferredRestore;
                 manager.deferredRestore = false;
                 manager.state.preference = Mode::Coexist;
-                manager.close(Issue::None);
+                manager.close(Issue::None, retry);
             }
             manager.busy = false;
         }
@@ -301,6 +331,14 @@ bool ShellManager::start(HWND owner, Mode preference, bool ready)
     if (!owner || m.owner) return false;
     m.owner = owner;
     m.ready = ready;
+    if (m.state.preference == Mode::Coexist) preference = Mode::Coexist;
+    m.state.preference = preference;
+    if (!m.receipt.settled() || m.receipt.relinquished() || preference == Mode::Coexist) {
+        m.close(Issue::None);
+        if (preference != Mode::Coexist && m.receipt.failure == RecoveryFailure::UnknownOwner)
+            m.state.issue = Issue::UnknownOwner;
+        return preference == Mode::Coexist && m.receipt.settled();
+    }
     return select(preference);
 }
 
@@ -311,6 +349,7 @@ bool ShellManager::select(Mode preference)
         // A profile update can arrive through the nested menu loop. Keep
         // Explorer visible until the last popup releases its own token.
         // tick() applies the latest preference, never the old hidden mode.
+        if (!m.guarded() || !m.receipt.settled() || m.state.issue != Issue::None) return false;
         m.state.preference = preference;
         return true;
     }
@@ -323,6 +362,7 @@ bool ShellManager::select(Mode preference)
 }
 
 ShellStatus ShellManager::status() const { return impl->state; }
+i9::RecoveryResult ShellManager::recovery() const { return impl->receipt; }
 
 void ShellManager::tick(bool ready)
 {

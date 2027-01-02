@@ -27,7 +27,7 @@ public:
     Tray& operator=(const Tray&) = delete;
 
     void start(HWND owner);
-    bool ready() const { return installed && version4; }
+    bool ready() const { return registered && version4; }
     void status(bool live, bool frost, bool presenting = false);
     void groupStatus(const std::wstring& text);
     void stop();
@@ -41,10 +41,13 @@ private:
     UINT retryMs{1000};
     Mode mode{Mode::Solid};
     std::wstring group;
-    bool installed{}, version4{}, waiting{};
+    // Keep ownership for NIM_DELETE even when Explorer no longer confirms
+    // the entry. A legacy registration still supports keyboard/mouse input.
+    bool owned{}, registered{}, version4{}, waiting{};
 
     NOTIFYICONDATAW data() const;
     void install();
+    void update();
     void schedule();
     void cancel();
     POINT menuPoint(WPARAM w) const;

@@ -63,14 +63,18 @@ public:
     uint64_t identityEpoch() const { return routeEpoch; }
     bool isolated() const { return quarantine; }
     using Screens = std::vector<Screen> (*)();
+    using Clock = ULONGLONG (WINAPI*)();
+    using Wake = BOOL (WINAPI*)(HWND, UINT, WPARAM, LPARAM);
     static constexpr UINT stopForPresentation = WM_APP + 65;
-    explicit Displays(Screens enumerate = nullptr);
+    explicit Displays(Screens enumerate = nullptr, Clock heartbeatClock = GetTickCount64,
+                      Wake notify = PostMessageW);
     ~Displays();
     bool start(HWND owner);
     bool configure();
     void refresh(bool spawn);
     void present(bool enable);
     void ready();
+    void heartbeat();
     // The child publishes a current desktop surface, separate from its
     // process startup receipt. An absent edge never implies bottom docking.
     void desktopEdge(std::optional<unsigned> edge);
@@ -81,7 +85,16 @@ public:
     // Each generation is confirmed only after the local visual is hidden and
     // its capture worker is joined. A late acknowledgement cannot cover F4 twice.
     LONG requested() const;
-    volatile LONG* cancellation() const;
+    bool presentationRequested() const;
+    // Safe from the capture worker. These views and the owner process handle
+    // are fixed in start() and kept until AFTER every DesktopSession joins.
+    // A worker only observes revocation, never an authorization to resume.
+    bool stopPending() const
+    {
+        return (signal && InterlockedCompareExchange64(signal, 0, 0) > 0) ||
+               (terminal && InterlockedCompareExchange(terminal, 0, 0)) ||
+               (ownerProcess && WaitForSingleObject(ownerProcess, 0) != WAIT_TIMEOUT);
+    }
     void acknowledge(LONG request);
     struct Report {
         unsigned ready{}, stopped{}, total{};
@@ -105,18 +118,25 @@ private:
     struct Channel;
     struct Child;
     Screens enumerate;
+    Clock heartbeatClock;
+    Wake wake;
     DisplayTopology scan;
     HWND input{}, parent{};
     HMONITOR current{};
     uint64_t home{};
     UINT_PTR generation{};
     HANDLE instance{}, ownerProcess{};
+    HANDLE stopMapping{};
+    volatile LONG64* signal{};
+    volatile LONG* terminal{};
+    DWORD uiThread{};
     std::unique_ptr<Channel> incoming;
     std::map<uint64_t, std::unique_ptr<Child>> running;
     LONG round{};
     ULONGLONG began{};
     bool active{}, spawnAllowed{};
-    void releaseWhenStopped(Child& child);
+    bool openSignal(HANDLE mapping);
+    void wakeChildren();
     void stop(Child& child);
     void launch(Child& child, uint64_t key);
 };

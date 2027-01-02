@@ -121,6 +121,9 @@ struct Panel {
     WPARAM refreshPending{};
     ULONGLONG nextCheck{};
     std::unique_ptr<DesktopSession> session;
+    std::optional<ULONGLONG> stoppingSince;
+    const wchar_t* retiredStatus{};
+    bool stopOverdue{};
     std::optional<VgCmd> restarting;
     UINT_PTR epoch{1};
     uint64_t awaiting{}, quiescing{};
@@ -261,6 +264,37 @@ struct Panel {
             host.complete(std::exchange(quiescing, 0), VG_QUIESCED);
     }
 
+    // Only the owning UI can close this interval, after the worker joins
+    // and the visual is hidden. Repeated requests keep the first deadline.
+    i9::CaptureState captureState() const
+    {
+        if (stoppingSince)
+            return i9::freshHeartbeat(GetTickCount64(), *stoppingSince) ?
+                i9::CaptureState::Stopping : i9::CaptureState::Unconfirmed;
+        if (session && session->cancelled()) return i9::CaptureState::Stopping;
+        return session ? i9::CaptureState::Active : i9::CaptureState::Stopped;
+    }
+
+    void retirementStatus()
+    {
+        if (!stoppingSince || closing) return;
+        if (visual && IsWindowVisible(visual)) ShowWindow(visual, SW_HIDE);
+        if (!session && (!visual || !IsWindowVisible(visual))) {
+            stoppingSince.reset();
+            status = retiredStatus;
+        } else {
+            if (stopOverdue || captureState() != i9::CaptureState::Unconfirmed) return;
+            stopOverdue = true;
+            status = L"停采超时 · 未确认";
+        }
+        wchar_t caption[128]{};
+        swprintf_s(caption, L"%ls · %ls", bar ? L"Vitra Dock" : title, status);
+        SetWindowTextW(input, caption);
+        refreshGroupCaption = !groupStatus.empty();
+        if (bar) bar->status(false, false, status);
+        InvalidateRect(input, nullptr, FALSE);
+    }
+
     void pause(const wchar_t* reason, uint32_t code = VG_REVOKED, HRESULT hr = S_OK,
                Stop stop = Stop::Revoke)
     {
@@ -277,7 +311,15 @@ struct Panel {
         ++epoch;
         manual = true;
         restarting.reset();
-        if (demo && !closing) reason = session ? L"演示 · 正在停止采集" : L"演示模式 · 纯色";
+        if (demo && !closing) reason = L"演示模式 · 纯色";
+        if (session || stoppingSince) {
+            if (!stoppingSince) {
+                stoppingSince = GetTickCount64();
+                stopOverdue = false;
+            }
+            retiredStatus = reason;
+            reason = stopOverdue ? L"停采超时 · 未确认" : L"正在停止采集";
+        }
         status = reason;
         captureFault = FAILED(hr) && !demo;
         if (session) session->cancel();
@@ -341,14 +383,14 @@ struct Panel {
             bar->notice(L"屏幕配置已隔离 · 请在主 Dock 按 F7 核对");
             return;
         }
-        if (!blocked() && !prompting && !demo && !displays.requested() && !editor.visible() && !finishing &&
+        if (!blocked() && !prompting && !demo && !stoppingSince && !displays.stopPending() && !editor.visible() && !finishing &&
             !IsIconic(input) && IsWindowVisible(input))
             host.intent(material == Material::Clear ? VG_WANT_CLEAR : VG_WANT_FROST);
     }
 
     void resumeIfReady()
     {
-        if (!pendingResume || session || blocked() || demo || prompting || host.closing() ||
+        if (!pendingResume || session || stoppingSince || displays.stopPending() || blocked() || demo || prompting || host.closing() ||
             (bar && displays.isolated()) ||
             !registered || !visual || !IsWindowVisible(input) || IsIconic(input) ||
             editor.visible() || finishing || dock::primaryFullscreen(input, monitor)) return;
@@ -375,7 +417,7 @@ struct Panel {
     {
         demo = enabled;
         discardActivation();
-        if (bar && !displays.satellite()) displays.present(enabled);
+        if (bar) displays.present(enabled);
         if (bar) bar->presentation(demo);
         // Revoke locally first. The epoch and VG_PRESENTATION blocker invalidate
         // queued work, including any consent response from a nested dialog.
@@ -386,6 +428,7 @@ struct Panel {
     void syncPresentation()
     {
         if (!bar || closing) return;
+        if (displays.presentationRequested()) presentation(true);
         const auto request = displays.requested();
         if (request > 0 && (!demo || groupRound != request)) {
             groupRound = request;
@@ -403,6 +446,7 @@ struct Panel {
             grant == CaptureGrant::Denied && (!visual || !IsWindowVisible(visual));
         const bool stopped = demo && joined;
         if (displays.satellite()) {
+            displays.heartbeat();
             LONG receipt{};
             if (stopped && request > 0) {
                 receipt = displaySource ? scriptedReceipt(input, request) : request;
@@ -411,7 +455,7 @@ struct Panel {
             if (displaySource) observePresentation(input, epoch, live, joined, request, receipt, 0, 0, 0);
             return;
         }
-        const auto report = displays.poll(stopped, !suspended());
+        const auto report = displays.poll(joined, !suspended());
         satellitesReady = report.ready;
         if (displaySource)
             observePresentation(input, epoch, live, joined, 0, 0, report.ready, report.stopped, report.total);
@@ -519,7 +563,7 @@ struct Panel {
         prompting = false;
         // A nested message loop may have processed revocation or shutdown.
         if (generation != epoch || closing || host.closing()) return;
-        if (consent == CaptureGrant::Denied || blocked() || demo || displays.requested() ||
+        if (consent == CaptureGrant::Denied || blocked() || demo || stoppingSince || displays.stopPending() ||
             (bar && displays.isolated()) || scriptedFullscreen(input) ||
             dock::primaryFullscreen(input, monitor, true) || IsIconic(input) || !IsWindowVisible(input)) {
             pause(L"纯色 · 采集已关闭", VG_DENIED);
@@ -540,6 +584,10 @@ struct Panel {
 
     void openSource(const VgCmd& cmd)
     {
+        if (stoppingSince || displays.stopPending()) {
+            pause(L"采集已暂停");
+            return;
+        }
         // A modal permission prompt or a deferred device restart can outlive
         // the profile that requested capture. Check again before arming it.
         if (!verifyDisplayScope()) {
@@ -570,7 +618,7 @@ struct Panel {
             setMaterial(cmd);
             if (manual) { restoreAffinity(); return; }
             session = std::make_unique<DesktopSession>(input, visual, monitor, size, renderView(), epoch,
-                                                       cancellation, displays.cancellation());
+                                                       cancellation, bar ? &displays : nullptr);
             status = L"等待桌面首帧";
             SetWindowTextW(input, bar ? L"Vitra Dock · 等待首帧" : L"Vitra Glass · 等待首帧");
             InvalidateRect(input, nullptr, FALSE);
@@ -727,7 +775,7 @@ struct Panel {
             const auto error = session->error();
             if (restarting && SUCCEEDED(error) && !manual && !blocked() && !host.closing() &&
                 restarting->epoch == epoch && IsWindowVisible(input) && !IsIconic(input) &&
-                !displays.requested() && !dock::primaryFullscreen(input, monitor, true) && excluded(input) && excluded(visual)) {
+                !displays.stopPending() && !dock::primaryFullscreen(input, monitor, true) && excluded(input) && excluded(visual)) {
                 session.reset();
                 const auto cmd = *restarting;
                 restarting.reset();
@@ -748,6 +796,7 @@ struct Panel {
             }
             session.reset();
             restoreAffinity();
+            retirementStatus();
             if (closing) {
                 DestroyWindow(input);
                 return;
@@ -920,7 +969,7 @@ struct Panel {
         struct Reset { bool& flag; ~Reset() { flag = false; } } reset{revealing};
         const auto eligible = [&] {
             return generation == epoch && tucked && !restricted() && !prompting && !host.closing() &&
-                   (demo || !displays.requested());
+                   (demo || !displays.stopPending());
         };
         if (dock::primaryFullscreen(input, monitor, true) || !eligible()) return false;
         // Never reuse a hidden frame, including during rapid edge oscillation.
@@ -1077,7 +1126,7 @@ struct Panel {
             const auto previous = epoch;
             const auto result = MessageBoxW(input, message.c_str(), L"琉境 · 重新绑定屏幕配置",
                 MB_TOPMOST | MB_ICONWARNING | (more ? MB_YESNOCANCEL | MB_DEFBUTTON3 : MB_YESNO | MB_DEFBUTTON2));
-            if (closing || blocked() || demo || previous != epoch || displays.requested()) return;
+            if (closing || blocked() || demo || previous != epoch || displays.stopPending()) return;
             if (more && result == IDNO) continue;
             if (result != IDYES) return;
             // Revoke before publishing a new route, even if its final CAS fails.
@@ -1119,6 +1168,7 @@ struct Panel {
         if (!closing && !prompting && !suspended())
             restrict(full, scriptedFullscreen(input) || dock::primaryFullscreen(input, monitor));
         reconcile();
+        retirementStatus();
         syncPresentation();
         updateVisibility();
         if (bar && !blocked() && !prompting && IsWindowVisible(input) && !IsIconic(input) &&
@@ -1139,7 +1189,7 @@ struct Panel {
         const auto issuedEpoch = epoch;
         const auto allowed = [&] {
             return epoch == issuedEpoch && !blocked() && !prompting && !demo && !choosingBinding && !finishing &&
-                   !fade.active() && !displays.requested() && !displays.isolated() &&
+                   !fade.active() && !displays.stopPending() && !displays.isolated() &&
                    IsWindowEnabled(input) && !host.closing();
         };
         const auto route = [&] {
@@ -1155,8 +1205,8 @@ struct Panel {
     void projectDesktop()
     {
         if (desktop && !closing)
-            desktop->tick(epoch, view.geometry.dockEdge, live || (session && !session->cancelled()),
-                          suspended() || hidden, full, demo, satellitesReady);
+            desktop->tick(epoch, view.geometry.dockEdge, captureState(), suspended() || hidden,
+                          full, demo, satellitesReady, groupStatus);
     }
 
     void check()
@@ -1175,7 +1225,6 @@ struct Panel {
         if (desktop && !closing) {
             if (msg == e15::DesktopRuntime::present) {
                 if (!demo) presentation(true);
-                if (displays.satellite()) displays.present(true);
                 syncPresentation();
                 return 0;
             }
@@ -1201,7 +1250,6 @@ struct Panel {
             return 0;
         }
         if (msg == dock::Displays::stopForPresentation && bar && !closing) {
-            if (!displays.satellite() && !demo) presentation(true);
             syncPresentation();
             return 0;
         }
@@ -1243,13 +1291,12 @@ struct Panel {
         if (msg == WM_KEYDOWN && (w == VK_F4 || w == VK_F5)) {
             if (closing || (l & (1LL << 30))) return 0;
             if (w == VK_F4) {
-                if (bar && displays.requested() > 0) {
+                if (bar && displays.satellite() && (demo || displays.stopPending())) {
                     syncPresentation();
                     bar->notice(L"请在主 Dock 按 F4 退出演示模式");
                     return 0;
                 }
                 presentation(!demo);
-                if (bar && demo && displays.satellite()) displays.present(true);
                 syncPresentation();
                 if (bar && !demo) rescanAt = GetTickCount64() + 500;
             }
@@ -1554,7 +1601,7 @@ int run(HINSTANCE instance, VgHost& host)
         if (runtime->create()) {
             panel.desktop = std::move(runtime);
             panel.projectDesktop();
-        } else panel.bar->notice(L"桌面入口初始化失败，已保留 Windows 任务栏");
+        } else panel.bar->notice(L"桌面入口初始化失败，请用 --restore-taskbar 确认恢复");
     }
     if (panel.bar) panel.displays.ready();
     if (panel.bar && panel.displays.isolated())

@@ -33,6 +33,7 @@ struct Snapshot {
     bool dockHandoff{}; // host confirms access to tray, recovery and control center
     std::wstring app, time, date, power, network, sound, captureStatus;
     Id audioEndpoint{}; // nonzero only for a controllable, current endpoint
+    std::wstring recoveryStatus;
 };
 
 struct Intent {

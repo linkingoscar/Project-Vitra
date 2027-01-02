@@ -99,3 +99,106 @@ fn preview_bounds_reject_nonfinite_values_without_modifying_the_preset() {
     assert!(!preview.valid());
     assert_eq!(Preset::Clear.material(), clear);
 }
+
+#[test]
+fn protection_interleavings() {
+    use std::{env, fs::OpenOptions, io::Write, path::PathBuf};
+
+    // The prefix forces Busy -> admission -> F4 -> stale completion, a real
+    // grant, and interruptions in flight even if the random suffix changes.
+    let prefix = b"R5BS4L5U5SG5BSG5SD5ST5SRL";
+    let events = b"555BBSSSGG44UUUDTLLR";
+    let mut trace = Vec::new();
+    for seed in 1u32..=10 {
+        let mut random = seed;
+        let mut c = Controller::new(true);
+        let (mut epoch, mut accepted, mut retired) = (0, None, 0);
+        let mut blocked = false;
+        for step in 0..1000 {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            let event = prefix.get(step).copied().unwrap_or(events[(random >> 16) as usize % events.len()]);
+            let before = c.command();
+            let where_ = (seed, step, event as char);
+            match event {
+                b'R' => {
+                    c.close();
+                    c.choose(epoch, Preset::Frost);
+                    assert_eq!(c.command(), None, "{where_:?}");
+                    c = Controller::new(true);
+                    epoch = 1;
+                    blocked = false;
+                    accepted = None;
+                    c.state(epoch, Mode::Solid);
+                    let startup = c.command().expect("solid restart");
+                    assert_eq!(startup.action, Action::KeepSolid, "{where_:?}");
+                    c.accepted();
+                    retired = startup.seq;
+                    c.receipt(retired);
+                    c.state(epoch, Mode::Paused);
+                }
+                b'5' => c.choose(epoch, Preset::Clear),
+                b'B' => {} // VG_BUSY: no accepted() and no retry loop.
+                b'S' => if let Some(cmd) = before {
+                    c.accepted();
+                    accepted = Some(cmd.seq);
+                },
+                b'G' => if let Some(seq) = accepted.take() {
+                    assert!(!blocked, "{where_:?}");
+                    c.receipt(seq);
+                    retired = seq;
+                    c.state(epoch, Mode::Live);
+                },
+                b'4' | b'D' | b'T' => {
+                    // Presentation, device loss and topology invalidation
+                    // all revoke. Neither fault can release presentation.
+                    blocked |= event == b'4';
+                    c.fault(epoch);
+                    epoch += 1;
+                    c.state(epoch, if blocked { Mode::Blocked } else { Mode::Paused });
+                    if let Some(seq) = accepted.take() {
+                        c.receipt(seq);
+                        retired = seq;
+                    }
+                }
+                b'U' if blocked => {
+                    blocked = false;
+                    epoch += 1;
+                    c.state(epoch, Mode::Paused);
+                }
+                b'U' => {}
+                b'L' => {
+                    c.receipt(retired);
+                    c.state(epoch - 1, Mode::Live);
+                    c.choose(epoch - 1, Preset::Frost);
+                    c.fault(epoch - 1);
+                }
+                _ => unreachable!(),
+            }
+            let next = c.command();
+            if blocked || accepted.is_some() || matches!(event, b'R' | b'4' | b'D' | b'T') {
+                assert_eq!(next, None, "{where_:?}");
+            }
+            if matches!(event, b'B' | b'L') {
+                assert_eq!(next, before, "{where_:?}");
+            }
+            let (action, seq) = match next {
+                Some(cmd) => {
+                    assert_eq!((cmd.epoch, cmd.preset), (epoch, Preset::Clear), "{where_:?}");
+                    (match cmd.action {
+                        Action::AskConsent => 'Q',
+                        Action::Apply => 'A',
+                        Action::KeepSolid => panic!("second startup {where_:?}"),
+                    }, cmd.seq)
+                }
+                None => ('-', 0),
+            };
+            writeln!(trace, "{seed} {step} {} {epoch} {action} {seq}", event as char).unwrap();
+        }
+    }
+    if env::var("VITRA_I9_TRACE").as_deref() == Ok("1") {
+        let dir = PathBuf::from(env::var_os("VITRA_NATIVE_DIR").expect("missing native test directory"));
+        assert!(dir.is_absolute());
+        OpenOptions::new().write(true).create_new(true).open(dir.join("i9-r1.trace")).unwrap()
+            .write_all(&trace).unwrap();
+    }
+}

@@ -14,7 +14,7 @@ offscreen,windows-2022,default,ctest,1,run,I8,U,PRD03,dock.launch
 offscreen,windows-2022,default,ctest,1,run,I8,U,PRD03,dock.index
 offscreen,windows-2022,default,ctest,1,run,I8,U,PRD03,dock.menu
 offscreen,windows-2022,default,ctest,1,run,I8,U,PRD03,dock.drop
-offscreen,windows-2022,default,ctest,1,run,I8,U,PRD03,dock.tray
+offscreen,windows-2022,default,ctest,1,run,I8,U,PRD03+F02-4,dock.tray
 offscreen,windows-2022,default,ctest,1,run,I8,U,PRD03,dock.events
 offscreen,windows-2022,default,ctest,1,run,I8,U,PRD03,dock.catalog
 offscreen,windows-2022,default,ctest,1,run,I8,R,R8,dock.profile
@@ -28,12 +28,12 @@ offscreen,windows-2022,default,ctest,1,run,I8,G,R3,desktop.pixels
 offscreen,windows-2022,default,ctest,1,run,I8,I,R7,desktop.window
 offscreen,windows-2022,default,ctest,1,run,I8,I,R7,material.window
 offscreen,windows-2022,default,ctest,1,run,I8,M,R4,desktop.wgc_window
-offscreen,windows-2022,default,ctest,1,run,I8,R,R8,desktop.recovery
+offscreen,windows-2022,default,ctest,1,run,I8,R,R8+R1+F02-1,desktop.recovery
 offscreen,windows-2022,default,ctest,1,run,I8,P,PRD05,dock.performance
 offscreen,windows-2022,default,ctest,1,run,I8,P,PRD05,dock.4k
 offscreen,windows-2022,default,ctest,1,run,I8,U,PRD03,dock.launcher
 offscreen,windows-2022,default,ctest,1,run,I8,U,PRD03,dock.effects
-offscreen,windows-2022,default,ctest,1,run,I8,R,R6,dock.displays
+offscreen,windows-2022,default,ctest,1,run,I8,R,R6+F02-2+F02-3+F02-4,dock.displays
 offscreen,windows-2022,default,ctest,1,run,I8,R,R6,dock.session
 offscreen,windows-2022,default,ctest,1,run,I8,R,R6,dock.static_edge
 offscreen,windows-2022,default,ctest,1,run,I8,I,PRD06,e13.i.upstream
@@ -50,7 +50,7 @@ offscreen,windows-2022,default,ctest,1,run,I8,U,PRD03,e13.r.clock
 offscreen,windows-2022,default,ctest,1,run,I8,I,R2,e15.i.contracts
 offscreen,windows-2022,default,ctest,1,run,I8,I,R5,e15.i.shell
 offscreen,windows-2022,default,ctest,1,run,I8,I,R5,e15.i.instance
-offscreen,windows-2022,default,ctest,1,run,I8,I,R5,e15.i.guard
+offscreen,windows-2022,default,ctest,1,run,I8,I,R5+F02-5+F02-6,e15.i.guard
 offscreen,windows-2022,default,ctest,1,run,I8,I,R7,e15.i.widgets
 offscreen,windows-2022,default,ctest,1,run,I8,I,R7,e15.i.desktop
 offscreen,windows-2022,default,ctest,1,run,I8,P,PRD05,e15.p.trace
@@ -79,6 +79,8 @@ offscreen,windows-2022,default,ctest,1,run,I8,R,R5,e15.r.guard
 offscreen,windows-2022,default,ctest,1,run,I9.0-01,I,C01-C06+C09-C13+R2,i9.i.contracts
 offscreen,windows-2022,default,ctest,1,run,I9.0-01,P,C10+7.4,i9.p.registry
 offscreen,windows-2022,default,ctest,1,run,I9.0-02,R,C09+F02-1+R1,i9.r.stop
+offscreen,windows-2022,default,rust,1,ok,I9.0-02,R,C09+R1,protection_interleavings
+offscreen,windows-2022,default,ctest,1,run,I9.0-02,R,C09+R1,i9.r.replay
 offscreen,windows-2022,default,repeat,4,run,I8,I,R7,dock.window
 offscreen,windows-2022,default,repeat,4,run,I8,I,R7,dock.repair
 offscreen,windows-2022,default,repeat,4,run,I8,I,R7,dock.grid

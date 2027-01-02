@@ -11,13 +11,14 @@ inline VgShellPlan plan{};
 inline LONG read(volatile LONG& v) { return InterlockedCompareExchange(&v, 0, 0); }
 
 struct Channel {
-    uint64_t generation;
+    uint64_t ownerBirth, generation;
     HWND owner;
     HANDLE process, request, reply, emergency, lease, restored;
     volatile LONG64 heartbeat;
     volatile LONG sequence, command, receipt, status, abort;
     // The owner may consume this copy only after the child has exited.
     Snapshot backup;
+    DWORD taskbar, workspace;
     volatile LONG pending;
 };
 
@@ -51,9 +52,8 @@ class Writer {
     Snapshot saved{};
     bool active{}, reverting{};
     Order requested{Order::Coexist};
-    unsigned retries{};
-    uint64_t retryAt{}, lastHide{};
-    unsigned rehideCount{};
+    uint64_t lastHide{};
+    unsigned rehideCount{}, recoveryRetries{};
 
     void publish(Mode effective, Issue issue)
     {
@@ -63,12 +63,17 @@ class Writer {
     bool rollback(Issue issue)
     {
         if (active) {
-            if (!journal.restore(bus.generation, &saved)) {
+            const auto result = journal.restore(bus.generation, &saved);
+            if (!result.settled()) {
                 reverting = true;
                 publish(Mode::Unknown, Issue::RecoveryPending);
                 return false;
             }
             active = reverting = false;
+            recoveryRetries = 0;
+            if (result.relinquished()) issue = Issue::UserOverride;
+            bus.taskbar = DWORD(issue == Issue::UserOverride ? RecoveryReadback::Relinquished : result.taskbar);
+            bus.workspace = DWORD(result.workspace);
             InterlockedExchange(&bus.pending, 0);
         }
         publish(Mode::Coexist, issue);
@@ -111,11 +116,14 @@ class Writer {
         fresh.hide = (target & 4) == 0;
         fresh.target = DWORD(target & 3);
         if (!journal.create(fresh)) {
-            publish(Mode::Coexist, Issue::BackupFailed);
+            Snapshot check{};
+            if (journal.read(check) == Load::Missing) publish(Mode::Coexist, Issue::BackupFailed);
+            else publish(Mode::Unknown, Issue::RecoveryPending);
             return false;
         }
         saved = fresh;
         bus.backup = saved;
+        bus.taskbar = bus.workspace = 0;
         InterlockedExchange(&bus.pending, 1);
         active = true;
         auto fail = [&] { rollback(Issue::Unconfirmed); return false; };
@@ -173,16 +181,19 @@ public:
 
     bool startup()
     {
-        const bool ok = journal.restore();
+        // A record appearing after the main process's startup check must be
+        // resolved explicitly before a new guard can take over.
+        Snapshot record{};
+        const bool ok = journal.read(record) == Load::Missing;
         publish(ok ? Mode::Coexist : Mode::Unknown, ok ? Issue::None : Issue::RecoveryPending);
         return ok;
     }
 
     void change(Order command)
     {
-        retries = 0;
         requested = command;
-        if (!rollback(Issue::None)) return;
+        if (reverting || !rollback(Issue::None) ||
+            read(bus.status) == pack(Mode::Coexist, Issue::UserOverride)) return;
         if (command == Order::Fusion || command == Order::Immersive || command == Order::Reveal) begin();
     }
 
@@ -191,21 +202,17 @@ public:
         if (reverting) {
             // Once recovery has started, a half-restored bar must never
             // be hidden again by the ordinary reappearance monitor.
-            rollback(Issue::Unconfirmed);
-            return;
-        }
-        if (!active) {
-            if (retries && GetTickCount64() >= retryAt) {
-                if (begin() || retries >= 4) retries = 0;
-                else retryAt = GetTickCount64() + (500ull << retries++);
+            if (recoveryRetries < 3) {
+                ++recoveryRetries;
+                rollback(Issue::Unconfirmed);
             }
             return;
         }
+        if (!active) return;
         if (!sameBars(saved)) {
-            if (rollback(Issue::UnknownOwner) && requested != Order::Reveal) {
-                retries = 1;
-                retryAt = GetTickCount64() + 1500;
-            }
+            // A replacement Explorer needs fresh entry checks and a new
+            // lease. Never retry a hide from this guard on the new windows.
+            rollback(Issue::UnknownOwner);
             return;
         }
         const auto actual = flags(saved);
@@ -226,7 +233,11 @@ public:
         }
     }
 
-    bool finish() { return rollback(Issue::None); }
+    bool finish()
+    {
+        Snapshot proof{};
+        return rollback(Issue::None) && journal.read(proof) == Load::Missing;
+    }
 };
 
 inline int runGuard(HANDLE mapping)
@@ -236,7 +247,7 @@ inline int runGuard(HANDLE mapping)
     if (!bus) return 1;
     struct Unmap { Channel* page; ~Unmap() { UnmapViewOfFile(page); } } unmap{bus};
     const auto process = bus->process;
-    if (!bus->generation || birth(process) != bus->generation || !sameUser(process) ||
+    if (!bus->generation || !bus->ownerBirth || birth(process) != bus->ownerBirth || !sameUser(process) ||
         !imageIs(process, ownImage()) ||
         !ownerWindow(bus->owner, GetProcessId(process)) || expired(*bus)) return 1;
     DWORD inherited{};

@@ -150,6 +150,14 @@ inline bool validBar(const Snapshot& s, DWORD index)
     return pidOf(hwnd) == s.pid && classIs(hwnd, index ? L"Shell_SecondaryTrayWnd" : primaryClass);
 }
 
+#ifdef VITRA_GUARD_FIXTURE
+inline void countWrite(HWND bar)
+{
+    const auto value = UINT_PTR(GetPropW(bar, L"VitraFixtureWrites"));
+    SetPropW(bar, L"VitraFixtureWrites", HANDLE(value + 1));
+}
+#endif
+
 // ABM_GETSTATE may legitimately return zero. Bound the responsiveness
 // probe and validate the first receiver separately from the AppBar call.
 inline std::optional<DWORD> flags(const Snapshot& s, std::optional<DWORD> desired = {})
@@ -157,7 +165,13 @@ inline std::optional<DWORD> flags(const Snapshot& s, std::optional<DWORD> desire
     if (!current(s)) return {};
     const auto hwnd = s.bars[0].hwnd;
 #ifdef VITRA_GUARD_FIXTURE
-    if (desired && !SetPropW(hwnd, L"VitraFixtureFlags", HANDLE(UINT_PTR(*desired + 1)))) return {};
+    if (desired) {
+        countWrite(hwnd);
+        if (GetPropW(hwnd, L"VitraFixtureRejectWrite") ||
+            !SetPropW(hwnd, L"VitraFixtureFlags", HANDLE(UINT_PTR(*desired + 1)))) return {};
+        if (!GetPropW(hwnd, L"VitraFixtureFreezeWorkspace"))
+            SetPropW(hwnd, L"VitraFixtureWorkspace", HANDLE(UINT_PTR((*desired & 1u) + 1)));
+    }
     const auto value = UINT_PTR(GetPropW(hwnd, L"VitraFixtureFlags"));
     if (!value || value > 4) return {};
     return DWORD(value - 1);
@@ -213,6 +227,9 @@ inline bool visible(const Snapshot& s, DWORD index, bool show)
     if (!current(s) || !validBar(s, index)) return false;
     HWND bar = s.bars[index].hwnd;
     if (!!IsWindowVisible(bar) != show) {
+#ifdef VITRA_GUARD_FIXTURE
+        countWrite(bar);
+#endif
         if (!ShowWindowAsync(bar, show ? SW_SHOWNOACTIVATE : SW_HIDE)) return false;
         const auto until = GetTickCount64() + 350;
         while (!!IsWindowVisible(bar) != show && GetTickCount64() < until) Sleep(10);
@@ -221,11 +238,12 @@ inline bool visible(const Snapshot& s, DWORD index, bool show)
 }
 
 // Never write rcWork directly. Explorer can retain a thin auto-hide edge.
-// Verify the original taskbar reservation has actually been released.
-inline bool released(const Snapshot& s)
+// Verify the reservation on the taskbar edge separately from ABM_GETSTATE.
+inline bool workspaceMatches(const Snapshot& s, bool autoHide)
 {
 #ifdef VITRA_GUARD_FIXTURE
-    return flags(s) == s.target;
+    return current(s) && UINT_PTR(GetPropW(s.bars[0].hwnd, L"VitraFixtureWorkspace")) ==
+                         UINT_PTR(autoHide ? 2 : 1);
 #else
     for (DWORD i = 0; i < s.count; ++i) {
         if (!validBar(s, i)) return false;
@@ -236,13 +254,15 @@ inline bool released(const Snapshot& s)
             !GetWindowRect(hwnd, &bar)) return false;
         const auto& rc = info.rcMonitor;
         const auto& work = info.rcWork;
-        if (bar.right - bar.left > bar.bottom - bar.top) {
-            if ((bar.top < rc.top + (rc.bottom - rc.top) / 2 ?
-                work.top - rc.top : rc.bottom - work.bottom) > 4) return false;
-        } else if ((bar.left < rc.left + (rc.right - rc.left) / 2 ?
-                     work.left - rc.left : rc.right - work.right) > 4) return false;
+        const bool horizontal = bar.right - bar.left > bar.bottom - bar.top;
+        const auto gap = horizontal ?
+            (bar.top < rc.top + (rc.bottom - rc.top) / 2 ? work.top - rc.top : rc.bottom - work.bottom) :
+            (bar.left < rc.left + (rc.right - rc.left) / 2 ? work.left - rc.left : rc.right - work.right);
+        if (gap < 0 || (gap <= 4) != autoHide) return false;
     }
     return true;
 #endif
 }
+
+inline bool released(const Snapshot& s) { return workspaceMatches(s, true); }
 } // namespace vitra::e15::guard

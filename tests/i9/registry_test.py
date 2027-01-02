@@ -31,7 +31,7 @@ class RegistryTests(unittest.TestCase):
 
     def cargo(self):
         rows = [{"id": "native", "exit": 0, "seconds": 5},
-                {"id": "rust", "exit": 0, "seconds": 2, "passed": 98, "cases": self.rust}]
+                {"id": "rust", "exit": 0, "seconds": 2, "passed": len(self.rust), "cases": self.rust}]
         self.write("i9-times.jsonl", "\n".join(map(json.dumps, rows)))
 
     def errors(self, job="offscreen"):

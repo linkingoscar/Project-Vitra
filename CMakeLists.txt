@@ -226,7 +226,7 @@ if(BUILD_TESTING)
     add_test(NAME dock.session COMMAND vitra_material_window
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe" --session)
     set_tests_properties(dock.session PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
-    set_tests_properties(dock.displays PROPERTIES RUN_SERIAL TRUE TIMEOUT 50)
+    set_tests_properties(dock.displays PROPERTIES RUN_SERIAL TRUE TIMEOUT 90)
     add_test(NAME dock.static_edge COMMAND vitra_material_window
         "${CMAKE_BINARY_DIR}/$<CONFIG>/VitraDockSynthetic.exe" --static-edge)
     set_tests_properties(dock.static_edge PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)

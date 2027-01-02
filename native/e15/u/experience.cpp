@@ -76,7 +76,7 @@ bool sameSnapshot(const Snapshot& a, const Snapshot& b)
     const auto fields = [](const Snapshot& s) {
         return std::tie(s.suspended, s.dpi, s.fresh, s.dockHandoff, s.audioEndpoint,
             s.system.preference, s.system.effective, s.system.issue, s.system.guarded, s.system.reveals,
-            s.app, s.time, s.date, s.power, s.network, s.sound, s.captureStatus, s.committed);
+            s.app, s.time, s.date, s.power, s.network, s.sound, s.captureStatus, s.recoveryStatus, s.committed);
     };
     return EqualRect(&a.work, &b.work) && display(a.here, b.here) && fields(a) == fields(b) &&
            std::equal(a.others.begin(), a.others.end(), b.others.begin(), b.others.end(), display);
@@ -191,7 +191,8 @@ void Experience::Impl::update(Snapshot next)
     if (changed || next.suspended || IsRectEmpty(&next.work)) close(false);
     const bool expired = state.here.context.epoch != next.here.context.epoch;
     if (changed || expired || next.suspended || (state.system.reveals && !next.system.reveals)) release();
-    if (state.captureStatus != next.captureStatus || state.system.issue != next.system.issue ||
+    if (state.captureStatus != next.captureStatus || state.recoveryStatus != next.recoveryStatus ||
+        state.system.issue != next.system.issue ||
         state.system.effective != next.system.effective) message.clear();
     state = std::move(next);
     if (review && (expired || !validReview())) {
@@ -278,6 +279,7 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
         add(Item::Present, L"进入演示并停采　 F4");
         if (state.fresh) add(Item::Welcome, L"首次使用　·　认识琉境");
         if (!state.captureStatus.empty()) note(state.captureStatus);
+        if (!state.recoveryStatus.empty()) note(state.recoveryStatus);
         if (!starting && sys.issue != ShellIssue::None) note(issue(sys.issue));
         break;
     case Page::Widgets: {
@@ -358,7 +360,9 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
              L"　·　临时显示 " + std::to_wstring(sys.reveals));
         if (!starting && sys.issue != ShellIssue::None) note(issue(sys.issue));
         if (!routes.shellAvailable) note(L"此屏幕无法接管任务栏，可立即恢复 Windows");
-        const bool choose = writable && routes.shellAvailable && !starting;
+        if (!state.recoveryStatus.empty()) note(state.recoveryStatus);
+        const bool choose = writable && routes.shellAvailable && !starting &&
+                            sys.issue != ShellIssue::RecoveryPending;
         add(Item::Show, L"临时显示任务栏", choose && !reveal);
         add(Item::Return, L"归还临时显示", reveal.has_value());
         add(Item::Restore, L"立即恢复 Windows 任务栏");

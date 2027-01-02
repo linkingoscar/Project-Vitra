@@ -102,6 +102,7 @@ jobs:
       - name: Link Rust controller and run workspace tests
         run: |
           $env:VITRA_NATIVE_DIR = (Resolve-Path build/Release).Path
+          $env:VITRA_I9_TRACE = '1'
           $target = 'x86_64-pc-windows-msvc'
           python -B -X utf8 tests/i9/registry.py time rust cargo test --release --locked --workspace --target $target --target-dir build/cargo --color never -- --format pretty
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

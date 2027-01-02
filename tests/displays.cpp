@@ -6,11 +6,14 @@
 #include "vitra_preferences.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <cstdio>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace vitra::dock;
@@ -222,6 +225,98 @@ void scopeChecks(HWND owner)
     std::puts("Dock preflight: no early writes, same-HMONITOR loss, quarantine, CAS, F4 and rebind passed");
 }
 
+// Fail only the optional F4 wake, before any window message can be queued.
+BOOL WINAPI dropWake(HWND owner, UINT message, WPARAM, LPARAM)
+{
+    if (message == Displays::stopForPresentation)
+        SetPropW(owner, L"I9Dropped", GetPropW(owner, L"I9Trigger"));
+    return FALSE;
+}
+
+int stopPeer(HWND input, HWND owner, Displays& screens, bool sibling)
+{
+    const auto visual = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"",
+        WS_POPUP, 0, 0, 1, 1, input, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!visual || !SetPropW(input, L"I9Visual", visual) ||
+        !SetPropW(owner, sibling ? L"I9Sibling" : L"I9Initiator", input)) return 20;
+    ShowWindow(visual, SW_SHOWNOACTIVATE);
+    // No capture source. As in DesktopSession, the worker can observe a stop
+    // independently, but it cannot make a blocked UI look responsive.
+    const auto observe = [&](std::stop_token token) {
+        while (!token.stop_requested()) {
+            screens.heartbeat();
+            if (screens.stopPending()) {
+                const auto marker = GetPropW(owner, L"I9Trigger");
+                if (marker) SetPropW(input, L"I9Worker", marker);
+                return;
+            }
+            Sleep(2);
+        }
+    };
+    std::jthread worker(observe);
+    screens.ready();
+    HANDLE previous{}, grant{};
+    while (screens.connected()) {
+        const auto next = GetPropW(owner, L"I9Grant");
+        if (next && grant != next && !screens.stopPending()) {
+            if (worker.joinable()) return 28;
+            worker = std::jthread(observe);
+            grant = next;
+            ShowWindow(visual, SW_SHOWNOACTIVATE);
+            SetPropW(input, L"I9Granted", grant);
+        }
+        if (sibling && GetPropW(owner, L"I9Block")) {
+            SetPropW(input, L"I9Frozen", input);
+            Sleep(5);
+            continue;
+        }
+        const auto marker = GetPropW(owner, L"I9Trigger");
+        if (marker && marker != previous) {
+            if (!sibling || GetPropW(owner, L"I9Both")) {
+                screens.present(true);
+                const auto round = screens.requested();
+                screens.present(true);
+                screens.present(false);
+                if (round <= 0 || screens.requested() != round) return 21;
+                SetPropW(input, L"I9Pressed", marker);
+            }
+            previous = marker;
+        }
+        screens.desktopEdge(1);
+        if (const auto round = screens.requested(); round > 0) {
+            if (marker && GetPropW(owner, L"I9Trigger") == marker && GetPropW(input, L"I9Worker") == marker) {
+                ShowWindow(visual, SW_HIDE);
+                if (IsWindowVisible(visual)) return 22;
+                if (worker.joinable()) worker.join();
+                screens.acknowledge(round);
+            }
+        } else if (previous && !IsWindowVisible(visual)) {
+            SetPropW(input, L"I9Released", previous);
+        }
+        pump();
+    }
+    return DestroyWindow(visual) ? 0 : 23;
+}
+
+// The actual UI thread blocks for the entire lifetime of its mock worker.
+// There is no UI tick, window message or connected() call to notice the loss.
+int orphanPeer(HWND input, HWND observer, Displays& screens)
+{
+    screens.ready();
+    bool stopped{};
+    std::thread worker([&] {
+        if (screens.stopPending() || !SetPropW(observer, L"I9Orphan", input)) return;
+        const auto limit = GetTickCount64() + 10000;
+        while (!screens.stopPending() && GetTickCount64() < limit) Sleep(2);
+        // The channel is intentionally still open with no F4 or close
+        // request. Only the coordinator process handle can be signaled.
+        stopped = screens.stopPending() && screens.requested() == 0;
+        if (stopped) SetPropW(observer, L"I9OwnerLost", input);
+    });
+    worker.join();
+    return stopped ? 0 : 24;
+}
+
 int fixture(HWND input)
 {
     int count{};
@@ -236,8 +331,11 @@ int fixture(HWND input)
     firstKey = uint64_t(pid) << 32;
     attachThird = true;
     const bool third = displayKey() != firstKey;
-    Displays screens(topology);
+    const bool controlled = GetPropW(owner, L"I9Peers") != nullptr;
+    Displays screens(topology, GetTickCount64, controlled ? dropWake : PostMessageW);
     if (!screens.start(input)) return 3;
+    if (controlled) return stopPeer(input, owner, screens, third);
+    if (const auto observer = HWND(GetPropW(owner, L"I9Observer"))) return orphanPeer(input, observer, screens);
     if (GetPropW(owner, L"R4Replay")) return display_replay::satellite(input, owner, screens, third, pump);
     if (third && screens.requested() <= 0) return 4;
     screens.ready();
@@ -259,6 +357,7 @@ int fixture(HWND input)
             Sleep(20);
             continue;
         }
+        screens.heartbeat();
         const auto round = screens.requested();
         if (round > 0) {
             // Deliberately ignore wake-ups and hold the acknowledgement, as
@@ -268,7 +367,7 @@ int fixture(HWND input)
                     screens.acknowledge(lastReceipt);
                     SetPropW(owner, L"SentStale", input);
                 }
-                if (InterlockedCompareExchange(screens.cancellation(), 0, 0) == round)
+                if (screens.stopPending())
                     SetPropW(owner, L"StopVisible", input);
                 Sleep(20);
                 continue;
@@ -340,6 +439,151 @@ Displays::Report waitReport(Displays& displays, bool localStopped, Predicate con
     throw std::runtime_error(reason);
 }
 
+ULONGLONG receiverTime{};
+ULONGLONG WINAPI receiverClock() { return receiverTime; }
+
+void independentStop(HWND input)
+{
+    attachThird = true;
+    receiverTime = 5000;
+    Displays screens(topology, receiverClock);
+    require(SetPropW(input, L"I9Peers", input) && screens.start(input) && screens.configure(),
+            "I9 peer group");
+    waitReport(screens, false, [&](const auto& s) {
+        return s.ready == 2 && screens.desktopEdgeFor(firstKey) == 1 &&
+               screens.desktopEdgeFor(firstKey + 1) == 1;
+    }, "missing interactive entries");
+    const auto first = HWND(GetPropW(input, L"I9Initiator"));
+    const auto sibling = HWND(GetPropW(input, L"I9Sibling"));
+    const auto visual = HWND(GetPropW(sibling, L"I9Visual"));
+    Process initiator(first), other(sibling);
+    require(SetPropW(input, L"I9Block", input), "freeze sibling UI");
+    waitReport(screens, false, [&](const auto&) { return GetPropW(sibling, L"I9Frozen"); }, "UI not frozen");
+    // Poll once more to consume any final UI beat before advancing time.
+    screens.poll(false);
+    receiverTime += 1999;
+    require(screens.desktopEdgeFor(firstKey + 1) == 1, "premature UI expiry");
+    ++receiverTime;
+    require(!screens.desktopEdgeFor(firstKey + 1), "UI still ready at two seconds");
+    ++receiverTime;
+    waitReport(screens, false, [&](const auto& s) {
+        return s.ready == 1 && s.unavailable == L"C" && !screens.desktopEdgeFor(firstKey + 1);
+    }, "background worker renewed expired entry");
+    ULONGLONG worst{};
+    for (UINT_PTR cycle = 1; cycle <= 10; ++cycle) {
+        const auto marker = HANDLE(cycle);
+        if (cycle > 1) {
+            require(SetPropW(input, L"I9Both", input) && SetPropW(input, L"I9Grant", marker), "fresh grant");
+            waitReport(screens, false, [&](const auto&) {
+                return GetPropW(first, L"I9Granted") == marker && GetPropW(sibling, L"I9Granted") == marker;
+            }, "synthetic grant did not arrive");
+        }
+        require(IsWindowVisible(visual) && !screens.stopPending(), "stop already pending");
+        std::atomic_bool stopped{};
+        std::jthread worker([&](std::stop_token token) {
+            while (!token.stop_requested() && !screens.stopPending()) Sleep(1);
+            stopped = screens.stopPending();
+        });
+        const auto began = GetTickCount64();
+        require(SetPropW(input, L"I9Trigger", marker), "arm satellite F4");
+        if (cycle > 1) screens.present(true);
+        // No coordinator pump, syncPresentation or poll. Even the wake
+        // originating at the satellite fails. All three workers must stop.
+        while (!(stopped && GetPropW(input, L"I9Dropped") == marker &&
+                 GetPropW(first, L"I9Worker") == marker && GetPropW(sibling, L"I9Worker") == marker &&
+                 GetPropW(first, L"I9Pressed") == marker &&
+                 (cycle == 1 || GetPropW(sibling, L"I9Pressed") == marker))) {
+            require(GetTickCount64() - began < 2000, "F4 depended on the owner UI or a window message");
+            Sleep(2);
+        }
+        worker.join();
+        if (cycle == 1) {
+            require(screens.presentationRequested() && IsWindowVisible(visual), "satellite exit or lost stop");
+            screens.present(true);
+            const auto incomplete = screens.poll(false);
+            require(incomplete.total == 3 && incomplete.stopped <= 1 &&
+                    incomplete.pending.find(L"C") != std::wstring::npos, "confirmed before visual teardown");
+            RemovePropW(input, L"I9Block");
+        }
+        waitReport(screens, true, [&](const auto& s) {
+            return s.ready == 2 && s.stopped == 3 && !s.timeout && !IsWindowVisible(visual) &&
+                   screens.desktopEdgeFor(firstKey + 1) == 1;
+        }, "group did not revalidate after UI recovery");
+        worst = std::max(worst, GetTickCount64() - began);
+        require(worst <= 2000, "I9 F4 missed the visual deadline");
+        screens.present(false);
+        require(screens.poll(false).pending == L"主 Dock" && screens.stopPending(),
+                "release ignored unconfirmed local teardown");
+        waitReport(screens, true, [&](const auto& s) {
+            return !s.total && !screens.stopPending() && GetPropW(first, L"I9Released") == marker &&
+                   GetPropW(sibling, L"I9Released") == marker;
+        }, "failed to release settled round");
+        require(!IsWindowVisible(visual) && !screens.presentationRequested(), "release restored an old grant");
+    }
+    require(screens.configure(), "close independent group");
+    initiator.exited(first);
+    other.exited(sibling);
+    screens.poll(true);
+    for (auto name : {L"I9Peers", L"I9Trigger", L"I9Dropped", L"I9Both", L"I9Grant", L"I9Initiator", L"I9Sibling"})
+        RemovePropW(input, name);
+    attachThird = false;
+    std::printf("F02-2/4: 10 rounds, 3 workers, lost wakes, UI expiry 1999/2000/2001, worst_ms=%llu\n", worst);
+}
+
+// A disposable coordinator only. ExitProcess bypasses the Displays destructor,
+// so the satellite receives neither the normal terminal signal nor WM_CLOSE.
+int lostCoordinator(HWND input, HWND observer)
+{
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", L"") || !SetPropW(input, L"I9Observer", observer)) return 25;
+    firstKey = uint64_t(GetCurrentProcessId()) << 32;
+    vg_register_preferences(preferences);
+    Displays screens(topology);
+    if (!screens.start(input) || !screens.configure()) return 26;
+    screens.poll(false);
+    const auto limit = GetTickCount64() + 10000;
+    while (GetTickCount64() < limit) {
+        if (GetPropW(observer, L"I9Exit") == input) ExitProcess(88);
+        pump();
+    }
+    return 27;
+}
+
+void ownerLoss(HWND input)
+{
+    wchar_t exe[32768]{};
+    const auto n = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
+    require(n && n < ARRAYSIZE(exe), "test executable location");
+    auto cmd = L"\"" + std::wstring(exe) + L"\" --i9-orphan " + std::to_wstring(UINT_PTR(input));
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    require(CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process),
+            "start disposable coordinator");
+    CloseHandle(process.hThread);
+    const auto limit = GetTickCount64() + 7000;
+    while (!GetPropW(input, L"I9Orphan") && WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT &&
+           GetTickCount64() < limit) pump();
+    const auto panel = HWND(GetPropW(input, L"I9Orphan"));
+    Process orphan(panel);
+    HWND parent{};
+    while ((parent = FindWindowExW(nullptr, parent, L"VitraDockPanel", nullptr))) {
+        DWORD pid{};
+        GetWindowThreadProcessId(parent, &pid);
+        if (pid == process.dwProcessId) break;
+    }
+    require(parent && !GetPropW(input, L"I9OwnerLost") && SetPropW(input, L"I9Exit", parent),
+            "unexpected early cancellation");
+    DWORD code{};
+    const bool exited = WaitForSingleObject(process.hProcess, 2000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(process.hProcess, &code) && code == 88;
+    CloseHandle(process.hProcess);
+    require(exited, "disposable coordinator remained alive");
+    orphan.exited(panel);
+    require(RemovePropW(input, L"I9OwnerLost") == panel, "blocked UI kept worker alive after owner exit");
+    RemovePropW(input, L"I9Orphan");
+    RemovePropW(input, L"I9Exit");
+    std::puts("F02-3: lost coordinator, blocked satellite UI, worker stopped independently");
+}
+
 void reentry(HWND input, Displays& displays)
 {
     using Clock = std::chrono::steady_clock;
@@ -366,7 +610,8 @@ void reentry(HWND input, Displays& displays)
         }, "child did not observe stop before join");
         const auto old = GetPropW(panel, L"R4Held");
         displays.present(false);
-        require(displays.poll(false).pending == L"B", "unjoined worker released");
+        require(displays.poll(false).pending == L"主 Dock、B" && displays.stopPending(),
+                "unjoined coordinator or worker released");
         displays.present(true);
         displays.present(true); // A duplicate request must not advance the round.
         until(true, [&](const auto& s) {
@@ -416,7 +661,7 @@ void reentry(HWND input, Displays& displays)
             child.compare(childWarm, "satellite");
         }
         displays.present(false);
-        until(false, [&](const auto& s) {
+        until(true, [&](const auto& s) {
             return !s.total && s.pending.empty() && GetPropW(panel, L"R4Released") == grant;
         }, "current receipt did not release");
         pump();
@@ -452,7 +697,7 @@ void reconnect(HWND input, Displays& displays)
     };
     require(SetPropW(input, L"R4Replay", input), "R5 controls");
     attachThird = false;
-    for (unsigned cycle = 1; cycle <= 3; ++cycle) {
+    for (unsigned cycle = 1; cycle <= 10; ++cycle) {
         const bool unplugDuringJoin = cycle != 1;
         const bool forceTimeout = cycle == 2;
         const auto baseline = Resources::sample(GetCurrentProcess());
@@ -468,16 +713,19 @@ void reconnect(HWND input, Displays& displays)
         Resources running{}, retired{};
         LONG old{}, current{};
         unsigned initial{}, stale{};
-        ULONGLONG timedOutAt{}, confirmedAt{};
+        ULONGLONG timedOutAt{}, confirmedAt{}, hiddenAt{};
         Displays::Report confirmed;
         {
             Process prior(first);
             running = Resources::sample(prior.handle);
+            const auto started = GetTickCount64();
             displays.present(true);
             until([&](const auto& s) {
                 old = LONG(UINT_PTR(GetPropW(first, L"R4Held")));
                 return old > 0 && pending(s) && !IsWindowVisible(visual);
             }, "R5 stop latch");
+            hiddenAt = GetTickCount64() - started;
+            require(hiddenAt <= 2000, "R5 old synthetic visual survived the F4 deadline");
             if (!unplugDuringJoin) {
                 RemovePropW(input, L"R4Hold");
                 until([](const auto& s) { return s.stopped == 2; }, "R5 initial stop");
@@ -580,10 +828,10 @@ void reconnect(HWND input, Displays& displays)
         }
         const auto after = Resources::sample(GetCurrentProcess());
         const auto residual = panels(input) + unsigned(IsWindow(visual) != FALSE);
-        std::printf("R5 cycle=%u unplug_during_join=%d old=%ld current=%ld initial=%u/2 stopped=%u/%u "
+        std::printf("R5 cycle=%u clear_ms=%llu unplug_during_join=%d old=%ld current=%ld initial=%u/2 stopped=%u/%u "
                     "stale_rejected=%u timeout_ms=%llu confirmed_ms=%llu "
                     "owner_handles_user_gdi=%lu/%lu/%lu->%lu/%lu/%lu residual_windows=%u\n",
-                    cycle, int(unplugDuringJoin), old, current, initial, confirmed.stopped, confirmed.total,
+                    cycle, hiddenAt, int(unplugDuringJoin), old, current, initial, confirmed.stopped, confirmed.total,
                     stale, timedOutAt, confirmedAt, baseline.handles, baseline.user, baseline.gdi,
                     after.handles, after.user, after.gdi, residual);
         require(stale == 2 && bool(timedOutAt) == forceTimeout && !residual &&
@@ -719,13 +967,15 @@ void exercise(HWND input)
     require(!displays.poll(true).total, "presentation release");
     reentry(input, displays);
     reconnect(input, displays);
+    independentStop(input);
+    ownerLoss(input);
     std::filesystem::remove(root / L"Vitra");
     std::filesystem::remove(root);
     std::puts("Dock processes: startup, timeout names, generation, hotplug, delayed exit, rapid toggle and crash recovery passed");
 }
 }
 
-int main()
+int main(int argc, char** argv)
 {
     using namespace vitra::dock;
     const auto a = reinterpret_cast<HMONITOR>(UINT_PTR(1));
@@ -741,6 +991,8 @@ int main()
                                  nullptr, nullptr, wc.hInstance, nullptr);
     if (!input) return 1;
     if (displayKey()) return fixture(input);
+    if (argc == 3 && !std::strcmp(argv[1], "--i9-orphan"))
+        return lostCoordinator(input, HWND(std::strtoull(argv[2], nullptr, 10)));
     if (resolveScreen(changed, 0, 0) != b ||
         resolveScreen(changed, 100, 0) != a || resolveScreen(changed, 100, 200) != b ||
         resolveScreen({{b, 200, true}}, 100, 0) != b || resolveScreen({{b, 200, true}}, 0, 100) ||

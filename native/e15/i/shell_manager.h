@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../contracts.h"
+#include "../../i9/recovery.h"
 #include <windows.h>
 #include <memory>
 
@@ -20,6 +21,7 @@ public:
     bool start(HWND owner, ShellMode preference, bool ready);
     bool select(ShellMode preference);
     ShellStatus status() const;
+    i9::RecoveryResult recovery() const;
     void tick(bool ready);
     bool reveal(uint64_t request);
     void release(uint64_t request);

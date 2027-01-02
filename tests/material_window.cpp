@@ -529,9 +529,12 @@ void recovery(const wchar_t* exe, const fs::path& dir)
         victim.start(625);
         auto edit = victim.open(625);
         victim.preview(edit, 750);
+        const auto began = GetTickCount64();
         require(TerminateProcess(victim.child.hProcess, 90) &&
-                WaitForSingleObject(victim.child.hProcess, 4000) == WAIT_OBJECT_0 &&
-                readProfile(config) == saved, "killed preview overwrote committed configuration");
+                WaitForSingleObject(victim.child.hProcess, 2000) == WAIT_OBJECT_0 &&
+                !victim.visible(victim.surface) && !victim.visible(victim.panelClass) &&
+                GetTickCount64() - began <= 2000, "interrupted process left a stale visual");
+        require(readProfile(config) == saved, "killed preview overwrote committed configuration");
     }
     Host finalApp(exe, true);
     finalApp.start(625);

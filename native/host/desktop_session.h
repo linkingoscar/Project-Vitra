@@ -8,6 +8,7 @@
 #include <thread>
 
 namespace vitra {
+namespace dock { class Displays; }
 
 struct DesktopView {
     Geometry geometry;
@@ -21,7 +22,7 @@ public:
     static constexpr UINT changed = WM_APP + 11;
 
     DesktopSession(HWND input, HWND surface, HMONITOR monitor, SIZE extent, DesktopView initial, UINT_PTR epoch,
-                   std::shared_ptr<winrt::handle> cancellation, volatile LONG* groupStop = nullptr);
+                   std::shared_ptr<winrt::handle> cancellation, const dock::Displays* groupStop = nullptr);
     ~DesktopSession();
     void submit(DesktopView next);
     void cancel();
@@ -36,7 +37,7 @@ private:
     void run(HWND surface, HMONITOR monitor, SIZE extent);
     std::shared_ptr<winrt::handle> stop;
     // Owned by Displays, which outlives the joined render thread.
-    volatile LONG* groupStop;
+    const dock::Displays* groupStop;
     winrt::handle motion;
     std::mutex mutex;
     DesktopView view;
