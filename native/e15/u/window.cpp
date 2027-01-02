@@ -53,8 +53,15 @@ bool Experience::Impl::create(HWND parent)
     wc.lpszClassName = className;
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     const auto popup = [&](PCWSTR title) {
-        return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, className, title,
+        // Maintain a redirected surface across hide/show cycles. The host
+        // verifies capture exclusion even while these controls are hidden.
+        const auto hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, className, title,
             WS_POPUP | WS_CLIPCHILDREN, 0, 0, 1, 1, parent, nullptr, wc.hInstance, this);
+        if (hwnd && !SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)) {
+            DestroyWindow(hwnd);
+            return HWND{};
+        }
+        return hwnd;
     };
     bar = popup(L"琉境顶栏");
     panel = popup(L"桌面与组件");

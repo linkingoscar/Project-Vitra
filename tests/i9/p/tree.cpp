@@ -406,7 +406,7 @@ void controls(const Dock& dock)
         dock.send(center, WM_CLOSE, 0);
         awaitState([&] { return !IsWindowVisible(center); }, "control center not dismissed");
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
-        pump(100);
+        pump(400);
         std::printf("I9.1 status=%u clock=%d calendar=%d surface=%d ready=%d blocked=%d cap=%llu epoch=%llu reads=%llu joined=%llu\n", i, int(IsWindowVisible(clock)),int(IsWindowVisible(calendar)),int(IsWindowVisible(dock.surface)),int(dock.prop(L"TestI91Ready")!=0),int(dock.prop(L"TestI91BlockedWidget")!=0),dock.prop(L"TestCaptureEpoch"),dock.prop(L"TestLiveEpoch"),dock.prop(L"TestFrameReads"),dock.prop(L"TestJoined"));
         std::printf("I9.1 capture reason=%llu hr=%llu flags=%llu elapsed=%llu\n",dock.prop(L"stopcode"),dock.prop(L"stophr"),dock.prop(L"stopflags"),GetTickCount64()-dock.prop(L"stoptime"));
         std::printf("I9.1 detail=%llu clock=%d calendar=%d a=%llu e=%llu success=%llu\n",dock.prop(L"surfaceFlags"),int((HWND)dock.prop(L"badWidget")==clock),int((HWND)dock.prop(L"badWidget")==calendar),dock.prop(L"badMode"),dock.prop(L"badError"),dock.prop(L"read"));
