@@ -2,6 +2,7 @@
 #error Only the isolated test taskbar may be observed.
 #endif
 #include "shell_fixture.h"
+#include "dock/tray.h"
 #include "e15/i/guard_journal.h"
 #include <fstream>
 #include <iterator>
@@ -56,10 +57,14 @@ void blocked(const Child& dock, const Integration& ui, const ShellFixture& shell
 {
     Integration::until([&] { return ui.note(L"实际 未确认") && ui.note(L"上次恢复未完成"); },
                        "pending recovery not visible");
+    // The status row is updated before the existing command buttons. Let
+    // the owner finish that same UI dispatch before inspecting enablement.
+    ui.send(ui.popup, WM_NULL);
     auto before = shell.value(L"VitraFixtureWrites");
     auto last = dock.value(L"TestI91Request");
     auto button = ui.find(Item::Immersive);
-    require(!IsWindowEnabled(button), "takeover offered with pending recovery");
+    require(ui.button(Item::Immersive) == button && !IsWindowEnabled(button),
+            "takeover offered with pending recovery");
     // A stale button notification must not reach the coordinator either.
     DWORD_PTR reply{};
     require(SendMessageTimeoutW(ui.popup, WM_COMMAND, MAKEWPARAM(int(Item::Immersive), BN_CLICKED),
@@ -71,8 +76,7 @@ void blocked(const Child& dock, const Integration& ui, const ShellFixture& shell
 
 void loseTray(const Child& dock, const Integration& ui, const ShellFixture& shell, PCWSTR issue)
 {
-    // Target only our child. Let Tray::install and its own retry timer
-    // negotiate the icon version, never send a Shell broadcast.
+    // Target only our child. Never send a Shell broadcast.
     const auto restart = RegisterWindowMessageW(L"TaskbarCreated");
     const auto version = dock.value(L"TestTrayVersion");
     require(restart && version && dock.value(L"TestI91Ready") && shell.guardPid() &&
@@ -86,9 +90,12 @@ void loseTray(const Child& dock, const Integration& ui, const ShellFixture& shel
     require(dock.value(L"TestTrayVersion") == version && fs::is_empty(shell.dir) &&
             IsWindowVisible(shell.bar) && shell.value(L"VitraFixtureWorkspace") == 1 &&
             RemovePropW(dock.panel, L"TestI91RejectTrayVersion"), "tray loss left an active lease");
-    dock.wait([&] {
-        return dock.value(L"TestTrayVersion") > version && dock.value(L"TestI91Ready");
-    }, "tray did not recover through version negotiation and readiness checks");
+    // Drive the scheduled retry as in dock.tray. WM_TIMER is low priority
+    // on a busy UI queue. A stale tick is ignored if the real timer won.
+    ui.send(dock.panel, WM_TIMER, vitra::dock::Tray::retryTimer);
+    require(dock.value(L"TestTrayVersion") > version, "retry did not negotiate a new tray version");
+    dock.wait([&] { return dock.value(L"TestI91Ready") != 0; },
+              "tray version recovered but desktop readiness did not");
 }
 
 void trayAndUserEdit(const Child& dock, const Integration& ui, const ShellFixture& shell, const Profile& profile)
@@ -113,11 +120,14 @@ void trayAndUserEdit(const Child& dock, const Integration& ui, const ShellFixtur
     dock.wait([&] { return ui.note(L"实际 共存") && ui.note(L"琉境已让出控制"); }, "user edit missed");
     loseTray(dock, ui, shell, L"琉境已让出控制");
     require(!shell.guardPid() && ui.note(L"实际 共存") && ui.note(L"琉境已让出控制") &&
+            dock.value(L"TestI91YieldedLease") == second.generation &&
             sealed(profile) == preference, "tray retry overrode the user edit");
+    // The guard already retired this lease. A subsequent explicit restore
+    // probes the journal again and must not reuse a previous receipt.
     invoke(dock, ui, Item::Restore, Result::Accepted, true);
-    dock.wait([&] { return ui.note(L"偏好 共存") && ui.note(L"已让出控制，保留系统更改"); },
-              "restore did not report relinquished ownership");
-    require(dock.value(L"TestI91Lease") == second.generation &&
+    dock.wait([&] { return ui.note(L"偏好 共存") && ui.note(L"无待恢复项，保留当前设置"); },
+              "no-op restore claimed a system change");
+    require(!dock.value(L"TestI91Lease") &&
             shell.value(L"VitraFixtureWrites") == writes, "restore rewrote the external edit");
 }
 
@@ -163,7 +173,8 @@ void exercise(PCWSTR path)
                 "recovery did not persist against the original generation");
         const auto before = shell.value(L"VitraFixtureWrites");
         invoke(dock, ui, Item::Restore, Result::Accepted, true);
-        require(shell.value(L"VitraFixtureWrites") == before && sealed(profile) == coexist,
+        dock.wait([&] { return ui.note(L"无待恢复项，保留当前设置"); }, "duplicate reported a new restore");
+        require(!dock.value(L"TestI91Lease") && shell.value(L"VitraFixtureWrites") == before && sealed(profile) == coexist,
                 "duplicate recovery mutated settings");
         dock.finish();
     }

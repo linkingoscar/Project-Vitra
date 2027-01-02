@@ -124,7 +124,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item "build/synthetic/$target/release/VitraGlass.exe" build/Release/VitraGlassSynthetic.exe
           Copy-Item "build/synthetic/$target/release/VitraDock.exe" build/Release/VitraDockSynthetic.exe
-          foreach ($marker in 'VitraGuardFixtureBar','TestI91Ready','VITRA_GUARD_TEMP','TestI91RejectTrayVersion') {
+          foreach ($marker in 'VitraGuardFixtureBar','TestI91Ready','VITRA_GUARD_TEMP','TestI91RejectTrayVersion','TestI91DenyWidget') {
             $needle = [Text.Encoding]::Latin1.GetString([Text.Encoding]::Unicode.GetBytes($marker))
             foreach ($app in 'VitraDock','VitraGlass','VitraDockSynthetic') {
               $image = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("build/Release/$app.exe"))

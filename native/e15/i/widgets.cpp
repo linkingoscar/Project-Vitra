@@ -114,6 +114,7 @@ struct Widgets::Impl final : g::TimeHost {
             if (hwnd) ShowWindow(hwnd, SW_HIDE);
         }
         bool create();
+        bool protectedForDraw();
         bool draw(Reason reason = Reason::Idle);
         bool place(RECT pixels, Style requested);
         void act(g::Response response);
@@ -124,7 +125,7 @@ struct Widgets::Impl final : g::TimeHost {
     WidgetRoutes routes;
     Context context{};
     r::Area area{};
-    bool paused{true}, requireExclusion{};
+    bool paused{true}, requireExclusion{}, lostExclusion{};
     HWND returnTo{};
     UINT_PTR timer{};
     Canvas canvas;
@@ -192,17 +193,45 @@ bool Widgets::Impl::Pane::create()
         widgetClass, role == g::Role::Clock ? L"琉境时钟" : L"琉境月历", WS_POPUP,
         0, 0, 1, 1, popup ? host.owner : nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (!hwnd) return false;
-    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    // Some compositors reject affinity on a new layered HWND. Establish
+    // protection while hidden, before enabling per-pixel alpha. Verify it
+    // again on the final window before drawing during capture.
+    if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) || !protectedWindow(hwnd)) {
+        const auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+        if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) != style) {
+            DestroyWindow(hwnd);
+            return false;
+        }
+    }
     return true;
+}
+
+bool Widgets::Impl::Pane::protectedForDraw()
+{
+    if (!host.requireExclusion) return true;
+    bool excluded = protectedWindow(hwnd);
+#ifdef VITRA_GUARD_FIXTURE
+    if (!IsWindowVisible(hwnd) && GetPropW(host.owner, L"TestI91DenyWidget")) excluded = false;
+#endif
+    if (!host.lostExclusion && excluded) return true;
+    hide();
+    // Ask the owner to revoke once. Even a successful retry must not
+    // show this pane while the old capture worker is still retiring.
+    if (!std::exchange(host.lostExclusion, true)) {
+#ifdef VITRA_GUARD_FIXTURE
+        SetPropW(host.owner, L"TestI91BlockedWidget", hwnd);
+#endif
+        if (host.routes.exclusionFailed) host.routes.exclusionFailed();
+    }
+    return false;
 }
 
 bool Widgets::Impl::Pane::draw(Reason reason)
 {
-    if (!visible || !hwnd || host.paused) return false;
-    if (host.requireExclusion && !protectedWindow(hwnd)) {
-        hide();
-        return false;
-    }
+    if (!visible || !hwnd || host.paused || !protectedForDraw()) return false;
     if (view.takeChange()) ++sequence;
     // The Dock's cached strip is not proof of coverage of this window.
     // No secondary capture, screenshot cache or unverified glass underlay.
@@ -212,7 +241,7 @@ bool Widgets::Impl::Pane::draw(Reason reason)
         trace.finish(plan.frame, host.context, g::nowUs(), g::Outcome::Skipped);
         return true;
     }
-    const bool ok = host.canvas.submit(hwnd, face, view, look.colors);
+    const bool ok = host.canvas.submit(hwnd, face, view, look.colors) && protectedForDraw();
     const auto sample = trace.finish(plan.frame, host.context, g::nowUs(),
                                      ok ? g::Outcome::Submitted : g::Outcome::Failed);
     if (sample && host.routes.sample) host.routes.sample(id, *sample);
@@ -365,6 +394,7 @@ bool Widgets::update(Context ctx, RECT work, unsigned dpi, std::span<const Place
     s.area = {ctx.screen, work, dpi, {}};
     s.paused = false;
     s.requireExclusion = requireExclusion;
+    if (!requireExclusion) s.lostExclusion = false;
     s.top.show(topBar);
     s.top.takeChange(); // the caller reads time/date in the same update
     std::erase_if(s.panes, [&](const auto& entry) {

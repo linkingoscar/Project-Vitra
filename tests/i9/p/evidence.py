@@ -116,6 +116,8 @@ def process(directory, name, pair=False, full=0):
         by_tick[row["index"]].append(row)
     cpus = raw[0]["cpus"]
     total = weighted = peak = last_time = last_mib = 0
+    cpu_ticks = Counter()
+    satellite_busy = []
     for i, (index, readings) in enumerate(by_tick.items()):
         require(i == index and len(readings) == len(expected) and {r["role"] for r in readings} == expected,
                 "missing, replaced or repeated process")
@@ -124,9 +126,17 @@ def process(directory, name, pair=False, full=0):
                     r["handles"] > 0 and r["threads"] > 0 for r in readings), "bad process counter")
         mib = sum(r["private_mib"] for r in readings)
         delta = sum(r["cpu_delta_100ns"] for r in readings)
+        for r in readings:
+            cpu_ticks[r["role"]] += r["cpu_delta_100ns"]
         require(0 < at-last_time < 5 if i else at == 0 and delta == 0, "unobserved sampling interval")
         total += delta
         if i:
+            if pair:
+                # A hidden surface once generated millions of WM_PAINTs.
+                # Detect a whole logical core spinning for every interval,
+                # independently of the machine-wide long idle measurement.
+                sat = next(r for r in readings if r["role"] == "satellite")
+                satellite_busy.append(sat["cpu_delta_100ns"] / (1e7*(at-last_time)))
             weighted += .5 * (last_mib + mib) * (at-last_time)
         peak, last_mib, last_time = max(peak, mib), mib, at
     require(summary["off_seconds"] >= (600 if full else 2) and summary["warm_seconds"] >= (120 if full else 2)
@@ -136,6 +146,9 @@ def process(directory, name, pair=False, full=0):
         require(math.isclose(summary[key], value, rel_tol=1e-7), "tree summary inconsistent")
     if full:
         require(summary["tree_cpu_pct"] <= .5 and summary["mean_private_mib"] <= 150, "idle budget")
+    if pair:
+        require(min(satellite_busy) < .8, "satellite remained busy for the entire static trace")
+    summary["by_role_cpu_pct"] = {k: 100*v/(1e7*cpus*last_time) for k, v in cpu_ticks.items()}
     return summary
 
 

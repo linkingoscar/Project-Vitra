@@ -158,7 +158,9 @@ struct Dock {
     }
     void click(HWND window, Item id) const
     {
-        Integration(window, pid).choose(id);
+        const auto button = Integration(window, pid).find(id);
+        require(IsWindowEnabled(button), "disabled product command");
+        send(window, WM_COMMAND, MAKEWPARAM(int(id), BN_CLICKED), LPARAM(button));
     }
     void live()
     {
@@ -361,15 +363,49 @@ void controls(const Dock& dock)
     };
     verifyRegion(popup(L"琉境顶栏"));
     dock.post(WM_KEYDOWN, VK_F8);
-    dock.click(popup(L"控制中心"), Item::Widgets);
+    const auto active = popup(L"控制中心");
+    verifyRegion(active);
+    // First use the real compositor. If it can exclude the clock, exercise
+    // the denial path with the new calendar. Never force a successful readback.
+    require(SetPropW(dock.panel, L"TestHoldRetirement", dock.panel), "cannot gate retirement");
+    dock.click(active, Item::Widgets);
     dock.click(popup(L"组件中心"), Item::Clock);
+    const auto blocked = [&] { return HWND(dock.prop(L"TestI91BlockedWidget")); };
+    awaitState([&] { return blocked() || visible(dock.pid, L"VitraTimeSurface", L"时钟 "); },
+               "no outcome for clock during capture");
+    const bool clockLive = !blocked();
+    if (clockLive) {
+        require(IsWindowVisible(dock.surface) && dock.prop(L"TestLiveEpoch") &&
+                SetPropW(dock.panel, L"TestI91DenyWidget", dock.panel), "cannot arm calendar denial");
+        dock.click(popup(L"组件中心"), Item::Month);
+    }
+    awaitState([&] {
+        return blocked() && dock.prop(L"TestRetiring") && !visible(dock.pid, L"VitraDockSurface") &&
+               !dock.prop(L"TestLiveEpoch");
+    }, "failed exclusion did not revoke capture");
+    const auto denied = blocked();
+    require(owned(denied, dock.pid) && !IsWindowVisible(denied) &&
+            dock.prop(L"TestJoined") != dock.prop(L"TestCaptureEpoch"), "unprotected widget during retirement");
+    if (clockLive) require(RemovePropW(dock.panel, L"TestI91DenyWidget") != nullptr, "clear fixture fault");
+    require(RemovePropW(dock.panel, L"TestHoldRetirement") != nullptr, "release capture worker");
+    awaitState([&] {
+        return dock.prop(L"TestJoined") && dock.prop(L"TestJoined") == dock.prop(L"TestCaptureEpoch") &&
+               !dock.prop(L"TestLiveEpoch") && IsWindowVisible(denied);
+    }, "widget not recovered in solid mode");
     const auto clock = widget(L"时钟 ");
-    dock.click(popup(L"组件中心"), Item::Month);
+    if (!clockLive) {
+        dock.post(WM_KEYDOWN, VK_F8);
+        dock.click(popup(L"控制中心"), Item::Widgets);
+        dock.click(popup(L"组件中心"), Item::Month);
+        const auto panel = popup(L"组件中心");
+        dock.send(panel, WM_CLOSE, 0);
+        if (visible(dock.pid, L"VitraDesktopControls", L"控制中心"))
+            dock.send(popup(L"控制中心"), WM_CLOSE, 0);
+    }
     const auto calendar = widget(L"月历 ");
-    const auto panel = popup(L"组件中心");
-    dock.send(panel, WM_CLOSE, 0);
-    if (visible(dock.pid, L"VitraDesktopControls", L"控制中心"))
-        dock.send(popup(L"控制中心"), WM_CLOSE, 0);
+    require(denied == (clockLive ? calendar : clock), "wrong widget after stop");
+    std::printf("I9.1 widget live_clock=%d denial=%s hidden until joined, same widget visible after stop\n",
+                int(clockLive), clockLive ? "injected" : "compositor");
     Member main(dock.pid, "dock", dock.job.h);
     std::ofstream rows("i91-observe/controls.csv");
     rows.exceptions(std::ios::failbit | std::ios::badbit);
@@ -386,7 +422,10 @@ void controls(const Dock& dock)
         awaitState([&] { return !IsWindowVisible(center); }, "control center not dismissed");
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
         pump(100);
-        require(IsWindowVisible(clock) && IsWindowVisible(calendar) && IsWindowVisible(dock.surface), "lost layout");
+        require(IsWindowVisible(clock) && IsWindowVisible(calendar) &&
+                !visible(dock.pid, L"VitraDockSurface") && !dock.prop(L"TestLiveEpoch") &&
+                dock.prop(L"TestFrameReads") == 1 && dock.prop(L"TestConsentRequests") == 1,
+                "lost layout or resumed capture");
         auto& r = points[i];
         r = main.sample();
         rows << i+1 << ',' << us << ',' << r.handles << ',' << r.gdi << ',' << r.user << ','
@@ -400,13 +439,6 @@ void controls(const Dock& dock)
     };
     require(!growth(&Reading::handles) && !growth(&Reading::gdi) && !growth(&Reading::user) &&
             !growth(&Reading::threads), "sustained resource growth");
-    dock.post(WM_KEYDOWN, VK_F8);
-    dock.click(popup(L"控制中心"), Item::Stop);
-    awaitState([&] {
-        return !visible(dock.pid, L"VitraDockSurface") && dock.prop(L"TestJoined") &&
-               dock.prop(L"TestJoined") == dock.prop(L"TestCaptureEpoch") &&
-               !dock.prop(L"TestLiveEpoch");
-    }, "product stop missing retirement receipt");
 }
 
 void run(const fs::path& path, bool pair, unsigned round)

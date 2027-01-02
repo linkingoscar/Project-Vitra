@@ -240,7 +240,10 @@ struct DesktopRuntime::Impl {
 
     void showRecovery()
     {
-        recoveryStatus = recovery.relinquished() ? L"已让出控制，保留系统更改" : L"已恢复 Windows 任务栏";
+        if (recovery.relinquished()) recoveryStatus = L"已让出控制，保留系统更改";
+        else if (recovery.journal == i9::RecoveryJournal::Missing)
+            recoveryStatus = L"无待恢复项，保留当前设置";
+        else recoveryStatus = L"已恢复 Windows 任务栏";
         if (recovery.preference != i9::PreferenceWrite::Saved)
             recoveryStatus += L" · 共存偏好未保存";
         changed();
@@ -397,6 +400,7 @@ struct DesktopRuntime::Impl {
 #ifdef VITRA_GUARD_FIXTURE
             const auto& c = intent.command;
             if (shellEnabled() && (c.action == Action::RestoreWindows ||
+                                  c.action == Action::AddClock || c.action == Action::AddCalendar ||
                                   c.action == Action::SelectFusion || c.action == Action::SelectImmersive)) {
                 SetPropW(owner, L"TestI91Action", HANDLE(UINT_PTR(c.action)));
                 SetPropW(owner, L"TestI91Screen", HANDLE(c.context.screen));
@@ -431,6 +435,7 @@ struct DesktopRuntime::Impl {
         SetWindowDisplayAffinity(ui.panel(), WDA_EXCLUDEFROMCAPTURE);
         WidgetRoutes callbacks;
         callbacks.stopCapture = [this] { enterPresentation(); };
+        callbacks.exclusionFailed = [this] { stopCapture(); };
         callbacks.timeChanged = [this] { changed(); };
         callbacks.pin = [this] { defer(Action::AddCalendar, here); };
         callbacks.hide = [this](uint64_t id) { defer(Action::Update, here, id); };
@@ -690,6 +695,8 @@ struct DesktopRuntime::Impl {
             } else shell.tick(ready);
 #ifdef VITRA_GUARD_FIXTURE
             if ((GetPropW(owner, L"TestI91Ready") != nullptr) != ready) {
+                const auto receipt = shell.recovery();
+                SetPropW(owner, L"TestI91YieldedLease", HANDLE(receipt.relinquished() ? receipt.lease : 0));
                 if (ready) SetPropW(owner, L"TestI91Ready", owner);
                 else RemovePropW(owner, L"TestI91Ready");
             }
