@@ -60,7 +60,7 @@ void waitFor(Predicate satisfied, const char* reason)
     }
 }
 
-void run(const wchar_t* mode, DWORD code = 0)
+void run(const wchar_t* mode, DWORD code = 0, ShellManager* owner = nullptr)
 {
     const auto path = guard::ownImage();
     std::wstring cmd = L"\"" + path + L"\" " + mode;
@@ -70,7 +70,10 @@ void run(const wchar_t* mode, DWORD code = 0)
                            nullptr, nullptr, &si, &pi) != FALSE, "test role launch failed");
     CloseHandle(pi.hThread);
     guard::Handle child(pi.hProcess);
-    waitFor([&] { return WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0; }, "role timeout");
+    waitFor([&] {
+        if (owner) owner->tick(true);
+        return WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0;
+    }, "role timeout");
     DWORD actual{};
     require(GetExitCodeProcess(child.value, &actual) && actual == code, "test role failed");
 }
@@ -86,6 +89,38 @@ void setBits(HWND bar, DWORD value)
 {
     require(SetPropW(bar, L"VitraFixtureFlags", HANDLE(UINT_PTR(value + 1))) &&
             SetPropW(bar, L"VitraFixtureWorkspace", HANDLE(UINT_PTR((value & 1u) + 1))), "fixture flags");
+}
+
+fs::path privateJournal()
+{
+    wchar_t name[MAX_PATH]{};
+    const auto n = GetEnvironmentVariableW(L"VITRA_GUARD_TEMP", name, ARRAYSIZE(name));
+    require(n && n < ARRAYSIZE(name) && fs::path(name).is_absolute() &&
+            fs::path(name).filename().wstring().starts_with(L"VitraGuard-"), "missing private path");
+    return fs::path(name) / (L"shell-restore-" + std::to_wstring(guard::session()) + L".bin");
+}
+
+void lostBackup(ShellManager& shell, HWND bar)
+{
+    const auto path = privateJournal();
+    const auto blocker = fs::path(path.wstring() + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+    require(fs::remove(path) && !fs::exists(blocker), "cannot simulate journal loss");
+    std::ofstream(blocker, std::ios::binary) << "occupied"; // CREATE_NEW must fail.
+    require(SetPropW(bar, L"VitraFixtureRejectWrite", HANDLE(UINT_PTR(1))) != FALSE, "write rejection injection");
+    shell.tick(true);
+    const auto attempt = shell.recovery();
+    require(attempt.lease && attempt.failure == RecoveryFailure::Write && !fs::exists(path) &&
+            shell.status().issue == ShellIssue::RecoveryPending, "lost backup was acknowledged");
+    const auto before = writes(bar);
+    for (unsigned i = 0; i < 10; ++i) shell.tick(true);
+    require(writes(bar) == before && !shell.select(ShellMode::Coexist) &&
+            shell.recovery().lease == attempt.lease && !shell.recovery().settled() && bits(bar) == 3,
+            "idle retry or false empty-journal acknowledgement");
+    require(fs::remove(blocker) && RemovePropW(bar, L"VitraFixtureRejectWrite"), "cannot repair fixture");
+    run(L"--restore-taskbar", 0, &shell);
+    require(shell.recovery().lease == attempt.lease && shell.recovery().recovered() &&
+            shown(bar) && bits(bar) == 2 && workspace(bar, 2) && !fs::exists(path),
+            "independent command missed the dead guard's retained lease");
 }
 
 void pendingRestore(ShellManager& shell, HWND owner, HWND bar, std::wstring_view role)
@@ -124,6 +159,16 @@ void exercise(std::wstring_view role)
     Window owner(L"VitraDockPanel");
     ShellManager shell;
     const HWND bar = guard::primary();
+    if (role == L"--cold-user") {
+        require(!shell.start(owner.hwnd, ShellMode::Immersive, true) &&
+                shell.status().issue == ShellIssue::UserOverride && shell.recovery().relinquished(),
+                "cold start failed to surrender an external auto-hide edit");
+        shell.tick(false);
+        shell.tick(true);
+        require(!shell.child() && shown(bar) && bits(bar) == 2 && workspace(bar, 2),
+                "cold start rearmed an obsolete preference");
+        return;
+    }
     if (role == L"--coexist" || role == L"--safe-mode" || role == L"--pending-hide" || role == L"--retry") {
         pendingRestore(shell, owner.hwnd, bar, role);
         return;
@@ -178,17 +223,13 @@ void exercise(std::wstring_view role)
             bits(bar) == (original | 1u) && workspace(bar, original | 1u) && !shown(bar), "unconfirmed hide");
     if (role == L"--owner-crash") ExitProcess(67); // No owner cleanup.
     if (role == L"--lost-record" || role == L"--guard-lost-record") {
-        wchar_t name[MAX_PATH]{};
-        const auto n = GetEnvironmentVariableW(L"VITRA_GUARD_TEMP", name, ARRAYSIZE(name));
-        require(n && n < ARRAYSIZE(name) && fs::path(name).filename().wstring().starts_with(L"VitraGuard-"),
-                "missing private path");
-        require(fs::remove(fs::path(name) / (L"shell-restore-" + std::to_wstring(guard::session()) + L".bin")),
-                "lost journal simulation");
+        require(fs::remove(privateJournal()), "lost journal simulation");
     }
-    if (role == L"--guard-loss" || role == L"--both" || role == L"--guard-lost-record") {
+    if (role == L"--guard-loss" || role == L"--both" || role == L"--guard-lost-record" || role == L"--lost-write") {
         require(TerminateProcess(shell.child(), 68) &&
                 WaitForSingleObject(shell.child(), 2000) == WAIT_OBJECT_0, "guard loss simulation");
         if (role == L"--both") ExitProcess(67);
+        if (role == L"--lost-write") return lostBackup(shell, bar);
         shell.tick(true);
         require(!shell.status().guarded && shown(bar) && bits(bar) == original && workspace(bar, original) &&
                 shell.recovery().recovered(), "owner failed to roll back");
@@ -249,7 +290,7 @@ void exercise(std::wstring_view role)
 
 void coldRecovery(HWND bar, const fs::path& dir)
 {
-    const auto path = dir / (L"shell-restore-" + std::to_wstring(guard::session()) + L".bin");
+    const auto path = privateJournal();
     const auto orphan = [&] {
         setBits(bar, 2);
         run(L"--both", 67);
@@ -266,6 +307,12 @@ void coldRecovery(HWND bar, const fs::path& dir)
     };
     orphan();
     run(L"--restore-taskbar");
+    repeat();
+    orphan();
+    setBits(bar, 2);
+    const auto edited = writes(bar);
+    run(L"--cold-user");
+    require(writes(bar) == edited + 1, "cold recovery should restore only visibility");
     repeat();
 
     std::ofstream(path, std::ios::binary) << "broken";
@@ -334,7 +381,7 @@ void verify()
     run(L"--empty");
     for (const auto role : {L"--normal", L"--owner-crash", L"--guard-loss", L"--hang", L"--user",
                             L"--emergency", L"--lost-record", L"--guard-lost-record", L"--preflight",
-                            L"--late-user", L"--unready", L"--partial"}) {
+                            L"--late-user", L"--unready", L"--lost-write", L"--partial"}) {
         const DWORD original = !wcscmp(role, L"--normal") ? 3u : 2u;
         setBits(fixture.hwnd, original);
         run(role, !wcscmp(role, L"--owner-crash") ? 67 : 0);

@@ -139,8 +139,10 @@ void stopReceipt(const wchar_t* path)
     {
         Desktop app(path, profile);
         app.post(WM_KEYDOWN, VK_F5);
-        app.wait([&] { return app.visible(L"VitraDockSurface") && app.value(L"TestFrameReads"); },
+        app.wait([&] { return app.visible(L"VitraDockSurface") && app.value(L"TestFrameReads") &&
+                              app.value(L"TestLiveEpoch"); },
                  "missing authorized synthetic frame");
+        const auto liveEpoch = app.value(L"TestLiveEpoch");
         const auto panel = app.panel;
         const auto popup = app.center();
         require(SetPropW(panel, L"TestHoldRetirement", panel), "cannot gate retirement");
@@ -149,7 +151,9 @@ void stopReceipt(const wchar_t* path)
         app.wait([&] { return app.value(L"TestRetiring") && !app.visible(L"VitraDockSurface"); },
                  "source did not enter controlled retirement");
         require(GetTickCount64() - began <= 2000, "old frame not cleared in time");
-        app.send(panel, vitra::DesktopSession::changed, 1);
+        const auto reads = app.value(L"TestFrameReads");
+        app.send(panel, vitra::DesktopSession::changed, liveEpoch);
+        require(app.value(L"TestOldFrameRejected") == liveEpoch, "late notice not rejected");
         const auto center = app.center();
         const auto note = [&](PCWSTR expected) {
             HWND child{};
@@ -169,13 +173,14 @@ void stopReceipt(const wchar_t* path)
                     "F02-1: stop reported before worker retirement");
             return note(expected);
         };
-        app.wait([&] { return pending(L"正在停止"); }, "missing stopping state");
-        app.wait([&] { return pending(L"未确认"); }, "missing timeout state");
+        app.wait([&] { return pending(L"本屏正在停止采集"); }, "missing stopping state");
+        app.wait([&] { return pending(L"本屏停采超时 · 未确认"); }, "missing timeout state");
         require(GetTickCount64() - began >= 2000, "premature timeout");
         RemovePropW(panel, L"TestHoldRetirement");
         app.wait([&] { return !app.value(L"TestRetiring") && app.caption(L"已停止采集") &&
                              note(L"采集已停止"); }, "worker completion not reflected in control center");
-        require(app.value(L"TestConsentRequests") == 1 && !app.visible(L"VitraDockSurface"),
+        require(app.value(L"TestConsentRequests") == 1 && app.value(L"TestFrameReads") == reads &&
+                !app.visible(L"VitraDockSurface"),
                 "reacquired without consent");
         app.finish();
     }

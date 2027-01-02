@@ -170,22 +170,31 @@ struct Signals {
 LONG read(volatile LONG& field) { return InterlockedCompareExchange(&field, 0, 0); }
 LONG64 read(volatile LONG64& field) { return InterlockedCompareExchange64(&field, 0, 0); }
 
-// All workers in this group map the same stop word. Its high 31 bits carry
-// the round, bit 63 marks release, and its low DWORD preserves the original
-// tick even if the coordinator UI takes seconds to process a wake-up.
-LONG roundOf(LONG64 word) { return LONG((uint64_t(word) >> 32) & LONG_MAX); }
+// Every worker maps the same word. A positive value stops capture even
+// while the coordinator is waiting to release it. Preserve the trigger
+// tick in the low DWORD across lost or delayed window messages.
+constexpr LONG64 exiting = LONG64{1} << 62;
+constexpr LONG64 released = (std::numeric_limits<LONG64>::min)();
+constexpr LONG maxRound = 0x3fffffff;
+LONG roundOf(LONG64 word) { return LONG((uint64_t(word) >> 32) & maxRound); }
 
-LONG64 latch(volatile LONG64* signal, LONG reenter)
+LONG64 latch(volatile LONG64* signal, bool explicitRequest)
 {
-    const auto before = read(*signal);
-    const auto previous = roundOf(before);
-    if (before > 0 && previous != reenter) return before;
-    const auto next = previous == LONG_MAX ? 1 : previous + 1;
-    const auto value = (LONG64(next) << 32) | DWORD(GetTickCount64());
-    const auto other = InterlockedCompareExchange64(signal, value, before);
-    // Another participant won the race. It can only have requested the
-    // same stop. A participant never clears a pending signal here.
-    return other == before ? value : other;
+    auto before = read(*signal);
+    const auto tick = DWORD(GetTickCount64());
+    for (;;) {
+        // A passive satellite adopting an old stop must not re-enter on
+        // behalf of its user. An explicit F4 supersedes a pending exit.
+        if (before > 0 && (!(before & exiting) || !explicitRequest)) return before;
+        const auto previous = roundOf(before);
+        const auto next = previous == maxRound ? 1 : previous + 1;
+        const auto value = (LONG64(next) << 32) | tick;
+        const auto other = InterlockedCompareExchange64(signal, value, before);
+        if (other == before) return value;
+        // A competing request can be adopted. If release won instead,
+        // issue a fresh stop against the released word.
+        before = other;
+    }
 }
 
 // An incomplete child command line must never silently open the main
@@ -649,12 +658,20 @@ void Displays::wakeChildren()
     }
 }
 
+bool Displays::requestPresentation()
+{
+    if (!signal || GetCurrentThreadId() != uiThread || (parent && !connected())) return false;
+    latch(signal, true);
+    wake(parent ? parent : input, stopForPresentation, 0, 0);
+    return true;
+}
+
 void Displays::present(bool enable)
 {
     if (!signal) return;
     if (parent) {
         if (enable && connected()) {
-            latch(signal, 0);
+            latch(signal, false);
             wake(parent, stopForPresentation, 0, 0);
         }
         return;
@@ -662,8 +679,11 @@ void Displays::present(bool enable)
     if (active == enable) return;
     active = enable;
     // Exit is an intent. Only poll() can release a fully settled round.
-    if (!enable) return;
-    const auto word = latch(signal, round);
+    if (!enable) {
+        InterlockedOr64(signal, exiting);
+        return;
+    }
+    const auto word = latch(signal, true);
     round = roundOf(word);
     const auto now = GetTickCount64();
     began = now - (DWORD(now) - DWORD(word));
@@ -744,8 +764,7 @@ Displays::Report Displays::poll(bool localStopped, bool allowStart)
         }
         if (!confirmed) pending(child.label, child.joined);
     }
-    constexpr auto released = (std::numeric_limits<LONG64>::min)();
-    if (settling && !active && report.pending.empty() &&
+    if (settling && !active && (word & exiting) && report.pending.empty() &&
         InterlockedCompareExchange64(signal, word | released, word) == word) wakeChildren();
     return report;
 }

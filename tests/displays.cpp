@@ -255,7 +255,7 @@ int stopPeer(HWND input, HWND owner, Displays& screens, bool sibling)
     };
     std::jthread worker(observe);
     screens.ready();
-    HANDLE previous{}, grant{};
+    HANDLE previous{}, grant{}, renewed{};
     while (screens.connected()) {
         const auto next = GetPropW(owner, L"I9Grant");
         if (next && grant != next && !screens.stopPending()) {
@@ -272,8 +272,8 @@ int stopPeer(HWND input, HWND owner, Displays& screens, bool sibling)
         }
         const auto marker = GetPropW(owner, L"I9Trigger");
         if (marker && marker != previous) {
-            if (!sibling || GetPropW(owner, L"I9Both")) {
-                screens.present(true);
+            if (!GetPropW(owner, L"I9OnlyPrimary") && (!sibling || GetPropW(owner, L"I9Both"))) {
+                if (!screens.requestPresentation()) return 29;
                 const auto round = screens.requested();
                 screens.present(true);
                 screens.present(false);
@@ -281,6 +281,11 @@ int stopPeer(HWND input, HWND owner, Displays& screens, bool sibling)
                 SetPropW(input, L"I9Pressed", marker);
             }
             previous = marker;
+        }
+        if (const auto retry = GetPropW(owner, L"I9Renew"); !sibling && retry && retry != renewed) {
+            if (!screens.requestPresentation() || screens.requested() <= 0) return 30;
+            renewed = retry;
+            SetPropW(input, L"I9Renewed", renewed);
         }
         screens.desktopEdge(1);
         if (const auto round = screens.requested(); round > 0) {
@@ -446,7 +451,7 @@ void independentStop(HWND input)
 {
     attachThird = true;
     receiverTime = 5000;
-    Displays screens(topology, receiverClock);
+    Displays screens(topology, receiverClock, dropWake);
     require(SetPropW(input, L"I9Peers", input) && screens.start(input) && screens.configure(),
             "I9 peer group");
     waitReport(screens, false, [&](const auto& s) {
@@ -473,7 +478,12 @@ void independentStop(HWND input)
     for (UINT_PTR cycle = 1; cycle <= 10; ++cycle) {
         const auto marker = HANDLE(cycle);
         if (cycle > 1) {
-            require(SetPropW(input, L"I9Both", input) && SetPropW(input, L"I9Grant", marker), "fresh grant");
+            if (cycle == 2) require(SetPropW(input, L"I9OnlyPrimary", input), "primary only");
+            else {
+                RemovePropW(input, L"I9OnlyPrimary");
+                require(SetPropW(input, L"I9Both", input), "arm concurrent F4");
+            }
+            require(SetPropW(input, L"I9Grant", marker), "fresh grant");
             waitReport(screens, false, [&](const auto&) {
                 return GetPropW(first, L"I9Granted") == marker && GetPropW(sibling, L"I9Granted") == marker;
             }, "synthetic grant did not arrive");
@@ -486,20 +496,22 @@ void independentStop(HWND input)
         });
         const auto began = GetTickCount64();
         require(SetPropW(input, L"I9Trigger", marker), "arm satellite F4");
-        if (cycle > 1) screens.present(true);
+        if (cycle >= 2) require(screens.requestPresentation(), "primary F4 was not latched");
         // No coordinator pump, syncPresentation or poll. Even the wake
         // originating at the satellite fails. All three workers must stop.
         while (!(stopped && GetPropW(input, L"I9Dropped") == marker &&
                  GetPropW(first, L"I9Worker") == marker && GetPropW(sibling, L"I9Worker") == marker &&
-                 GetPropW(first, L"I9Pressed") == marker &&
-                 (cycle == 1 || GetPropW(sibling, L"I9Pressed") == marker))) {
+                 (cycle == 2 || GetPropW(first, L"I9Pressed") == marker) &&
+                 (cycle <= 2 || GetPropW(sibling, L"I9Pressed") == marker))) {
             require(GetTickCount64() - began < 2000, "F4 depended on the owner UI or a window message");
             Sleep(2);
         }
         worker.join();
+        require(screens.presentationRequested(), "no stop to adopt after a lost wake");
+        screens.present(true);
+        require(screens.requestPresentation(), "duplicate F4 rejected");
         if (cycle == 1) {
-            require(screens.presentationRequested() && IsWindowVisible(visual), "satellite exit or lost stop");
-            screens.present(true);
+            require(IsWindowVisible(visual), "satellite exit or lost stop");
             const auto incomplete = screens.poll(false);
             require(incomplete.total == 3 && incomplete.stopped <= 1 &&
                     incomplete.pending.find(L"C") != std::wstring::npos, "confirmed before visual teardown");
@@ -514,6 +526,23 @@ void independentStop(HWND input)
         screens.present(false);
         require(screens.poll(false).pending == L"主 Dock" && screens.stopPending(),
                 "release ignored unconfirmed local teardown");
+        if (cycle >= 3) {
+            // Race the last confirmation against an explicit new stop. In
+            // the first replay the request is guaranteed to win. In later
+            // replays either side may win, but release cannot erase it.
+            require(SetPropW(input, L"I9Renew", marker), "arm exit race");
+            if (cycle > 3) screens.poll(true);
+            const auto deadline = GetTickCount64() + 2000;
+            while (GetPropW(first, L"I9Renewed") != marker) {
+                require(GetTickCount64() < deadline, "F4 renewal stalled");
+                Sleep(2);
+            }
+            screens.poll(true);
+            require(screens.presentationRequested() && screens.stopPending(), "exit swallowed a concurrent F4");
+            screens.present(true);
+            waitReport(screens, true, [](const auto& s) { return s.stopped == 3; }, "renewed stop not settled");
+            screens.present(false);
+        }
         waitReport(screens, true, [&](const auto& s) {
             return !s.total && !screens.stopPending() && GetPropW(first, L"I9Released") == marker &&
                    GetPropW(sibling, L"I9Released") == marker;
@@ -524,10 +553,12 @@ void independentStop(HWND input)
     initiator.exited(first);
     other.exited(sibling);
     screens.poll(true);
-    for (auto name : {L"I9Peers", L"I9Trigger", L"I9Dropped", L"I9Both", L"I9Grant", L"I9Initiator", L"I9Sibling"})
+    for (auto name : {L"I9Peers", L"I9Trigger", L"I9Dropped", L"I9Both", L"I9Grant", L"I9Renew",
+                      L"I9Initiator", L"I9Sibling"})
         RemovePropW(input, name);
     attachThird = false;
-    std::printf("F02-2/4: 10 rounds, 3 workers, lost wakes, UI expiry 1999/2000/2001, worst_ms=%llu\n", worst);
+    std::printf("F02-2/4: 10 cycles, 3 workers, lost primary/satellite wakes, exit races, "
+                "UI expiry 1999/2000/2001, worst_ms=%llu\n", worst);
 }
 
 // A disposable coordinator only. ExitProcess bypasses the Displays destructor,

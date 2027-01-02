@@ -285,6 +285,10 @@ struct Panel {
         } else {
             if (stopOverdue || captureState() != i9::CaptureState::Unconfirmed) return;
             stopOverdue = true;
+            if (restarting) {
+                pause(L"重建已取消 · 请按 F5 重试", VG_DEVICE, DXGI_ERROR_WAIT_TIMEOUT);
+                return;
+            }
             status = L"停采超时 · 未确认";
         }
         wchar_t caption[128]{};
@@ -457,7 +461,7 @@ struct Panel {
         }
         const auto report = displays.poll(joined, !suspended());
         satellitesReady = report.ready;
-        if (displaySource)
+        if (displaySource || desktop)
             observePresentation(input, epoch, live, joined, 0, 0, report.ready, report.stopped, report.total);
         const auto next = report.text();
         if (next == groupStatus && !refreshGroupCaption) return;
@@ -727,6 +731,9 @@ struct Panel {
             restarting = view.params;
             restarting->seq = cmd.seq;
             restarting->epoch = ++epoch;
+            stoppingSince = GetTickCount64();
+            stopOverdue = false;
+            retiredStatus = L"重建已取消 · 请按 F5 重试";
             session->cancel();
             ShowWindow(visual, SW_HIDE);
             live = false;
@@ -773,10 +780,12 @@ struct Panel {
         if (!session) return;
         if (session->done()) {
             const auto error = session->error();
-            if (restarting && SUCCEEDED(error) && !manual && !blocked() && !host.closing() &&
+            if (restarting && stoppingSince && i9::freshHeartbeat(GetTickCount64(), *stoppingSince) &&
+                SUCCEEDED(error) && !manual && !blocked() && !host.closing() &&
                 restarting->epoch == epoch && IsWindowVisible(input) && !IsIconic(input) &&
                 !displays.stopPending() && !dock::primaryFullscreen(input, monitor, true) && excluded(input) && excluded(visual)) {
                 session.reset();
+                stoppingSince.reset();
                 const auto cmd = *restarting;
                 restarting.reset();
                 openSource(cmd);
@@ -1204,9 +1213,11 @@ struct Panel {
 
     void projectDesktop()
     {
-        if (desktop && !closing)
+        if (desktop && !closing) {
+            if (desktop->takeStop()) pause(L"纯色 · 已停止采集");
             desktop->tick(epoch, view.geometry.dockEdge, captureState(), suspended() || hidden,
                           full, demo, satellitesReady, groupStatus);
+        }
     }
 
     void check()
@@ -1223,11 +1234,6 @@ struct Panel {
     LRESULT handle(UINT msg, WPARAM w, LPARAM l)
     {
         if (desktop && !closing) {
-            if (msg == e15::DesktopRuntime::present) {
-                if (!demo) presentation(true);
-                syncPresentation();
-                return 0;
-            }
             if (msg == e15::DesktopRuntime::wake) { projectDesktop(); return 0; }
             if (msg == dock::Bar::restoreWindows) { desktop->restore(); return 0; }
             if (msg == dock::Bar::openDesktop || (msg == WM_KEYDOWN && w == VK_F8)) {
@@ -1291,7 +1297,8 @@ struct Panel {
         if (msg == WM_KEYDOWN && (w == VK_F4 || w == VK_F5)) {
             if (closing || (l & (1LL << 30))) return 0;
             if (w == VK_F4) {
-                if (bar && displays.satellite() && (demo || displays.stopPending())) {
+                if (bar && displays.satellite()) {
+                    displays.requestPresentation();
                     syncPresentation();
                     bar->notice(L"请在主 Dock 按 F4 退出演示模式");
                     return 0;
@@ -1418,7 +1425,7 @@ struct Panel {
             return 0;
         case DesktopSession::changed:
             if (w == epoch || (session && session->done())) reconcile();
-            else if (displaySource) observeStaleFrame(input, w);
+            else if (displaySource || desktop) observeStaleFrame(input, w);
             return 0;
         case dock::WindowEvents::changed:
             if (bar && !refreshPending && events.waiting(w)) {

@@ -72,6 +72,9 @@ public:
     bool start(HWND owner);
     bool configure();
     void refresh(bool spawn);
+    // Explicit, stop-only UI intent. Success means the worker signal was
+    // latched, even if the coordinator cannot receive its optional wake.
+    bool requestPresentation();
     void present(bool enable);
     void ready();
     void heartbeat();

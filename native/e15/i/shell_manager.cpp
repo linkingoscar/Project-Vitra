@@ -180,6 +180,9 @@ struct Connection {
         // handle is signalled. Hold the same lease through the final probe.
         if ((alive() && !wait(true)) || WaitForSingleObject(child.value, 0) != WAIT_OBJECT_0)
             return unconfirmed(RecoveryFailure::MissingGuard, bus->generation);
+        // After the guard exits, consume one emergency request per attempt.
+        // A later CLI request still wakes the UI owner of the retained lease.
+        ResetEvent(emergency.value);
         Journal journal;
         Snapshot leftover{};
         RecoveryResult result;
@@ -223,7 +226,7 @@ struct ShellManager::Impl {
     std::unique_ptr<ShellVisibility> visibility;
     std::map<uint64_t, ShellVisibility::Reveal> tokens;
     uint64_t generation{};
-    bool ready{}, busy{}, endRequested{}, rearm{}, deferredRestore{};
+    bool ready{}, busy{}, endRequested{}, rearm{}, deferredRestore{}, retaining{};
 
     bool guarded() const { return connection && connection->alive() && !connection->stopping(); }
 
@@ -250,7 +253,10 @@ struct ShellManager::Impl {
         rearm = false;
         if (connection) {
             receipt = connection->recover();
-            connection.reset();
+            // The mapping may be the only remaining undo record. A missing
+            // journal cannot acknowledge this transaction on the next retry.
+            retaining = !receipt.settled();
+            if (!retaining) connection.reset();
         } else if (retry && startupRecovery) {
             // A prior process's lease may own the journal. Only the
             // independent command is allowed to signal a different owner.
@@ -335,7 +341,8 @@ bool ShellManager::start(HWND owner, Mode preference, bool ready)
     m.state.preference = preference;
     if (!m.receipt.settled() || m.receipt.relinquished() || preference == Mode::Coexist) {
         m.close(Issue::None);
-        if (preference != Mode::Coexist && m.receipt.failure == RecoveryFailure::UnknownOwner)
+        if (preference != Mode::Coexist && m.receipt.failure == RecoveryFailure::UnknownOwner &&
+            m.receipt.journal == RecoveryJournal::Unknown)
             m.state.issue = Issue::UnknownOwner;
         return preference == Mode::Coexist && m.receipt.settled();
     }
@@ -373,9 +380,15 @@ void ShellManager::tick(bool ready)
     m.ready = ready;
     if (m.connection) {
         if (!m.guarded()) {
-            const bool restored = WaitForSingleObject(m.connection->emergency.value, 0) == WAIT_OBJECT_0;
-            if (restored) m.state.preference = Mode::Coexist;
-            m.close(restored ? Issue::None : Issue::MissingGuard);
+            const bool requested = WaitForSingleObject(m.connection->emergency.value, 0) == WAIT_OBJECT_0;
+            if (m.retaining) {
+                // One fallback after a delayed exit. Further attempts require
+                // an explicit menu action or a fresh independent request.
+                if (WaitForSingleObject(m.connection->child.value, 0) != WAIT_OBJECT_0 ||
+                    (!requested && m.receipt.failure != RecoveryFailure::MissingGuard)) return;
+            }
+            if (requested) m.state.preference = Mode::Coexist;
+            m.close(requested ? Issue::None : Issue::MissingGuard);
             return;
         }
         m.connection->beat();

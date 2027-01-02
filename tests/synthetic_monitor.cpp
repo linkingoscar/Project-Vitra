@@ -36,11 +36,9 @@ void observeActivation(HWND input, ActivationResult result)
 
 dock::Tray::Notify scriptedTray()
 {
-    wchar_t enabled[2]{};
-    if (GetEnvironmentVariableW(L"VITRA_TEST_TRAY", enabled, ARRAYSIZE(enabled)) != 1 || enabled[0] != L'1')
-        return nullptr;
-    // The controlled restart never calls Explorer. Acknowledge each completed
-    // version negotiation on the owning window, including the initial install.
+    // Synthetic hosts never call Explorer, even outside a tray-specific
+    // scenario. Acknowledge each version negotiation on the owning window,
+    // including the initial install.
     return [](DWORD operation, NOTIFYICONDATAW& info) -> bool {
         if (operation == NIM_SETVERSION) {
             const auto count = UINT_PTR(GetPropW(info.hWnd, L"TestTrayVersion"));

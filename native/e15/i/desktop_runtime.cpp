@@ -56,8 +56,9 @@ struct DesktopRuntime::Impl {
     dock::Displays& displays;
     const bool production, primary;
     bool started{}, busy{}, stopped{}, pending{}, writable{}, fresh{}, dirty{true}, geometry{true};
-    bool capture{}, suspended{true}, demo{}, trayHeld{}, controlsReady{}, desktopReady{}, restoreFirst{};
+    bool capture{}, suspended{true}, demo{}, trayHeld{}, controlsReady{}, desktopReady{}, stopRequested{};
     i9::CaptureState phase{i9::CaptureState::Stopped};
+    i9::RecoveryResult recovery;
     std::wstring groupStatus, recoveryStatus;
     uint64_t firstScreen{};
     uint64_t nextId{}, observedScan{}, routeEpoch{}, retryRead{}, releaseAt{}, resetScreen{}, nextStatus{};
@@ -106,12 +107,12 @@ struct DesktopRuntime::Impl {
         dirty = true;
         if (!stopped && !pending) pending = PostMessageW(owner, wake, 0, 0) != FALSE;
     }
-    bool stopCapture() { return PostMessageW(owner, WM_KEYDOWN, '3', 0) != FALSE; }
-    bool enterPresentation()
+    void stopCapture()
     {
-        if (!primary) displays.present(true);
-        return PostMessageW(owner, present, 0, 0) != FALSE;
+        stopRequested = true;
+        changed(); // A missed wake is covered by the normal state check.
     }
+    bool enterPresentation() { return displays.requestPresentation(); }
     void defer(Action action, Context ctx, uint64_t id = 0)
     {
         after = Deferred{action, ctx, id};
@@ -160,6 +161,7 @@ struct DesktopRuntime::Impl {
         if (store.mode && store.revision == data.revision && store.mode == data.mode && store.safe == data.safe) return;
         invalidate();
         bool externalMode = store.mode && store.mode != data.mode;
+        if (externalMode) recoveryStatus.clear();
         store = data;
         items.clear();
         for (unsigned i = 0; i < data.count; ++i) {
@@ -202,6 +204,27 @@ struct DesktopRuntime::Impl {
         return Result::Accepted;
     }
 
+    bool eligible(bool fullscreen) const
+    {
+        return writable && desktopReady && !stopped && !geometry && !displays.isolated() &&
+               routeEpoch == displays.identityEpoch() && observedScan == displays.topology().revision &&
+               IsWindow(ui.panel()) && (fullscreen || !top(here.screen) || IsWindowVisible(ui.bar()));
+    }
+
+    bool readyForShell(bool fullscreen) const
+    {
+        const auto total = displays.topology().matches.size();
+        const bool routesReady = (total == 1 || displays.enabled()) && scan.matches.size() == total &&
+            std::ranges::all_of(scan.matches, [&](const auto& m) {
+                if (m.identity != dock::ScreenIdentity::Unique) return false;
+                if (m.screen.key == here.screen) return true;
+                const auto edgeAtLayout = edges.find(m.screen.key);
+                return edgeAtLayout != edges.end() && displays.desktopEdgeFor(m.screen.key) == edgeAtLayout->second;
+            });
+        return i9::entriesReady(eligible(fullscreen), dockBar.trayReady(), !store.fresh,
+                                total, std::size_t(readyCount) + 1, routesReady);
+    }
+
     Result mode(ShellMode requested)
     {
         if (!primary) {
@@ -215,31 +238,40 @@ struct DesktopRuntime::Impl {
         if (requested == ShellMode::Coexist) {
             // Restore first, even with an invalid profile. A hub request
             // before the first tick must also disarm startup takeover.
-            if (!started) restoreFirst = true;
             trayHeld = false;
             const bool ok = shell.select(requested);
-            auto result = shell.recovery();
-            if (!ok || !result.settled()) {
+            recovery = shell.recovery();
+            if (!ok || !recovery.settled()) {
                 recoveryStatus = L"恢复未确认，请重试或使用独立恢复命令";
                 changed();
                 return Result::Failed;
             }
-            if (store.safe || !writable) result.preference = i9::PreferenceWrite::NotRequested;
+            if (store.safe || !writable) recovery.preference = i9::PreferenceWrite::NotRequested;
             else if (store.mode == unsigned(requested) || save(items, unsigned(requested)) == Result::Accepted)
-                result.preference = i9::PreferenceWrite::Saved;
-            else result.preference = i9::PreferenceWrite::Failed;
-            recoveryStatus = result.relinquished() ? L"已让出控制，保留系统更改" : L"已恢复 Windows 任务栏";
-            if (result.preference != i9::PreferenceWrite::Saved)
+                recovery.preference = i9::PreferenceWrite::Saved;
+            else recovery.preference = i9::PreferenceWrite::Failed;
+            recoveryStatus = recovery.relinquished() ? L"已让出控制，保留系统更改" : L"已恢复 Windows 任务栏";
+            if (recovery.preference != i9::PreferenceWrite::Saved)
                 recoveryStatus += L" · 共存偏好未保存，下次启动请核对";
             changed();
             return Result::Accepted;
         }
         if (!shell.recovery().settled() || shell.status().issue == ShellIssue::RecoveryPending)
             return Result::Blocked;
+        // A notification or a heartbeat expiry can invalidate a previously
+        // good sample between ticks, even when the preference is unchanged.
+        const auto recheck = [&] {
+            if (started && !suspended && readyForShell(false)) return true;
+            shell.tick(false);
+            changed();
+            return false;
+        };
+        if (!recheck()) return Result::Blocked;
         recoveryStatus.clear();
         if (store.mode != unsigned(requested)) {
             const auto result = save(items, unsigned(requested));
             if (result != Result::Accepted) return result;
+            if (!recheck()) return Result::Blocked;
         }
         if (!shell.select(requested)) {
             changed();
@@ -312,7 +344,7 @@ struct DesktopRuntime::Impl {
         if (protective(cmd.action)) {
             if (cmd.action == Action::RestoreWindows) return mode(ShellMode::Coexist);
             if (cmd.action == Action::Exit) PostMessageW(owner, WM_CLOSE, 0, 0);
-            else if (cmd.action == Action::StopCapture) return stopCapture() ? Result::Accepted : Result::Failed;
+            else if (cmd.action == Action::StopCapture) stopCapture();
             else return enterPresentation() ? Result::Accepted : Result::Failed;
             return Result::Accepted;
         }
@@ -608,25 +640,16 @@ struct DesktopRuntime::Impl {
         // A fullscreen app suppresses visuals, not an already validated
         // session. A lock, loss of route or unready surface still disarms it.
         if (!suspended) desktopReady = current(here) && controlsReady;
-        const bool eligible = writable && desktopReady && IsWindow(ui.panel()) &&
-                              (fullscreen || !top(here.screen) || IsWindowVisible(ui.bar()));
-        if (!primary) displays.desktopEdge(eligible ? std::optional{edge} : std::nullopt);
+        if (!primary) displays.desktopEdge(eligible(fullscreen) ? std::optional{edge} : std::nullopt);
         if (primary && production) {
             if (auto intent = displays.takeHub()) {
                 if (*intent == dock::Displays::Hub::Restore) mode(ShellMode::Coexist);
                 else if (!suspended && !demo) dispatch({Action::RevealTaskbar, here});
             }
-            const auto total = displays.topology().matches.size();
-            const bool routesReady = (total == 1 || displays.enabled()) && scan.matches.size() == total &&
-                std::ranges::all_of(scan.matches, [&](const auto& m) {
-                    return m.identity == dock::ScreenIdentity::Unique &&
-                           (m.screen.key == here.screen || displays.desktopEdgeFor(m.screen.key).has_value());
-                });
-            const bool ready = i9::entriesReady(eligible, dockBar.trayReady(), !store.fresh,
-                                                total, std::size_t(count) + 1, routesReady);
+            const bool ready = readyForShell(fullscreen);
             if (!started) {
                 started = true;
-                shell.start(owner, restoreFirst ? ShellMode::Coexist : ShellMode(store.mode), ready);
+                shell.start(owner, ShellMode(store.mode), ready);
             } else shell.tick(ready);
             if (different(published, shell.status())) changed();
         }
@@ -650,6 +673,7 @@ DesktopRuntime::DesktopRuntime(HWND owner, dock::Bar& bar, dock::Displays& displ
     : impl(std::make_unique<Impl>(owner, bar, displays, production)) {}
 DesktopRuntime::~DesktopRuntime() { stop(); }
 bool DesktopRuntime::create() { return impl->create(); }
+bool DesktopRuntime::takeStop() { return std::exchange(impl->stopRequested, false); }
 void DesktopRuntime::tick(uint64_t epoch, unsigned edge, i9::CaptureState capture, bool suspended,
                           bool fullscreen, bool demo, unsigned count, const std::wstring& group)
 {

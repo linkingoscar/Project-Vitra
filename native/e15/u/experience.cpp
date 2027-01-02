@@ -268,6 +268,7 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
         break;
     case Page::Center:
         title = L"控制中心";
+        if (!state.captureStatus.empty()) note(state.captureStatus);
         add(Item::ToggleBar, visible() ? L"隐藏顶栏" : L"显示顶栏", toggle);
         if (visible() && !handoff) note(L"请先恢复 Windows 任务栏，再隐藏顶栏");
         add(Item::Widgets, L"组件中心");
@@ -278,7 +279,6 @@ void Experience::Impl::rows(std::wstring& title, std::vector<Row>& list) const
         add(Item::Stop, L"停止采集");
         add(Item::Present, L"进入演示并停采　 F4");
         if (state.fresh) add(Item::Welcome, L"首次使用　·　认识琉境");
-        if (!state.captureStatus.empty()) note(state.captureStatus);
         if (!state.recoveryStatus.empty()) note(state.recoveryStatus);
         if (!starting && sys.issue != ShellIssue::None) note(issue(sys.issue));
         break;

@@ -193,9 +193,9 @@ public:
         }
         const auto bits = flags(live);
         if (!bits) return fail(RecoveryFailure::Readback);
-        // A live lease can see the user reset just the auto-hide bit
-        // between the last guard poll and a loss of entry readiness.
-        external = external || (memory && *bits != saved.target) || ((*bits ^ saved.target) & ~1u) != 0;
+        // Even a cold start must preserve an intervening edit back to
+        // the original bits. It is not consent to hide the taskbar again.
+        external = external || *bits != saved.target;
         DWORD desired = *bits;
         if (saved.autoArmed && ((saved.target ^ saved.original) & 1)) {
             // A user change to any other Shell bit must survive rollback.

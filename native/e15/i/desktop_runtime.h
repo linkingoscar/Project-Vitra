@@ -11,10 +11,10 @@ namespace vitra::e15 {
 class DesktopRuntime {
 public:
     static constexpr UINT wake = WM_APP + 93;
-    static constexpr UINT present = WM_APP + 94;
     DesktopRuntime(HWND owner, dock::Bar& bar, dock::Displays& displays, bool production);
     ~DesktopRuntime();
     bool create();
+    bool takeStop();
     void tick(uint64_t epoch, unsigned edge, i9::CaptureState capture, bool suspended, bool fullscreen,
               bool demo, unsigned satellitesReady, const std::wstring& group);
     void invalidate();
