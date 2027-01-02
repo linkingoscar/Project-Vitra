@@ -350,6 +350,9 @@ Totals observe(const Dock& dock, DWORD guard, bool pair, int seconds, int warmup
         pump(1000);
     }
     for (auto& m: tracked) if(m->satellite) {
+        HWND satWindow{};
+        while ((satWindow = FindWindowExW(nullptr,satWindow,L"VitraDockSurface",nullptr))) if (owned(satWindow,m->pid))
+            std::printf("I9.1 sat update_after=%d visible=%d remain=%d\n",int(GetPropW(satWindow,L"stillpaint")!=nullptr),int(IsWindowVisible(satWindow)),int(GetUpdateRect(satWindow,nullptr,FALSE)));
         wchar_t windowClass[160]{};
         GetClassNameW(HWND(GetPropW(m->satellite,L"paintHwnd")),windowClass,160);
         std::printf("I9.1 class=%ls\n",windowClass);
@@ -402,6 +405,7 @@ void controls(const Dock& dock)
         awaitState([&] { return !IsWindowVisible(center); }, "control center not dismissed");
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
         pump(100);
+        std::printf("I9.1 status=%u clock=%d calendar=%d surface=%d ready=%d blocked=%d cap=%llu epoch=%llu reads=%llu joined=%llu\n", i, int(IsWindowVisible(clock)),int(IsWindowVisible(calendar)),int(IsWindowVisible(dock.surface)),int(dock.prop(L"TestI91Ready")!=0),int(dock.prop(L"TestI91BlockedWidget")!=0),dock.prop(L"TestCaptureEpoch"),dock.prop(L"TestLiveEpoch"),dock.prop(L"TestFrameReads"),dock.prop(L"TestJoined"));
         require(IsWindowVisible(clock) && IsWindowVisible(calendar) && IsWindowVisible(dock.surface), "live failed");
         auto& r = points[i];
         r = main.sample();

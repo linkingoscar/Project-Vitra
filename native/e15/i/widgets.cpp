@@ -1,4 +1,3 @@
-#include <cstdio>
 #include "widgets.h"
 #include "e15/g/layers.h"
 #include "e15/g/time_view.h"
@@ -70,18 +69,6 @@ struct Canvas {
         return true;
     }
 
-    // Some compositors cannot report affinity until the layered window has
-    // a backing surface. Only prime a hidden window with a transparent pixel.
-    bool prime(HWND hwnd)
-    {
-        if (IsWindowVisible(hwnd) || !fit({1, 1})) return false;
-        *static_cast<std::uint32_t*>(data) = 0;
-        POINT zero{};
-        BLENDFUNCTION alpha{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        const auto ok = UpdateLayeredWindow(hwnd, nullptr, nullptr, &size, dc, &zero, 0, &alpha, ULW_ALPHA);
-        return ok && protectedWindow(hwnd);
-    }
-
     bool submit(HWND hwnd, const g::Face& face, g::TimeView& view, const theme::Colors& colors)
     {
         const auto p = face.geometry.panel;
@@ -127,6 +114,7 @@ struct Widgets::Impl final : g::TimeHost {
             if (hwnd) ShowWindow(hwnd, SW_HIDE);
         }
         bool create();
+        bool protectedForDraw();
         bool draw(Reason reason = Reason::Idle);
         bool place(RECT pixels, Style requested);
         void act(g::Response response);
@@ -137,7 +125,7 @@ struct Widgets::Impl final : g::TimeHost {
     WidgetRoutes routes;
     Context context{};
     r::Area area{};
-    bool paused{true}, requireExclusion{};
+    bool paused{true}, requireExclusion{}, lostExclusion{};
     HWND returnTo{};
     UINT_PTR timer{};
     Canvas canvas;
@@ -205,17 +193,45 @@ bool Widgets::Impl::Pane::create()
         widgetClass, role == g::Role::Clock ? L"琉境时钟" : L"琉境月历", WS_POPUP,
         0, 0, 1, 1, popup ? host.owner : nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (!hwnd) return false;
-    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    // Some compositors reject affinity on a new layered HWND. Establish
+    // protection while hidden, before enabling per-pixel alpha. Verify it
+    // again on the final window before drawing during capture.
+    if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) || !protectedWindow(hwnd)) {
+        const auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+        if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) != style) {
+            DestroyWindow(hwnd);
+            return false;
+        }
+    }
     return true;
+}
+
+bool Widgets::Impl::Pane::protectedForDraw()
+{
+    if (!host.requireExclusion) return true;
+    bool excluded = protectedWindow(hwnd);
+#ifdef VITRA_GUARD_FIXTURE
+    if (!IsWindowVisible(hwnd) && GetPropW(host.owner, L"TestI91DenyWidget")) excluded = false;
+#endif
+    if (!host.lostExclusion && excluded) return true;
+    hide();
+    // Ask the owner to revoke once. Even a successful retry must not
+    // show this pane while the old capture worker is still retiring.
+    if (!std::exchange(host.lostExclusion, true)) {
+#ifdef VITRA_GUARD_FIXTURE
+        SetPropW(host.owner, L"TestI91BlockedWidget", hwnd);
+#endif
+        if (host.routes.exclusionFailed) host.routes.exclusionFailed();
+    }
+    return false;
 }
 
 bool Widgets::Impl::Pane::draw(Reason reason)
 {
-    if (!visible || !hwnd || host.paused) return false;
-    if (host.requireExclusion && !protectedWindow(hwnd)) {
-        hide();
-        return false;
-    }
+    if (!visible || !hwnd || host.paused || !protectedForDraw()) return false;
     if (view.takeChange()) ++sequence;
     // The Dock's cached strip is not proof of coverage of this window.
     // No secondary capture, screenshot cache or unverified glass underlay.
@@ -225,10 +241,7 @@ bool Widgets::Impl::Pane::draw(Reason reason)
         trace.finish(plan.frame, host.context, g::nowUs(), g::Outcome::Skipped);
         return true;
     }
-    const auto submitted = host.canvas.submit(hwnd, face, view, look.colors);
-    SetPropW(host.owner,L"didSubmit",HANDLE(UINT_PTR(submitted)));SetPropW(host.owner,L"after",HANDLE(UINT_PTR(protectedWindow(hwnd))));
-    const bool ok = submitted &&
-                    (!host.requireExclusion || protectedWindow(hwnd));
+    const bool ok = host.canvas.submit(hwnd, face, view, look.colors) && protectedForDraw();
     const auto sample = trace.finish(plan.frame, host.context, g::nowUs(),
                                      ok ? g::Outcome::Submitted : g::Outcome::Failed);
     if (sample && host.routes.sample) host.routes.sample(id, *sample);
@@ -252,38 +265,16 @@ bool Widgets::Impl::Pane::place(RECT pixels, Style requested)
     geo.radiusDip = 21.f;
     face.confirmed = true;
     style = requested;
-    SetPropW(host.owner,L"placing",HANDLE(1));
     if (!face.fits(role) || size_t(pixels.right - pixels.left) * (pixels.bottom - pixels.top) > 16u*1024*1024) {
         hide();
         return false;
     }
     if (!hwnd && !create()) return false;
-    SetPropW(host.owner,L"placing",HANDLE(2));
-    if (host.requireExclusion && !protectedWindow(hwnd)) {
-        auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd,GWL_EXSTYLE,style & ~WS_EX_LAYERED);
-        SetWindowLongPtrW(hwnd,GWL_EXSTYLE,style);
-        auto enabled = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        auto e = GetLastError();
-        SetPropW(host.owner,L"enabled",HANDLE(UINT_PTR(enabled)));SetPropW(host.owner,L"err",HANDLE(UINT_PTR(e)));
-        if(!enabled || !protectedWindow(hwnd)) {
-            SetWindowLongPtrW(hwnd,GWL_EXSTYLE,style & ~WS_EX_LAYERED);
-            enabled=SetWindowDisplayAffinity(hwnd,WDA_EXCLUDEFROMCAPTURE);
-            SetPropW(host.owner,L"nonlayer",HANDLE(UINT_PTR(enabled)));
-            SetWindowLongPtrW(hwnd,GWL_EXSTYLE,style);
-            SetPropW(host.owner,L"post",HANDLE(UINT_PTR(protectedWindow(hwnd))));
-        }
-        if (!enabled || !protectedWindow(hwnd)) {
-            hide();
-            return false;
-        }
-    }
+    if (host.requireExclusion && !protectedWindow(hwnd)) SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     visible = true;
     view.show(true);
     if (role == g::Role::Popup) view.key(VK_HOME);
-    SetPropW(host.owner,L"placing",HANDLE(3));
     if (!draw()) return false;
-    SetPropW(host.owner,L"placing",HANDLE(4));
     if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     return IsWindowVisible(hwnd) != FALSE;
 }
@@ -403,6 +394,7 @@ bool Widgets::update(Context ctx, RECT work, unsigned dpi, std::span<const Place
     s.area = {ctx.screen, work, dpi, {}};
     s.paused = false;
     s.requireExclusion = requireExclusion;
+    if (!requireExclusion) s.lostExclusion = false;
     s.top.show(topBar);
     s.top.takeChange(); // the caller reads time/date in the same update
     std::erase_if(s.panes, [&](const auto& entry) {

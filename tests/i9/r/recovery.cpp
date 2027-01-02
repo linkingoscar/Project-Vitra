@@ -57,10 +57,14 @@ void blocked(const Child& dock, const Integration& ui, const ShellFixture& shell
 {
     Integration::until([&] { return ui.note(L"实际 未确认") && ui.note(L"上次恢复未完成"); },
                        "pending recovery not visible");
+    // The status row is updated before the existing command buttons. Let
+    // the owner finish that same UI dispatch before inspecting enablement.
+    ui.send(ui.popup, WM_NULL);
     auto before = shell.value(L"VitraFixtureWrites");
     auto last = dock.value(L"TestI91Request");
     auto button = ui.find(Item::Immersive);
-    require(!IsWindowEnabled(button), "takeover offered with pending recovery");
+    require(ui.button(Item::Immersive) == button && !IsWindowEnabled(button),
+            "takeover offered with pending recovery");
     // A stale button notification must not reach the coordinator either.
     DWORD_PTR reply{};
     require(SendMessageTimeoutW(ui.popup, WM_COMMAND, MAKEWPARAM(int(Item::Immersive), BN_CLICKED),

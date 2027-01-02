@@ -49,7 +49,13 @@ LRESULT CALLBACK visualProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 {
     if (msg == WM_NCHITTEST) return HTTRANSPARENT;
     if (msg == WM_PAINT) {
-        ValidateRect(hwnd, nullptr);
+        PAINTSTRUCT ps{};
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        if (GetUpdateRect(hwnd,nullptr,FALSE)) {
+            SetPropW(hwnd,L"stillpaint",HANDLE(1));
+            RedrawWindow(hwnd,nullptr,nullptr,RDW_VALIDATE|RDW_NOFRAME|RDW_NOINTERNALPAINT|RDW_NOERASE);
+        }
         return 0;
     }
     if (msg == WM_ERASEBKGND) return 1;
@@ -211,7 +217,7 @@ struct Panel {
                 return false;
             }
         }
-        if (visual && !SetWindowPos(visual, nullptr, r.left + screen.left, r.top + screen.top, width(r), height(r), flags))
+        if (visual && !SetWindowPos(visual, nullptr, r.left + screen.left, r.top + screen.top, width(r), height(r), IsWindowVisible(visual)?flags:flags | SWP_NOREDRAW))
             return false;
         if (bar && IsWindowVisible(input) && !blocked() && !bar->show()) return false;
         if (session && !session->cancelled()) session->submit(renderView());
